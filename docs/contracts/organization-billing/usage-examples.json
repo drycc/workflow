@@ -3,6 +3,7 @@
   "endpoint": "POST {WORKFLOW_MANAGER_URL}/usage/",
   "success_status": 202,
   "cluster_identity": "The delivering Cluster is resolved from the Controller service credential and the cluster-scoped route; the event payload carries no Cluster field.",
+  "ordering": "Scenarios replay in order against shared per-cluster delivery state: duplicate-redelivery, changed-payload-rejected, and same-identifier-other-cluster-accepted assume attributed-usage-accepted was delivered first, so identifier a1...01 is already persisted on cluster alpha.",
   "scenarios": [
     {
       "name": "attributed-usage-accepted",
@@ -51,12 +52,12 @@
     },
     {
       "name": "unknown-workspace-pending",
-      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
-      "notes": "The workspace UUID matches no binding Dashboard knows. The event is durably persisted as unassigned with a reason, never silently discarded or treated as zero usage.",
+      "cluster_uuid": "44444444-4444-4444-8444-444444444444",
+      "notes": "The workspace is registered on cluster beta but no WorkspaceBinding ever covered it. The event is durably persisted as unassigned with a reason, never silently discarded or treated as zero usage.",
       "request": [
         {
           "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
-          "workspace": "77777777-7777-4777-8777-777777777777",
+          "workspace": "99999999-9999-4999-8999-999999999999",
           "name": "billing-demo-app",
           "type": "network",
           "unit": "bytes",

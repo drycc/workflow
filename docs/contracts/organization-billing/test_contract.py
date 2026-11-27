@@ -87,6 +87,12 @@ class UsageEventSchemaTests(unittest.TestCase):
     def test_pins_kwargs_as_object(self):
         self.assertEqual(self.schema['properties']['kwargs']['type'], 'object')
 
+    def test_pins_batch_definition_bounds(self):
+        batch = self.schema['definitions']['usageBatch']
+        self.assertEqual(batch['minItems'], 1)
+        self.assertEqual(batch['maxItems'], 1000)
+        self.assertEqual(batch['items'], {'$ref': '#'})
+
 
 class UsageIngestResultSchemaTests(unittest.TestCase):
     """The ingest-result schema must pin the 202 acknowledgement envelope."""
@@ -315,11 +321,29 @@ class UsageExampleTests(unittest.TestCase):
     def test_unknown_workspace_is_pending_with_reason(self):
         rows = self.scenarios['unknown-workspace-pending']['response']['results']
         self.assertEqual([r['status'] for r in rows], ['pending'])
-        self.assertTrue(rows[0]['reason'])
+        self.assertEqual(
+            rows[0]['reason'], 'no covering workspace binding')
+
+    def test_unknown_workspace_scenario_targets_registered_workspace(self):
+        scenario = self.scenarios['unknown-workspace-pending']
+        registered = {
+            (w['cluster_uuid'], w['workspace_uuid'])
+            for w in load('workspace-binding-examples.json')['workspaces']}
+        event = scenario['request'][0]
+        self.assertIn(
+            (scenario['cluster_uuid'], event['workspace']), registered,
+            'the never-bound workspace must be registered in the fixtures')
+
+    def test_scenario_ordering_is_documented(self):
+        ordering = self.doc['ordering']
+        self.assertIn('in order', ordering)
+        self.assertIn('attributed-usage-accepted', ordering)
 
     def test_uncovered_timestamp_is_pending_with_reason(self):
         rows = self.scenarios['uncovered-timestamp-pending']['response']['results']
         self.assertEqual([r['status'] for r in rows], ['pending'])
+        self.assertEqual(
+            rows[0]['reason'], 'no covering workspace binding')
 
     def test_late_usage_is_accepted(self):
         rows = self.scenarios['late-usage-historical-attribution']['response']['results']
@@ -332,7 +356,8 @@ class UsageExampleTests(unittest.TestCase):
     def test_changed_payload_is_rejected_with_reason(self):
         rows = self.scenarios['changed-payload-rejected']['response']['results']
         self.assertEqual([r['status'] for r in rows], ['rejected'])
-        self.assertTrue(rows[0]['reason'])
+        self.assertEqual(
+            rows[0]['reason'], 'payload mismatch for known identifier')
 
     def test_within_batch_conflict_yields_single_rejected_row(self):
         scenario = self.scenarios['within-batch-conflict-rejected']

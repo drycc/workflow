@@ -62,7 +62,7 @@
       "description": "Stable producer event identifier (event_id). Deduplication identity is (cluster_uuid, identifier); redelivery must reuse it with an identical payload."
     }
   },
-  "$defs": {
+  "definitions": {
     "usageBatch": {
       "type": "array",
       "minItems": 1,

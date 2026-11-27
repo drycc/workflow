@@ -34,8 +34,11 @@ are not automatically retried.
 ## Request
 
 The body is a JSON array of **1-1000** Usage events
-(`usage-event.schema.json`; the batch shape is pinned in its `$defs` as
-`usageBatch`). One event:
+(`usage-event.schema.json`; the batch shape is pinned in its `definitions`
+as `usageBatch`). The 1-1000 bound is the **producer** contract — the
+Controller delivery path must batch within it; the Dashboard receiver
+accepts any JSON array length and does not reject an oversized array. One
+event:
 
 - required fields exactly `app_id`, `workspace`, `name`, `type`, `unit`,
   `usage`, `kwargs`, `timestamp`, `identifier`; no additional top-level fields;
