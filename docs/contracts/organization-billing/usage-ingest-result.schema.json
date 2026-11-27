@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://drycc.cc/contracts/organization-billing/usage-ingest-result.schema.json",
+  "title": "Drycc Organization Billing Usage Ingest Result",
+  "description": "The HTTP 202 acknowledgement envelope returned by POST {WORKFLOW_MANAGER_URL}/usage/. Exactly one result row is returned per unique submitted identifier, in first-seen order. The whole batch is durably persisted before the acknowledgement is sent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["results"],
+  "properties": {
+    "results": {
+      "type": "array",
+      "description": "One row per unique identifier in the submitted batch.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["identifier", "status"],
+        "properties": {
+          "identifier": {
+            "type": "string",
+            "description": "The submitted event identifier. The receiver reports it best-effort; a malformed event may echo an identifier that does not satisfy the event schema's pattern."
+          },
+          "status": {
+            "enum": ["accepted", "pending", "duplicate", "rejected"],
+            "description": "accepted: newly persisted and attributed to an Organization. pending: newly persisted but unassigned, with a reason. duplicate: an identical event was already persisted; the original result is returned and no second billable event is created. rejected: permanent rejection, with a sanitized reason; retrying will not change the outcome."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Sanitized, human-readable reason. Present on pending and rejected rows only; never a credential or raw payload."
+          }
+        }
+      }
+    }
+  }
+}

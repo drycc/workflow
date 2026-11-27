@@ -1,0 +1,266 @@
+{
+  "contract": "organization-billing usage ingestion",
+  "endpoint": "POST {WORKFLOW_MANAGER_URL}/usage/",
+  "success_status": 202,
+  "cluster_identity": "The delivering Cluster is resolved from the Controller service credential and the cluster-scoped route; the event payload carries no Cluster field.",
+  "scenarios": [
+    {
+      "name": "attributed-usage-accepted",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "Both events fall inside open WorkspaceBindings and are accepted with Organization attribution.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 1048576,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+        },
+        {
+          "app_id": "88888888-8888-4888-8888-888888888888",
+          "workspace": "66666666-6666-4666-8666-666666666666",
+          "name": "billing-demo-app",
+          "type": "volume",
+          "unit": "bytes",
+          "usage": 5368709120,
+          "kwargs": {
+            "path": "/data"
+          },
+          "timestamp": 1767312000,
+          "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+            "status": "accepted"
+          },
+          {
+            "identifier": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02",
+            "status": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown-workspace-pending",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "The workspace UUID matches no binding Dashboard knows. The event is durably persisted as unassigned with a reason, never silently discarded or treated as zero usage.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "77777777-7777-4777-8777-777777777777",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 2048,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd04"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd04",
+            "status": "pending",
+            "reason": "no covering workspace binding"
+          }
+        ]
+      }
+    },
+    {
+      "name": "uncovered-timestamp-pending",
+      "cluster_uuid": "44444444-4444-4444-8444-444444444444",
+      "notes": "The workspace is known but its only binding closed at 2026-01-01, before the occurrence time. Pending, awaiting commercial reconciliation.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 4096,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd05"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd05",
+            "status": "pending",
+            "reason": "no covering workspace binding"
+          }
+        ]
+      }
+    },
+    {
+      "name": "late-usage-historical-attribution",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "Delivered in 2026 for a 2025-06-15 occurrence. Attribution resolves to the Organization whose binding covered the occurrence time; a later binding never back-bills earlier activity.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 8192,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1749945600,
+          "identifier": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee06"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee06",
+            "status": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate-redelivery",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "Byte-identical redelivery of the accepted event a1...01 after a lost acknowledgement. The original deduplicated result is returned and no second billable event is created.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 1048576,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+            "status": "duplicate"
+          }
+        ]
+      }
+    },
+    {
+      "name": "changed-payload-rejected",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "Same identifier as the accepted event but a different payload. Permanent rejection with a sanitized reason; retries will not change the outcome.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 2097152,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+            "status": "rejected",
+            "reason": "payload mismatch for known identifier"
+          }
+        ]
+      }
+    },
+    {
+      "name": "within-batch-conflict-rejected",
+      "cluster_uuid": "33333333-3333-4333-8333-333333333333",
+      "notes": "Two events in one batch share identifier c3...03 with different payloads. The identifier is rejected once; the rest of the batch is still durably handled.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 1024,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc03"
+        },
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 2048,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1767312000,
+          "identifier": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc03"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc03",
+            "status": "rejected",
+            "reason": "payload mismatch for known identifier"
+          }
+        ]
+      }
+    },
+    {
+      "name": "same-identifier-other-cluster-accepted",
+      "cluster_uuid": "44444444-4444-4444-8444-444444444444",
+      "notes": "Identifier a1...01 was already accepted on cluster alpha. Deduplication identity is (cluster_uuid, identifier), so the beta delivery is a fresh event and is accepted under the beta binding that covers 2025-06-15.",
+      "request": [
+        {
+          "app_id": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+          "workspace": "55555555-5555-4555-8555-555555555555",
+          "name": "billing-demo-app",
+          "type": "network",
+          "unit": "bytes",
+          "usage": 1048576,
+          "kwargs": {
+            "path": "/"
+          },
+          "timestamp": 1749945600,
+          "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+        }
+      ],
+      "response": {
+        "results": [
+          {
+            "identifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01",
+            "status": "accepted"
+          }
+        ]
+      }
+    }
+  ]
+}

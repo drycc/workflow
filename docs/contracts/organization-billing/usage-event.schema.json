@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://drycc.cc/contracts/organization-billing/usage-event.schema.json",
+  "title": "Drycc Organization Billing Usage Event",
+  "description": "The canonical producer-side contract for one Usage event delivered by a commercial Controller to the Dashboard usage ingestion endpoint. The delivering Cluster is resolved from the Controller service credential and the cluster-scoped route; the payload carries no Cluster, Organization, or Payment field. Workflow owns this open contract; the Dashboard receiver may be more tolerant, but producers must stay within it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "app_id",
+    "workspace",
+    "name",
+    "type",
+    "unit",
+    "usage",
+    "kwargs",
+    "timestamp",
+    "identifier"
+  ],
+  "properties": {
+    "app_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Controller-local App UUID."
+    },
+    "workspace": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Controller-local Workspace UUID. The canonical external Workspace identity is (cluster_uuid, workspace_uuid)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "App name the measurement belongs to."
+    },
+    "type": {
+      "enum": ["limits", "network", "volume", "gateway"],
+      "description": "Measured resource class."
+    },
+    "unit": {
+      "enum": ["number", "bytes"],
+      "description": "Unit of the usage value."
+    },
+    "usage": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "description": "Measured amount; a non-negative integer within int64."
+    },
+    "kwargs": {
+      "type": "object",
+      "description": "Free-form measurement context (for example the metered path or limit name)."
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch seconds at occurrence time (occurred_at)."
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Stable producer event identifier (event_id). Deduplication identity is (cluster_uuid, identifier); redelivery must reuse it with an identical payload."
+    }
+  },
+  "$defs": {
+    "usageBatch": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": { "$ref": "#" },
+      "description": "One delivery batch: an array of 1-1000 Usage events sent as the JSON body of POST {WORKFLOW_MANAGER_URL}/usage/."
+    }
+  }
+}
