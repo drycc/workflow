@@ -1,47 +1,47 @@
-# install.sh 陈旧 Cilium BPF 清理 Implementation Plan
+# install.sh Stale Cilium BPF Cleanup Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** install.sh 在全新安装/同机重建场景下自动摘除上一代 Cilium 留在根 cgroup 上的 socket-LB BPF 程序，防止 kube-dns 被劫持（Longhorn 安装失败的根因）。
+**Goal:** install.sh automatically detaches the previous generation's Cilium socket-LB BPF programs left on the root cgroup when installing fresh or rebuilding on the same machine, preventing kube-dns hijacking (the root cause of the Longhorn install failures).
 
-**Architecture:** 新增一个 best-effort 的 bash 清理函数（两阶段：bpf_link detach + 经典 detach），由两个带守卫的调用点触发：`configure_os`（k3s 未运行时）与 `install_network`（本集群无 cilium release 时）。守卫保证永远不会摘除活着的 Cilium 的程序。
+**Architecture:** A best-effort bash cleanup function (two phases: bpf_link detach + classic detach), triggered from two guarded call sites: `configure_os` (when k3s is not running) and `install_network` (when this cluster has no cilium release). The guards guarantee the live Cilium's programs are never detached.
 
-**Tech Stack:** bash（install.sh 既有风格）、bpftool（可选依赖）、helm status、pgrep/systemctl。
+**Tech Stack:** bash (install.sh's existing style), bpftool (optional dependency), helm status, pgrep/systemctl.
 
 **Spec:** `docs/specs/2026-12-01-install-stale-cilium-bpf-cleanup-design.md`
 
 ## Global Constraints
 
-- install.sh 运行于 `set -eo pipefail`：清理函数任何路径都必须返回 0，不得让安装中断。
-- 日志风格沿用 install.sh：`echo -e "\\033[32m---> ...\\033[0m"`（绿）/`\\033[33m`（黄警告）。
-- bpftool 为可选依赖；缺失时仅警告。不引入 jq 依赖。
-- 仅修改 `install.sh` 与本设计/计划文档；**不得提交**用户的未提交文件（`README.md`、`todo.md`、`docs/plans/2026-11-13-organization-billing-integration.md`）。
-- 实测钉死的事实（实现必须依据）：k3s 主进程 comm 为 `k3s-server`（`pgrep -x k3s` 匹配不到，须用子串匹配 `pgrep k3s`）；`bpftool cgroup show /sys/fs/cgroup` 列序为 `ID AttachType AttachFlags Name` 且带表头；`bpftool link show` 中 cgroup link 为两行一组（`N: cgroup  prog P` + 缩进的 `cgroup_id C  attach_type T`）；Cilium 程序名以 `cil_` 开头。
+- install.sh runs under `set -eo pipefail`: every path of the cleanup function must return 0 and must never abort the installation.
+- Log style follows install.sh: `echo -e "\\033[32m---> ...\\033[0m"` (green) / `\\033[33m` (yellow warning).
+- bpftool is an optional dependency; only warn when it is missing. Do not introduce a jq dependency.
+- Only modify `install.sh` and this design/plan documentation; **do not commit** the user's uncommitted files (`README.md`, `todo.md`, `docs/plans/2026-11-13-organization-billing-integration.md`).
+- Facts pinned by live observation (the implementation must rely on them): the k3s main process comm is `k3s-server` (`pgrep -x k3s` matches nothing; use the substring match `pgrep k3s`); `bpftool cgroup show /sys/fs/cgroup` prints an `ID AttachType AttachFlags Name` header and rows; in `bpftool link show` a cgroup link spans two lines (`N: cgroup  prog P` + the indented `cgroup_id C  attach_type T`); Cilium program names start with `cil_`.
 
 ## Review Focus
 
-最可能咬人的五类输入/失效模式及钉住它们的验证：
+The five input classes / failure modes most likely to bite, and the verification that pins each:
 
-1. **活集群误摘**：守卫漏判运行中的 k3s（`pgrep -x k3s` 陷阱）→ 会摘掉活 Cilium。钉住：server-7-8 活集群上验证守卫判据命中（k3s-server 进程 + helm release 存在）。
-2. **set -e 中断安装**：函数内某命令非零退出导致整个安装退出。钉住：`bash -n` + 在活集群上以"detach 替换为 echo"的干跑副本完整执行函数（顺带证明解析循环）。
-3. **bpftool 缺失**：新机器无 bpftool → 必须走警告分支且返回 0。钉住：屏蔽 /usr/sbin 的 PATH 下运行函数。
-4. **陈旧程序摘不掉**（旧内核经典挂载/未知持有者）→ 必须显式警告建议重启节点，而不是静默成功。钉住：干跑副本末尾的残留计数逻辑（对 11 个 live 程序打印 warning）。
-5. **helm 二进制缺失时守卫误判**：`helm status` 因 command not found 返回 127 被当成"无 release"→ 在有活 Cilium 的集群上触发清理。钉住：守卫须先 `command -v helm`。
+1. **Sweeping a live cluster**: a guard missing a running k3s (the `pgrep -x k3s` trap) would detach the live cluster's Cilium. Pinned by: verifying both guard criteria hit on the live server-7-8 cluster (k3s-server process + helm release present).
+2. **set -e aborts the installer**: any command inside the function returning non-zero could abort the whole install. Pinned by: `bash -n` plus executing the full function on the live cluster through a dry-run copy with detach replaced by echo (which also proves the parse loop).
+3. **bpftool missing**: fresh machines without bpftool must take the warning branch and return 0. Pinned by: running the function under a PATH that excludes /usr/sbin.
+4. **Stale programs that cannot be detached** (old-kernel classic attach / unknown holders) must produce an explicit reboot-advising warning, not a silent success. Pinned by: the residual-count logic at the end of the dry-run copy (warning printed for 11 live programs).
+5. **Guard misjudging when the helm binary is missing**: `helm status` returning 127 (command not found) must not be read as "no release" and trigger cleanup on a cluster with live Cilium. Pinned by: the guard checking `command -v helm` first.
 
 ---
 
-### Task 1: `cleanup_stale_cilium_bpf` 函数与两个守卫调用点
+### Task 1: the `cleanup_stale_cilium_bpf` function and its two guarded call sites
 
 **Files:**
-- Modify: `install.sh`（函数定义置于 `configure_os` 之前；调用点分别在 `configure_os` 的 bpffs mount 之后、`install_network` 的起始 echo 之后）
+- Modify: `install.sh` (function definition before `configure_os`; call sites after the bpffs mount inside `configure_os`, and after the opening echo inside `install_network`)
 
 **Interfaces:**
-- Consumes: 无（首个任务）。
-- Produces: bash 函数 `cleanup_stale_cilium_bpf`（无参数，恒返回 0）；`configure_os`/`install_network` 内新增守卫调用块。后续验证任务按函数名独立调用该函数。
+- Consumes: none (first task).
+- Produces: bash function `cleanup_stale_cilium_bpf` (no arguments, always returns 0); new guard blocks inside `configure_os`/`install_network`. Later verification steps invoke the function by name.
 
-- [ ] **Step 1: 在 install.sh 中实现函数与调用点**
+- [ ] **Step 1: Implement the function and call sites in install.sh**
 
-函数体（含实测格式注释；awk 解析是经验格式，不在签名层面可推导，故完整给出）：
+Function body (with observed-format comments; the awk parsing is empirical and not derivable from the signature, so it is given in full):
 
 ```bash
 # cleanup_stale_cilium_bpf detaches Cilium socket-LB BPF programs that
@@ -107,7 +107,7 @@ function cleanup_stale_cilium_bpf {
 }
 ```
 
-`configure_os` 中 bpffs mount 行之后插入（守卫：k3s 在运行则跳过；无法探测则视为在运行，宁跳勿摘）：
+Insert into `configure_os` after the bpffs mount line (guard: skip while k3s runs; when detection is impossible, assume running - prefer skipping over sweeping):
 
 ```bash
   # Remove Cilium BPF residue from previous clusters before (re)installing
@@ -130,7 +130,7 @@ function cleanup_stale_cilium_bpf {
   fi
 ```
 
-`install_network` 的起始 echo 之后插入（守卫：本集群已有 cilium release 则跳过；helm 二进制缺失也跳过，防 127 误判）：
+Insert into `install_network` after the opening echo (guard: skip when this cluster already has the cilium release; also skip when the helm binary is missing, to avoid misreading 127):
 
 ```bash
   # Remove Cilium BPF residue from previous clusters before installing
@@ -141,34 +141,34 @@ function cleanup_stale_cilium_bpf {
   fi
 ```
 
-- [ ] **Step 2: 本地语法检查**
+- [ ] **Step 2: Local syntax check**
 
 Run: `bash -n install.sh`
-Expected: 无输出（退出码 0）。
+Expected: no output (exit 0).
 
-- [ ] **Step 3: 上传 server-7-8 并做干跑验证（不真摘 live 程序）**
+- [ ] **Step 3: Upload to server-7-8 and dry-run (do not really detach live programs)**
 
-上传 `install.sh` 到 `/tmp/install.sh`；再生成把两处 detach 替换为 echo 的干跑副本 `/tmp/install-dryrun.sh`（`sed -e 's|bpftool link detach id|echo DRYRUN-detach-link|' -e 's|bpftool cgroup detach /sys/fs/cgroup|echo DRYRUN-detach-prog|'`）。
+Upload `install.sh` to `/tmp/install.sh`; generate a dry-run copy `/tmp/install-dryrun.sh` with both detach commands replaced by echo (`sed -e 's|bpftool link detach id|echo DRYRUN-detach-link|' -e 's|bpftool cgroup detach /sys/fs/cgroup|echo DRYRUN-detach-prog|'`).
 
 Run: `ssh root@server-7-8 'bash /tmp/install-dryrun.sh cleanup_stale_cilium_bpf'`
-Expected: 11 行 `DRYRUN-detach-link`（live 代 11 个 cgroup link 被正确解析枚举）+ 黄色 warning "11 cil_ BPF program(s) still attached"（残留计数逻辑生效）+ 退出码 0（set -e 安全）。
+Expected: 11 `DRYRUN-detach-link` lines (the live generation's 11 cgroup links correctly parsed and enumerated) + the yellow warning "11 cil_ BPF program(s) still attached" (residual-count logic works) + exit 0 (set -e safe).
 
-- [ ] **Step 4: 守卫判据在活集群上验证**
+- [ ] **Step 4: Verify guard criteria on the live cluster**
 
-Run（server-7-8）: `pgrep k3s`（命中 k3s-server）；`helm status cilium -n kube-system`（release 存在）。
-Expected: 两个守卫都命中 → `configure_os`/`install_network` 路径都会跳过清理。
+Run (server-7-8): `pgrep k3s` (hits k3s-server); `helm status cilium -n kube-system` (release exists).
+Expected: both guards hit -> the `configure_os`/`install_network` paths both skip cleanup.
 
-- [ ] **Step 5: bpftool 缺失分支验证**
+- [ ] **Step 5: Verify the bpftool-missing branch**
 
-Run（server-7-8）: `PATH=/usr/local/bin:/usr/bin:/bin bash /tmp/install.sh cleanup_stale_cilium_bpf`
-Expected: 黄色警告（bpftool not found + 建议重启）且退出码 0。
+Run (server-7-8): `PATH=/usr/local/bin:/usr/bin:/bin bash /tmp/install.sh cleanup_stale_cilium_bpf`
+Expected: the yellow warning (bpftool not found + reboot advice) and exit 0.
 
-- [ ] **Step 6: 真实调用点幂等验证（`install_network` 在活集群重跑）**
+- [ ] **Step 6: Idempotent verification of the real call site (`install_network` re-run on the live cluster)**
 
-Run（server-7-8）: `cd /root && source export.sh; bash /tmp/install.sh install_network`
-Expected: 守卫跳过清理（无 detach 日志）；helm upgrade cilium 幂等完成；`cilium` pod 无重启、DNS 仍正常。
+Run (server-7-8): `cd /root && source export.sh; bash /tmp/install.sh install_network`
+Expected: the guard skips cleanup (no detach logs); the cilium helm upgrade completes idempotently; no cilium pod restarts and DNS stays healthy.
 
-- [ ] **Step 7: 提交并推送**
+- [ ] **Step 7: Commit and push**
 
 ```bash
 git add install.sh docs/specs/2026-12-01-install-stale-cilium-bpf-cleanup-design.md docs/plans/2026-12-01-install-stale-cilium-bpf-cleanup.md
@@ -176,4 +176,9 @@ git commit -m "fix(install): clean stale Cilium socket-LB BPF programs before (r
 git push
 ```
 
-注意：`git status` 中用户的 `README.md`/`todo.md`/`docs/plans/2026-11-13-organization-billing-integration.md` 保持未提交。
+Note: keep the user's uncommitted `README.md`/`todo.md`/`docs/plans/2026-11-13-organization-billing-integration.md` out of the commit.
+
+## Execution Record
+
+- Task 1 executed inline (executing-plans). All steps verified on server-7-8; see the ledger at `.superpowers/sdd/2026-12-01-install-stale-cilium-bpf-cleanup/progress.md`.
+- Post-review hardening (commits 0801688a, 9df3185a): `set -e` safety of the residual-count assignment (`|| true`), field-flexible parsing of collapsed cgroup rows, a live-agent guard (`stale_cilium_cleanup_needed`), and tcx link coverage - each verified by mock-driven RED->GREEN on server-7-8; the spec is the authoritative description of the final behavior.

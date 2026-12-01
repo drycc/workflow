@@ -4,6 +4,14 @@
 > changing cross-component architecture, charts, installation, or integration
 > documentation. Do not describe target designs as already implemented.
 
+## Language
+
+All repository-tracked text must be in English: commit messages, code and
+chart comments, design docs and implementation plans, installer log
+messages, and PR/issue text. Do not mix languages in tracked files;
+translate before committing. Conversation with the human partner may use
+whatever language they prefer.
+
 ## Project Purpose
 
 Drycc Workflow packages and documents the open-source CaaS platform. Individual
@@ -197,3 +205,5 @@ up the freshly published dependency charts.
 - Do not cascade Organization archival or Workspace unbinding into resource
   deletion.
 - Do not treat installation scripts as harmless test commands.
+- Do not write commit messages, comments, or documentation in a language
+  other than English (see Language above).

@@ -101,11 +101,29 @@ function install_helm {
   echo -e "\\033[32m---> helm install completed!\\033[0m"
 }
 
+# helm_clean_poisoned_cache removes helm repository cache entries whose
+# content is an HTML page. A rate-limited or misbehaving mirror can serve
+# an HTML error page with status 200; helm then caches it as chart
+# content, and every retry reuses the bad file ("does not appear to be a
+# gzipped archive; got 'text/html'"). Real charts are gzip data, so the
+# first bytes never look like HTML. Best-effort, never fails.
+function helm_clean_poisoned_cache {
+  local cache_dir="${HELM_CACHE_HOME:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/helm}/content"
+  [ -d "${cache_dir}" ] || return 0
+  find "${cache_dir}" -type f -name '*.chart' 2>/dev/null | while read -r f; do
+    if head -c 256 "${f}" 2>/dev/null | grep -aqiE '<html|<!doctype html'; then
+      rm -f "${f}" && echo -e "\\033[33m---> Warning: removed poisoned helm cache entry ${f} (mirror served HTML instead of the chart).\\033[0m"
+    fi
+  done
+  return 0
+}
+
 # helm_upgrade wraps "helm upgrade --install" with retry logic and a default timeout.
 # Usage: helm_upgrade <release> <chart> [helm-options...]
 #   HELM_MAX_RETRIES    - max number of retry attempts (default: 3)
 #   HELM_RETRY_INTERVAL - seconds between retries (default: 10)
 # A default timeout of 10m0s is applied unless --timeout is explicitly passed.
+# Retries clear poisoned chart cache entries first (see helm_clean_poisoned_cache).
 function helm_upgrade {
   local max_retries=${HELM_MAX_RETRIES:-3}
   local retry_interval=${HELM_RETRY_INTERVAL:-10}
@@ -120,11 +138,13 @@ function helm_upgrade {
   if [[ "$has_timeout" == "false" ]]; then
     timeout_args=(--timeout 10m0s)
   fi
+  helm_clean_poisoned_cache
   for (( attempt=1; attempt<=max_retries; attempt++ )); do
     if helm upgrade --install "$@" "${timeout_args[@]}"; then
       return 0
     fi
     if [[ $attempt -lt $max_retries ]]; then
+      helm_clean_poisoned_cache
       echo -e "\\033[33m---> Warning: helm upgrade --install failed (attempt $attempt/$max_retries), retrying in ${retry_interval}s...\\033[0m"
       sleep "$retry_interval"
     fi
@@ -133,14 +153,18 @@ function helm_upgrade {
   return 1
 }
 
-# cleanup_stale_cilium_bpf detaches Cilium socket-LB BPF programs that
-# previous cluster generations left attached to the root cgroup.
-# k3s-uninstall stops processes but never removes these programs, and k3s
-# reassigns the same service VIPs on every rebuild (kube-dns 10.43.0.10):
-# a stale generation keeps rewriting connect() to dead pod IPs and breaks
-# DNS cluster-wide. Call this only when no live Cilium exists - the guards
-# at both call sites ensure that. Best-effort: warns when bpftool is
-# unavailable. Never returns non-zero (install.sh runs under set -e).
+# cleanup_stale_cilium_bpf detaches Cilium BPF programs that previous
+# cluster generations left attached: socket-LB cgroup programs AND tcx
+# datapath programs (from/to_host, from/to_netdev, from_container,
+# from/to_overlay). k3s-uninstall stops processes but never removes them,
+# and the devices they sit on survive it - physical NICs persist, and
+# cilium_host/cilium_net are not deleted either. k3s reassigns the same
+# service VIPs on every rebuild (kube-dns 10.43.0.10), so a stale
+# generation keeps rewriting connect() to dead pod IPs, and stacked stale
+# tcx programs drop host<->pod and pod->Service traffic on the new
+# cluster. Call this only when no live Cilium exists - the guards at both
+# call sites ensure that. Best-effort: warns when bpftool is unavailable.
+# Never returns non-zero (install.sh runs under set -e).
 function cleanup_stale_cilium_bpf {
   if ! command -v bpftool >/dev/null 2>&1; then
     echo -e "\\033[33m---> Warning: bpftool not found, cannot clean stale Cilium BPF programs.\\033[0m"
@@ -149,10 +173,12 @@ function cleanup_stale_cilium_bpf {
     return 0
   fi
   local detached=0
-  # Phase 1: Cilium attaches socket-LB programs via bpf_link; the classic
-  # detach API cannot remove those ("failed to detach program").
-  # bpftool link show prints two lines per link:
-  #   "N: cgroup  prog P" followed by "  cgroup_id C  attach_type T"
+  # Phase 1: modern Cilium attaches programs via bpf_link (cgroup and tcx);
+  # the classic detach API cannot remove those ("failed to detach program").
+  # bpftool link show prints a header line per link ("N: <type>  prog P")
+  # followed by a detail line. cgroup links carry the cgroup on the detail
+  # line ("cgroup_id C  attach_type T"), so they are emitted when that line
+  # arrives; tcx links are fully identified by the header line.
   local link_id prog_id
   while read -r link_id prog_id; do
     if [[ -z "${link_id}" ]]; then continue; fi
@@ -163,28 +189,39 @@ function cleanup_stale_cilium_bpf {
       fi
     fi
   done < <(bpftool link show 2>/dev/null | awk '
-    /^[0-9]+: cgroup +prog +[0-9]+/ {
+    /^[0-9]+: (cgroup|tcx) +prog +[0-9]+/ {
       link_id = $1; sub(/:/, "", link_id)
       for (i = 1; i <= NF; i++) if ($i == "prog") prog_id = $(i + 1)
+      if ($2 == "tcx") { print link_id, prog_id; pend = 0; next }
       pend = 1; next
     }
     pend && $1 == "cgroup_id" { print link_id, prog_id; pend = 0 }
   ')
   # Phase 2: older Cilium versions attach classically; this API works for
   # those and harmlessly fails for link-attached programs.
-  # bpftool cgroup show prints "ID AttachType AttachFlags Name" + header.
+  # bpftool cgroup show prints "ID AttachType AttachFlags Name" + header,
+  # but AttachFlags prints as an empty string when no flags are set, which
+  # collapses the row to 3 columns - so parse with awk scanning fields for
+  # the cil_* name instead of positional read.
   local attach_type prog_name
-  while read -r prog_id attach_type _flags prog_name; do
-    case "${prog_id}" in ""|*[!0-9]*) continue ;; esac
-    case "${prog_name}" in cil_*)
-      if bpftool cgroup detach /sys/fs/cgroup "${attach_type}" id "${prog_id}" 2>/dev/null; then
-        detached=$((detached + 1))
-        echo -e "\\033[32m---> Detached stale Cilium BPF program ${prog_id} (${prog_name})\\033[0m"
-      fi
-      ;; esac
-  done < <(bpftool cgroup show /sys/fs/cgroup 2>/dev/null)
+  while read -r prog_id attach_type prog_name; do
+    if [[ -z "${prog_id}" ]]; then continue; fi
+    if bpftool cgroup detach /sys/fs/cgroup "${attach_type}" id "${prog_id}" 2>/dev/null; then
+      detached=$((detached + 1))
+      echo -e "\\033[32m---> Detached stale Cilium BPF program ${prog_id} (${prog_name})\\033[0m"
+    fi
+  done < <(bpftool cgroup show /sys/fs/cgroup 2>/dev/null | awk '
+    $1 ~ /^[0-9]+$/ {
+      for (i = 3; i <= NF; i++) if ($i ~ /^cil_/) { print $1, $2, $i; break }
+    }
+  ')
+  # The residual count must tolerate the same collapsed columns, and a
+  # failing query (e.g. EPERM) must not abort the installer under set -e:
+  # awk prints a number via END even on empty input, and || true keeps the
+  # assignment benign.
   local remaining
-  remaining=$(bpftool cgroup show /sys/fs/cgroup 2>/dev/null | awk '$4 ~ /^cil_/ { n++ } END { print n + 0 }')
+  remaining=$(bpftool cgroup show /sys/fs/cgroup 2>/dev/null \
+    | awk '{ for (i = 3; i <= NF; i++) if ($i ~ /^cil_/) { n++; break } } END { print n + 0 }') || true
   if [[ "${detached}" -gt 0 ]]; then
     echo -e "\\033[32m---> Removed ${detached} stale Cilium BPF program(s) from previous clusters.\\033[0m"
   fi
@@ -193,6 +230,25 @@ function cleanup_stale_cilium_bpf {
     echo -e "\\033[33m---> Reboot this node before installing to clear them completely.\\033[0m"
   fi
   return 0
+}
+
+# stale_cilium_cleanup_needed reports whether cleanup_stale_cilium_bpf
+# should run before installing Cilium: true only when this node has no
+# cilium helm release AND no running cilium agent. The agent check is the
+# authoritative one: helm exit 1 covers both "release: not found" and
+# transient failures (apiserver briefly unreachable), so only a live agent
+# proves that live socket-LB programs must stay attached. When pgrep is
+# unavailable the answer is "not needed" (never sweep blindly).
+function stale_cilium_cleanup_needed {
+  if ! command -v pgrep >/dev/null 2>&1; then
+    return 1
+  fi
+  if command -v helm >/dev/null 2>&1 \
+    && ! helm status cilium -n kube-system >/dev/null 2>&1 \
+    && ! pgrep cilium-agent >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
 }
 
 # configure_os tunes kernel parameters and OS settings for Kubernetes workloads.
@@ -523,9 +579,10 @@ function install_network() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install network...\\033[0m"
   # Remove Cilium BPF residue from previous clusters before installing
-  # Cilium. Guard: an existing cilium release means live Cilium whose
-  # programs must stay attached (also covers the idempotent upgrade path).
-  if command -v helm >/dev/null 2>&1 && ! helm status cilium -n kube-system >/dev/null 2>&1; then
+  # Cilium. Guard: live Cilium must keep its programs attached - see
+  # stale_cilium_cleanup_needed (cilium helm release OR running cilium
+  # agent; also covers the idempotent upgrade path).
+  if stale_cilium_cleanup_needed; then
     cleanup_stale_cilium_bpf
   fi
   kubernetes_service_host=$(ip -o route get 8.8.8.8 2>/dev/null | sed -n 's/.*src \([0-9.]\+\).*/\1/p')
@@ -756,7 +813,6 @@ database:
   resources:
     limits:
       memory: 2512Mi
-      hugepages-2Mi: 256Mi
   persistence:
     enabled: true
     size: ${DATABASE_PERSISTENCE_SIZE:-5Gi}

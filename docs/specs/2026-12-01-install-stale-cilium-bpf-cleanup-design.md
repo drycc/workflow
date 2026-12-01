@@ -1,77 +1,161 @@
-# install.sh 陈旧 Cilium BPF 清理设计
+# install.sh Stale Cilium BPF Cleanup Design
 
-- 日期: 2026-12-01
-- 状态: approved（方案 A，用户选定）
-- 范围: `install.sh` 安装器加固（仅本仓库）
+- Date: 2026-12-01
+- Status: approved (option A, selected by the user)
+- Scope: hardening the `install.sh` installer (this repository only)
 
-## 背景与根因
+## Background and Root Cause
 
-server-7-8 验收环境 Longhorn 反复安装失败，根因链（证据闭环）：
+Longhorn repeatedly failed to install on the server-7-8 acceptance
+environment. The root-cause chain (evidence closed):
 
-1. `k3s-uninstall` 终止进程，但**不摘除** Cilium socket-LB 程序挂在根 cgroup
-   （`/sys/fs/cgroup`）上的 bpf_link；程序与冻结的 services/backends map 一起残留。
-2. 同机重建 k3s 时，k3s 给 kube-dns 分配**相同的 VIP**（10.43.0.10）。陈旧一代
-   程序在 socket 层把 `connect(10.43.0.10:53)` DNAT 到旧集群已死的 CoreDNS Pod IP。
-3. 现场实测：根 cgroup 以 `multi` 标志堆叠了 **3 代**程序，全集群 pod 的
-   kube-dns 查询超时，longhorn-manager 因 webhook 不可达反复 fatal；
-   apiserver VIP 仅因两代集群的旧 backend 恰好同为节点 IP:6443 而幸存。
-4. `cilium-dbg monitor --type drop` 捕获 `drop (Stale or unroutable IP) bpf_host.c`。
+1. `k3s-uninstall` stops processes but never removes the bpf_links that
+   attach Cilium socket-LB programs to the root cgroup (`/sys/fs/cgroup`);
+   the programs stay behind together with their frozen services/backends
+   maps.
+2. When k3s is rebuilt on the same machine, k3s assigns the **same VIP**
+   to kube-dns (10.43.0.10). A stale generation rewrites
+   `connect(10.43.0.10:53)` at the socket layer, DNAT-ing it to the dead
+   CoreDNS pod IP of the old cluster.
+3. Live observation: three generations of programs stacked on the root
+   cgroup with the `multi` flag. Every pod's kube-dns query timed out and
+   longhorn-manager kept dying because its webhook was unreachable; the
+   apiserver VIP survived only because both generations' stale backend
+   happened to be the same node IP:6443.
+4. `cilium-dbg monitor --type drop` captured
+   `drop (Stale or unroutable IP) bpf_host.c`.
 
-手工修复：`bpftool link detach id <link>` 摘除两代陈旧程序后 DNS 立即恢复，
-Longhorn 安装与 PVC 端到端验证（Bound → attached/healthy → 写入读回 → 删除）全部通过。
+**Second live falsification (real rebuild acceptance, 2026-12-01
+evening)**: cleaning only the cgroup layer is not enough. After
+uninstalling k3s, the previous generation's **tcx datapath programs**
+(`from_host`/`to_host`/`from_netdev`/`to_netdev`) remain attached to
+**persistent devices** - physical NICs do not disappear, and
+`k3s-uninstall` does not delete the `cilium_host`/`cilium_net` devices
+either. The new cluster's agent stacks its attachments on top; the stale
+generation runs first with frozen maps and drops all host<->pod and
+pod->Service traffic (kubelet probe timeouts, coredns and
+metallb-controller crash loops, metallb helm failure). After detaching
+the stale tcx links and restarting the agent, the dataplane returned to
+a single generation and every symptom disappeared.
 
-**每次同机重建集群都会重新装填这颗雷**（k3s 每次都分配相同的服务 VIP）。
+Manual remediation: detaching the two stale generations with
+`bpftool link detach id <link>` immediately restored DNS, and Longhorn
+installed with the full PVC end-to-end check passing (Bound ->
+attached/healthy -> write-and-read-back -> delete).
 
-## 目标
+**Every rebuild of a cluster on the same machine reloads this mine**
+(k3s assigns the same service VIPs every time).
 
-- 全新安装/卸载后重建的机器，kube-dns 不再被上一代 Cilium BPF 劫持。
-- 永不摘除**活着的** Cilium（当前集群）的程序。
-- 无 bpftool 的机器优雅降级：警告并建议重建前重启节点，不阻断安装。
+## Goals
 
-## 非目标
+- Fresh machines and machines rebuilt after an uninstall no longer have
+  kube-dns hijacked by the previous generation's Cilium BPF programs.
+- Never detach programs belonging to **live** Cilium (the current
+  cluster).
+- Degrade gracefully on machines without bpftool: warn, suggest a reboot
+  before rebuilding, and do not abort the installation.
 
-- 不清理 tc/tcx 挂载（残留链路指向已消失的网卡，无害）。
-- 不管理 Cilium 的 bpffs pin 文件（由 agent 自身负责）。
-- 不做第三方 CNI 的迁移/清理逻辑；不做节点重启编排。
+## Non-Goals
 
-## 方案
+- Not cleaning **legacy (non-tcx) tc filter** attachments: legacy tc
+  attachments produce no bpf_link object and cannot be detached via
+  link detach; they only affect old Cilium on pre-6.2 kernels and are
+  covered by the fallback "reboot before rebuilding" advice. tcx (the
+  default on modern kernels/Cilium) is fully covered.
+- Not managing Cilium's bpffs pin files (the agent owns those).
+- No migration/cleanup logic for third-party CNIs; no node-reboot
+  orchestration.
 
-新增 `cleanup_stale_cilium_bpf()`，两个带守卫的调用点：
+## Design
 
-| 调用点 | 守卫（命中即跳过清理） | 覆盖场景 |
+A new `cleanup_stale_cilium_bpf()` with two guarded call sites:
+
+| Call site | Guard (skip cleanup when hit) | Covered scenarios |
 |---|---|---|
-| `configure_os`（`install_k3s_server` / `install_k3s_agent` 均最先调用） | k3s 在运行：`pgrep k3s`（k3s 主进程 comm 实测为 `k3s-server`，不能用 `pgrep -x k3s`）或 `systemctl is-active k3s\|k3s-agent` | 全新机器安装；卸载后重建 |
-| `install_network`（helm 安装 Cilium 之前） | 集群中已存在 cilium helm release（`helm status cilium -n kube-system`） | 用户手工重建 k3s 后选择性运行 `install.sh install_network` |
+| `configure_os` (first thing `install_k3s_server` / `install_k3s_agent` call) | k3s is running: `pgrep k3s` (the k3s main process comm is `k3s-server` in practice, so `pgrep -x k3s` matches nothing); falls back to `systemctl is-active k3s` / `k3s-agent` when pgrep is unavailable; when neither probe is available, assume running (prefer skipping over sweeping) | fresh machine installs; rebuilds after uninstall |
+| `install_network` (before the Cilium helm install, decided by `stale_cilium_cleanup_needed`) | this cluster already has the cilium helm release (`helm status cilium -n kube-system`), **or** a `cilium-agent` process is running on the node (`pgrep cilium-agent`). A running agent is the authoritative signal: helm exit 1 cannot distinguish "release missing" from a transient failure (apiserver briefly unreachable); only a live agent proves live programs must stay. When pgrep is unavailable, conservatively return "cleanup not needed" | selectively running `install.sh install_network` after a manual k3s rebuild |
 
-安全性论证：两个调用点的守卫都保证"当前集群没有活着的 Cilium"——此时根
-cgroup 上所有 `cil_*` 程序**按定义必属旧集群**，可安全全量摘除。守卫判据
-均在 server-7-8 实测验证（k3s 运行中 → pgrep 命中；cilium release 存在 →
-helm status 成功）。
+Safety argument: the guards at both call sites guarantee "no live
+Cilium on this node" - at that point every `cil_*` program on the root
+cgroup and the persistent devices **belongs to a previous cluster by
+definition**, so detaching all of them is safe. Both guard directions
+were verified live on server-7-8 (k3s running -> pgrep hits; cilium
+release present -> helm status succeeds; mocked failing helm + live
+cilium-agent -> cleanup skipped).
 
-清理逻辑（best-effort，两阶段）：
+Cleanup logic (best-effort, two phases):
 
-1. 解析 `bpftool link show`：提取 cgroup link 的 `(link_id, prog_id)`，
-   prog 名以 `cil_` 开头 → `bpftool link detach id <link_id>`。
-   覆盖 Cilium 的 bpf_link 挂载（本例实测形态；经典 detach API 对其无效）。
-2. 解析 `bpftool cgroup show /sys/fs/cgroup`（跳过表头，列序
-   `ID AttachType AttachFlags Name`）：剩余 `cil_*` 行 →
-   `bpftool cgroup detach /sys/fs/cgroup <attach_type> id <prog_id>`。
-   兜底旧版 Cilium 的经典 multi 挂载；对 link 挂载的程序该 API 报
-   failed to detach，无副作用。
-3. 复查残留计数；若根 cgroup 仍有 `cil_*` 程序则黄色警告，建议重建前重启节点。
+1. Parse `bpftool link show`: extract `(link_id, prog_id)` for both
+   **cgroup and tcx** bpf_links (a cgroup link's pairing line is
+   `cgroup_id ...`; a tcx link's header line is already complete),
+   detach those whose prog name starts with `cil_` via
+   `bpftool link detach id <link_id>`. Covers Cilium's bpf_link
+   attachments (socket-LB cgroup programs + datapath tcx programs);
+   the classic detach API cannot remove those.
+2. Parse `bpftool cgroup show /sys/fs/cgroup` (skip the header): scan
+   for `cil_*` program names with awk, then run
+   `bpftool cgroup detach /sys/fs/cgroup <attach_type> id <prog_id>`.
+   Do not parse by fixed column positions: bpftool prints AttachFlags
+   as `""` when empty, collapsing the row to 3 columns (verified
+   against bpftool's cgroup.c source). This is the fallback for older
+   Cilium's classic multi attachments; for link-attached programs the
+   API fails harmlessly.
+3. Re-check the residual count (same awk scan rule); if `cil_*`
+   programs remain on the root cgroup, emit a yellow warning advising
+   a reboot before rebuilding. The count command carries `|| true`: a
+   failing bpftool query (e.g. EPERM) must not abort the installer
+   (install.sh runs under `set -eo pipefail`, where a bare assignment
+   propagates a non-zero status).
 
-bpftool 缺失时：打印警告并 `return 0`（不阻断安装）。
+When bpftool is missing: print a warning and `return 0` (do not block
+the installation).
 
-## 备选方案（已否决）
+## Alternatives Considered (Rejected)
 
-- 仅文档说明（README 注明重建前重启节点）：雷仍在，依赖人工记忆。
-- 安装器强制/建议重启节点：安装器无法替用户编排重启，且对流程破坏过大。
+- Documentation only (a README note advising a reboot before
+  rebuilding): the mine stays armed and relies on human memory.
+- Force or recommend a node reboot from the installer: the installer
+  cannot orchestrate reboots on the user's behalf, and it would disrupt
+  the flow too much.
 
-## 验证
+## Verification
 
-- `bash -n install.sh`。
-- server-7-8 实测两处守卫判据在活集群上均正确命中（跳过清理）。
-- server-7-8 上以 `sed` 把 detach 替换为 echo 的**干跑副本**单独执行清理函数，
-   确认解析循环正确枚举 11 个 live cil_ 链接（证明解析/过滤逻辑有效；
-   守卫保证该函数不会在活集群上被调用）。
-- 无 bpftool 的 PATH 下运行 → 走警告分支。
+- `bash -n install.sh`.
+- Both guard criteria verified live on server-7-8 against a live
+  cluster (cleanup skipped).
+- A **dry-run copy** of the installer (detach commands replaced with
+  echo via sed) executed the cleanup function standalone on server-7-8
+  and correctly enumerated all cil_ links (proving the parse/filter
+  logic; the guards ensure the function never runs against a live
+  cluster).
+- Running under a PATH without bpftool takes the warning branch.
+- Mock-driven RED->GREEN (post-review fix pass, all executed live on
+  server-7-8):
+  - **EPERM**: a mock bpftool making `cgroup show` fail -> before the
+    fix the function died under `set -e` (exit 1); after it, exit 0
+    with no false warning.
+  - **flag-less rows**: a mock emitting a `cil_` row with empty
+    AttachFlags -> before the fix the row was neither detached nor
+    counted (silent success); after it, both.
+  - **transient helm failure**: a fake helm (always exit 1) + a live
+    `cilium-agent` -> before the fix 44 programs would be detached;
+    after it, 0. The guard was tested in all three directions
+    (release present -> skip / fake helm + live agent -> skip / fake
+    helm + no agent -> allowed).
+- Idempotent regression on the live cluster: re-running
+  `install_network` triggered no cleanup, cilium/coredns pod restart
+  counts stayed unchanged, DNS stayed healthy.
+- The design's own acceptance criterion ("a machine rebuilt after an
+  uninstall no longer has kube-dns hijacked") was exercised by a real
+  rebuild on 2026-12-01 evening - **the cgroup-layer cleanup worked as
+  designed** (the log confirmed 33 stale links detached and the DNS VIP
+  no longer hijacked to a dead backend after reinstalling k3s), but it
+  exposed the **tcx-layer gap** (see "Second live falsification"):
+  datapath tcx residue crashed coredns/metallb. The follow-up fix
+  (phase 1 generalized to cgroup|tcx) was verified by mock RED->GREEN
+  (tcx link missed -> enumerated) and a lossless dry-run parse of 128
+  live links; on-site manual detachment of the stale tcx generation +
+  an agent restart restored a single-generation dataplane and
+  metallb installed cleanly. A full rebuild cycle through install.sh
+  with the tcx fix in place has not yet been run end-to-end; it rides
+  along with the full end-to-end acceptance.
