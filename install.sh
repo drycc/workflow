@@ -133,6 +133,68 @@ function helm_upgrade {
   return 1
 }
 
+# cleanup_stale_cilium_bpf detaches Cilium socket-LB BPF programs that
+# previous cluster generations left attached to the root cgroup.
+# k3s-uninstall stops processes but never removes these programs, and k3s
+# reassigns the same service VIPs on every rebuild (kube-dns 10.43.0.10):
+# a stale generation keeps rewriting connect() to dead pod IPs and breaks
+# DNS cluster-wide. Call this only when no live Cilium exists - the guards
+# at both call sites ensure that. Best-effort: warns when bpftool is
+# unavailable. Never returns non-zero (install.sh runs under set -e).
+function cleanup_stale_cilium_bpf {
+  if ! command -v bpftool >/dev/null 2>&1; then
+    echo -e "\\033[33m---> Warning: bpftool not found, cannot clean stale Cilium BPF programs.\\033[0m"
+    echo -e "\\033[33m---> If this machine ran a previous k3s cluster with Cilium, reboot it once\\033[0m"
+    echo -e "\\033[33m---> before installing, or kube-dns may be hijacked by leftover BPF programs.\\033[0m"
+    return 0
+  fi
+  local detached=0
+  # Phase 1: Cilium attaches socket-LB programs via bpf_link; the classic
+  # detach API cannot remove those ("failed to detach program").
+  # bpftool link show prints two lines per link:
+  #   "N: cgroup  prog P" followed by "  cgroup_id C  attach_type T"
+  local link_id prog_id
+  while read -r link_id prog_id; do
+    if [[ -z "${link_id}" ]]; then continue; fi
+    if bpftool prog show id "${prog_id}" 2>/dev/null | grep -q "name cil_"; then
+      if bpftool link detach id "${link_id}" 2>/dev/null; then
+        detached=$((detached + 1))
+        echo -e "\\033[32m---> Detached stale Cilium BPF link ${link_id} (prog ${prog_id})\\033[0m"
+      fi
+    fi
+  done < <(bpftool link show 2>/dev/null | awk '
+    /^[0-9]+: cgroup +prog +[0-9]+/ {
+      link_id = $1; sub(/:/, "", link_id)
+      for (i = 1; i <= NF; i++) if ($i == "prog") prog_id = $(i + 1)
+      pend = 1; next
+    }
+    pend && $1 == "cgroup_id" { print link_id, prog_id; pend = 0 }
+  ')
+  # Phase 2: older Cilium versions attach classically; this API works for
+  # those and harmlessly fails for link-attached programs.
+  # bpftool cgroup show prints "ID AttachType AttachFlags Name" + header.
+  local attach_type prog_name
+  while read -r prog_id attach_type _flags prog_name; do
+    case "${prog_id}" in ""|*[!0-9]*) continue ;; esac
+    case "${prog_name}" in cil_*)
+      if bpftool cgroup detach /sys/fs/cgroup "${attach_type}" id "${prog_id}" 2>/dev/null; then
+        detached=$((detached + 1))
+        echo -e "\\033[32m---> Detached stale Cilium BPF program ${prog_id} (${prog_name})\\033[0m"
+      fi
+      ;; esac
+  done < <(bpftool cgroup show /sys/fs/cgroup 2>/dev/null)
+  local remaining
+  remaining=$(bpftool cgroup show /sys/fs/cgroup 2>/dev/null | awk '$4 ~ /^cil_/ { n++ } END { print n + 0 }')
+  if [[ "${detached}" -gt 0 ]]; then
+    echo -e "\\033[32m---> Removed ${detached} stale Cilium BPF program(s) from previous clusters.\\033[0m"
+  fi
+  if [[ "${remaining}" -gt 0 ]]; then
+    echo -e "\\033[33m---> Warning: ${remaining} cil_ BPF program(s) still attached to the root cgroup.\\033[0m"
+    echo -e "\\033[33m---> Reboot this node before installing to clear them completely.\\033[0m"
+  fi
+  return 0
+}
+
 # configure_os tunes kernel parameters and OS settings for Kubernetes workloads.
 # Includes: iptables cleanup, swap disable, BPF mount, sysctl overrides, CPU governor.
 function configure_os {
@@ -149,6 +211,24 @@ function configure_os {
   swapoff -a 2>/dev/null || true
   sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab 2>/dev/null || true
   mount bpffs -t bpf /sys/fs/bpf 2>/dev/null || echo -e "\\033[33m---> Warning: mount bpffs failed, skipping (container environment?)\\033[0m"
+  # Remove Cilium BPF residue from previous clusters before (re)installing
+  # k3s. Guard: never run while a k3s of a live cluster is up - its Cilium
+  # must stay attached. The k3s process comm is "k3s-server"/"k3s-agent",
+  # so pgrep matches the substring (pgrep -x k3s matches nothing).
+  local k3s_running=false
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep k3s >/dev/null 2>&1 && k3s_running=true
+  elif command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet k3s 2>/dev/null && k3s_running=true
+    systemctl is-active --quiet k3s-agent 2>/dev/null && k3s_running=true
+  else
+    k3s_running=true  # cannot verify: assume a live cluster, never detach
+  fi
+  if [[ "${k3s_running}" == "true" ]]; then
+    echo -e "\\033[33m---> k3s is running; skipping stale Cilium BPF cleanup.\\033[0m"
+  else
+    cleanup_stale_cilium_bpf
+  fi
   mkdir -p /etc/sysctl.d
   cat << EOF > /etc/sysctl.d/99-zzz-override-drycc.conf
 fs.file-max = 2097152
@@ -442,6 +522,12 @@ function check_metallb {
 function install_network() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install network...\\033[0m"
+  # Remove Cilium BPF residue from previous clusters before installing
+  # Cilium. Guard: an existing cilium release means live Cilium whose
+  # programs must stay attached (also covers the idempotent upgrade path).
+  if command -v helm >/dev/null 2>&1 && ! helm status cilium -n kube-system >/dev/null 2>&1; then
+    cleanup_stale_cilium_bpf
+  fi
   kubernetes_service_host=$(ip -o route get 8.8.8.8 2>/dev/null | sed -n 's/.*src \([0-9.]\+\).*/\1/p')
   if [[ -z "$kubernetes_service_host" ]]; then
     kubernetes_service_host=$(ip -o route get default 2>/dev/null | sed -n 's/.*src \([0-9.]\+\).*/\1/p')
