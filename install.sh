@@ -594,7 +594,7 @@ function install_cert_manager() {
     --namespace cert-manager \
     --create-namespace \
     --set clusterResourceNamespace=drycc \
-    --set "extraArgs={--feature-gates=ExperimentalGatewayAPISupport=true}" \
+    --set config.gatewayAPI.enabled=true \
     --set crds.enabled=true --wait $options
   echo -e "\\033[32m---> Cert-manager install completed!\\033[0m"
 }
