@@ -248,43 +248,55 @@ drycc                  Gateway/drycc-gateway + ListenerSet/drycc-listenerset (ga
 with no channel logic, no GitHub release lookup, and no legacy cleanup:
 
 ```bash
+# install_gateway deploys Envoy Gateway as the Gateway API implementation.
+# Installs: Gateway API standard-channel CRDs + Envoy Gateway CRDs (rendered
+# from the envoy-gateway-crds chart, applied with kubectl server-side apply),
+# and the Envoy Gateway controller in GatewayNamespace mode (one Envoy
+# dataplane per Gateway, in the Gateway's own namespace).
+# Usage: install_gateway [helm-options...]
 function install_gateway() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install gateway...\\033[0m"
+  # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
+  # only affects containerd image pulls), so the China mirror is explicit.
+  if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
+    eg_charts_url=oci://docker.m.daocloud.io/envoyproxy
+  else
+    eg_charts_url=oci://docker.io/envoyproxy
+  fi
 
-  # Gateway API standard-channel CRDs (v1.6.1 as bundled by the EG
-  # release, including the safe-upgrades policy) and Envoy Gateway's
-  # own CRDs. Rendered and applied, not helm-installed: the rendered
-  # CRDs exceed the 1MB helm release Secret limit (verified live), so
-  # EG's documented helm template | kubectl apply pattern is used.
-  # All CRDs carry the kubectl field manager; re-rendering on upgrades
-  # applies CRD updates in place.
-  helm template envoy-gateway-crds $PROXY_CHARTS_URL/envoy-gateway-crds \
+  # Gateway API standard-channel CRDs (version bundled by the EG release,
+  # includes the safe-upgrades policy) and Envoy Gateway's own CRDs.
+  # Rendered and applied, not helm-installed: the rendered CRDs exceed the
+  # 1MB helm release Secret limit (verified live), so EG's documented
+  # helm template | kubectl apply pattern is used. All CRDs carry the
+  # kubectl field manager; re-rendering on upgrades applies CRD updates.
+  helm template envoy-gateway-crds ${eg_charts_url}/gateway-crds-helm \
+    --version ${ENVOY_GATEWAY_VERSION} \
     --set crds.gatewayAPI.enabled=true \
     --set crds.gatewayAPI.channel=standard \
     --set crds.envoyGateway.enabled=true \
     | kubectl apply --server-side --force-conflicts -f -
 
   # Envoy Gateway controller. Each Gateway gets its own Envoy dataplane
-  # in the Gateway's namespace (GatewayNamespace mode); the chart's
-  # bundled CRD subchart stays disabled (crds.enabled=false).
-  helm_upgrade envoy-gateway $PROXY_CHARTS_URL/envoy-gateway \
-    -n envoy-gateway-system \
+  # in the Gateway's namespace (GatewayNamespace mode). The chart's
+  # bundled crds/ subchart is install-only and never upgrades CRDs, so
+  # it stays disabled.
+  helm_upgrade envoy-gateway ${eg_charts_url}/gateway-helm \
+    --version ${ENVOY_GATEWAY_VERSION} \
+    -n envoy-gateway-system --create-namespace \
     --set crds.enabled=false \
     --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
-    --set global.imageRegistry=registry.drycc.cc \
     --wait $options
 
-  # GatewayClass + dataplane defaults (1 replica, bounded resources,
-  # Prometheus metrics sink). Named after the implementation, as in
-  # EG's own documentation.
+  # GatewayClass + dataplane defaults (not shipped by any EG chart).
   kubectl apply --server-side -f - <<EOF
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
   name: eg
 spec:
-  controller: gateway.envoyproxy.io/gatewayclass-controller
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
   parametersRef:
     group: gateway.envoyproxy.io
     kind: EnvoyProxy
@@ -306,13 +318,10 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: 500m, memory: 512Mi}
-      # Default is already LoadBalancer; kept explicit for MetalLB.
       envoyService:
         type: LoadBalancer
   telemetry:
     metrics:
-      # Byte-size stats are needed by network-usage metering.
-      # Prometheus sink itself is on by default.
       enableRequestResponseSizesStats: true
 EOF
   echo -e "\\033[32m---> Gateway install completed!\\033[0m"
