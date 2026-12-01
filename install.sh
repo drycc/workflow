@@ -296,24 +296,6 @@ EOF
   fi
 }
 
-# configure_kubectl sets up kubectl defaults, enabling server-side apply by default.
-function configure_kubectl {
-  echo -e "\\033[32m---> Start configuring kubectl defaults\\033[0m"
-  mkdir -p "$HOME/.kube"
-  cat << EOF > "$HOME/.kube/kuberc"
-apiVersion: kubectl.config.k8s.io/v1beta1
-kind: Preference
-defaults:
-  # Default to server-side apply
-  - command: apply
-    options:
-      - name: server-side
-        default: "true"
-EOF
-  chmod 600 "$HOME/.kube/kuberc"
-  echo -e "\\033[32m---> Kubectl defaults configured (server-side apply enabled)\\033[0m"
-}
-
 function configure_kubeconfig {
   if [[ -f /etc/rancher/k3s/k3s.yaml ]] ; then
     export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
@@ -344,7 +326,6 @@ function configure_k3s_mirrors {
 function install_k3s_server {
   configure_os
   install_runtime
-  configure_kubectl
   configure_registry
   configure_k3s_mirrors
   INSTALL_K3S_EXEC="server ${INSTALL_K3S_EXEC} --embedded-registry --flannel-backend=none --disable-network-policy --disable=traefik --disable=servicelb --disable=gateway-api-crd --disable-kube-proxy --cluster-cidr=${CLUSTER_CIDR} --service-cidr=${SERVICE_CIDR}"
@@ -389,7 +370,6 @@ EOF
 function install_k3s_agent {
   configure_os
   install_runtime
-  configure_kubectl
   configure_registry
   configure_k3s_mirrors
   if [[ -n "${K3S_DATA_DIR}" ]] ; then
