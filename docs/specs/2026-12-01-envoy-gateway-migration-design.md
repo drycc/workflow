@@ -461,13 +461,13 @@ Live acceptance (on the target cluster, with the user's approval):
 
 | Subsystem | Authoritative design | Implementation status | Notes |
 | --- | --- | --- | --- |
-| Workflow installer gateway stack | `workflow/docs/specs/2026-12-01-envoy-gateway-migration-design.md` (this document) | `not implemented` | EG + standard-channel CRDs replace the Istio charts in `install_gateway`; `GATEWAY_CLASS=eg` and the two-release chart wiring pending. |
-| Gateway chart (Gateway API objects) | §4.2 of this document; `gateway/charts/gateway` | `not implemented` | All-`v1` routes and EG prerequisites; chart release `v1.1.0` pending. |
-| Controller Gateway API manifests | §4.3 of this document; `controller` repository | `not implemented` | TCPRoute/UDPRoute `v1alpha2` → `v1` in the scheduler and tests pending. |
-| Controller network-usage metering | §4.3 of this document; `controller` repository | `not implemented` | `istio_*` → Envoy dataplane metrics in the promql template and metrics.json pending; metric names verified at implementation. |
-| Envoy Gateway chart and image mirror | §4.4 of this document | `not implemented` | `registry.drycc.cc` mirror of `gateway-helm`, `gateway-crds-helm`, and images pending (operations task). |
+| Workflow installer gateway stack | `workflow/docs/specs/2026-12-01-envoy-gateway-migration-design.md` (this document) | `implemented` | `install_gateway` rewritten (CRDs via helm template + kubectl SSA, EG controller via helm, GatewayClass/eg + EnvoyProxy/eg). Verified live on the test cluster: standard-channel CRDs installed, EG controller Running, HTTP/TCP/UDP routes all passing traffic through a MetalLB IP with the dataplane in the Gateway's namespace. |
+| Gateway chart (Gateway API objects) | §4.2 of this document; `gateway/charts/gateway` | `implemented` | route.yaml renders every route at `v1` (verified by helm template, default and cert-manager-enabled); chart release `v1.1.0`. |
+| Controller Gateway API manifests | §4.3 of this document; `controller` repository | `implemented` | TCPRoute/UDPRoute `v1alpha2` → `v1` in the scheduler with new apiVersion assertions (RED→GREEN); scheduler gateway suite 15/15 and API gateway suite 30/30 green. |
+| Controller network-usage metering | §4.3 of this document; `controller` repository | `partially implemented` | promql template and metrics.json now use Envoy dataplane byte counters (HTTP/TCP/UDP), with metric names verified against a live dataplane's `/stats/prometheus`. The full VictoriaMetrics billing loop is pending until the platform is installed. |
+| Envoy Gateway chart and image sources | §4.4 of this document | `no change required` | Official charts and images are used directly (no drycc registry mirror). Verified on the test cluster: daocloud mirror serves both the OCI charts and the docker.io images. |
 | Cilium CNI | §3 of this document; no separate component design required | `no change required` | Remains CNI-only with `envoy.enabled=false`; its Gateway API implementation stays disabled. |
-| Gateway API CRD and k3s packaging | §3 of this document; no separate component design required | `not implemented` | Both CRD sets are rendered from the `envoy-gateway-crds` chart and applied with kubectl SSA (the chart is not helm-installed due to the release Secret size limit); k3s `--disable=gateway-api-crd` is already in place from the 2026-12-01 repair. |
+| Gateway API CRD and k3s packaging | §3 of this document; no separate component design required | `implemented` | Both CRD sets are rendered from the `envoy-gateway-crds` chart and applied with kubectl SSA (the chart is not helm-installed due to the release Secret size limit, verified live). k3s `--disable=gateway-api-crd` in place. Standard channel v1.6.1 installed and serving traffic on the test cluster. |
 
 ## 8. Documentation Ownership
 

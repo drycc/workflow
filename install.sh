@@ -535,6 +535,13 @@ EOF
 function install_gateway() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install gateway...\\033[0m"
+  # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
+  # only affects containerd image pulls), so the China mirror is explicit.
+  if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
+    eg_charts_url=oci://docker.m.daocloud.io/envoyproxy
+  else
+    eg_charts_url=oci://docker.io/envoyproxy
+  fi
 
   # Gateway API standard-channel CRDs (version bundled by the EG release,
   # includes the safe-upgrades policy) and Envoy Gateway's own CRDs.
@@ -542,7 +549,7 @@ function install_gateway() {
   # 1MB helm release Secret limit (verified live), so EG's documented
   # helm template | kubectl apply pattern is used. All CRDs carry the
   # kubectl field manager; re-rendering on upgrades applies CRD updates.
-  helm template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm \
+  helm template envoy-gateway-crds ${eg_charts_url}/gateway-crds-helm \
     --version ${ENVOY_GATEWAY_VERSION} \
     --set crds.gatewayAPI.enabled=true \
     --set crds.gatewayAPI.channel=standard \
@@ -553,9 +560,9 @@ function install_gateway() {
   # in the Gateway's namespace (GatewayNamespace mode). The chart's
   # bundled crds/ subchart is install-only and never upgrades CRDs, so
   # it stays disabled.
-  helm_upgrade envoy-gateway oci://docker.io/envoyproxy/gateway-helm \
+  helm_upgrade envoy-gateway ${eg_charts_url}/gateway-helm \
     --version ${ENVOY_GATEWAY_VERSION} \
-    -n envoy-gateway-system \
+    -n envoy-gateway-system --create-namespace \
     --set crds.enabled=false \
     --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
     --wait $options
