@@ -211,7 +211,7 @@ drycc                  Gateway/drycc-gateway + ListenerSet/drycc-listenerset (ga
 ```
 
 - **GatewayClass `eg`** (cluster-scoped, created by install_gateway):
-  `spec.controller: gateway.envoyproxy.io/gatewayclass-controller`,
+  `spec.controllerName: gateway.envoyproxy.io/gatewayclass-controller`,
   `spec.parametersRef` → `EnvoyProxy/eg` in `envoy-gateway-system`.
   The class is named after the implementation, matching EG's own
   documentation and quickstart; it is not platform-branded.

@@ -195,8 +195,8 @@ git commit -m "feat: meter network usage via Envoy dataplane metrics; reserve en
 - Modify: `workflow/install.sh:528-595` (whole `install_gateway` function)
 
 **Interfaces:**
-- Consumes: `$PROXY_CHARTS_URL`, `helm_upgrade` helper (install.sh:108), `kubectl` with server-side apply default (configure_kubectl).
-- Produces: two helm releases `envoy-gateway-crds` + `envoy-gateway` in namespace `envoy-gateway-system`; cluster-scoped `GatewayClass/eg` + `EnvoyProxy/eg`; `GATEWAY_CLASS` still flows into generated values at install.sh:671 and install.sh:694 (unchanged call sites).
+- Consumes: `helm_upgrade` helper (install.sh:108), official EG charts (docker.io, or daocloud mirror in cn mode), `kubectl` server-side apply.
+- Produces: CRDs (Gateway API standard + EG's own) rendered from the `envoy-gateway-crds` chart and applied via `kubectl apply --server-side` (the chart is not helm-installed — its rendered CRDs exceed the 1MB release Secret limit); one helm release `envoy-gateway` in namespace `envoy-gateway-system`; cluster-scoped `GatewayClass/eg` + `EnvoyProxy/eg`; `GATEWAY_CLASS` still flows into generated values at install.sh:671 and install.sh:694 (unchanged call sites).
 
 - [ ] **Step 1: Rewrite the function** to exactly this shape (removing the istio repo, the three istio releases, `PILOT_*`, the standard-channel detection/deletion block, the GitHub release lookup, and the mirror URL selection):
 
@@ -207,13 +207,15 @@ function install_gateway() {
 
   # Gateway API standard-channel CRDs (version bundled by the EG release,
   # includes the safe-upgrades policy) plus Envoy Gateway's own CRDs.
-  # One helm release owns both sets so they follow upgrades.
-  helm_upgrade envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm \
-    -n envoy-gateway-system --create-namespace \
+  # Rendered and applied, not helm-installed: the rendered CRDs exceed the
+  # 1MB helm release Secret limit (verified live), so EG's documented
+  # helm template | kubectl apply pattern is used.
+  helm template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm \
+    --version ${ENVOY_GATEWAY_VERSION} \
     --set crds.gatewayAPI.enabled=true \
     --set crds.gatewayAPI.channel=standard \
     --set crds.envoyGateway.enabled=true \
-    --wait $options
+    | kubectl apply --server-side --force-conflicts -f -
 
   # Envoy Gateway controller. Each Gateway gets its own Envoy dataplane
   # in the Gateway's namespace (GatewayNamespace mode). The chart's
@@ -232,7 +234,7 @@ kind: GatewayClass
 metadata:
   name: eg
 spec:
-  controller: gateway.envoyproxy.io/gatewayclass-controller
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
   parametersRef:
     group: gateway.envoyproxy.io
     kind: EnvoyProxy

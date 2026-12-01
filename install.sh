@@ -320,7 +320,8 @@ function configure_k3s_mirrors {
 # embedded registry, Cilium CNI, and registers RuntimeClass resources.
 # k3s 1.37+ auto-deploys Gateway API CRDs (standard channel) via its bundled
 # helm controller; they are disabled here because install_gateway manages the
-# Gateway API CRDs itself (experimental channel) via kubectl server-side apply.
+# Gateway API CRDs itself (standard channel, rendered from the EG CRDs chart
+# and applied with kubectl server-side apply).
 # For Kata runtime, PodOverhead is configured (130Mi memory, 250m CPU)
 # to enable sandbox_cgroup_only=true with Dragonball VMM.
 function install_k3s_server {
@@ -600,7 +601,7 @@ function install_cert_manager() {
 }
 
 # install_components installs all infrastructure components in order:
-# network (Cilium), metallb, gateway (Istio), cert-manager.
+# network (Cilium), metallb, gateway (Envoy Gateway), cert-manager.
 function install_components {
   install_network
   install_metallb
