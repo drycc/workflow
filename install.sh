@@ -4,7 +4,7 @@ shopt -s expand_aliases
 
 # default vars
 CHANNEL="${CHANNEL:-testing}"
-GATEWAY_CLASS="istio"
+GATEWAY_CLASS="eg"
 CLUSTER_CIDR=${CLUSTER_CIDR:-"10.42.0.0/16"}
 SERVICE_CIDR=${SERVICE_CIDR:-"10.43.0.0/16"}
 CERT_MANAGER_ENABLED="${CERT_MANAGER_ENABLED:-false}"
@@ -335,6 +335,9 @@ function configure_k3s_mirrors {
 # install_k3s_server installs and bootstraps a k3s server (control plane) node.
 # Configures OS, runtimes, kubectl, registry mirrors, then installs k3s with
 # embedded registry, Cilium CNI, and registers RuntimeClass resources.
+# k3s 1.37+ auto-deploys Gateway API CRDs (standard channel) via its bundled
+# helm controller; they are disabled here because install_gateway manages the
+# Gateway API CRDs itself (experimental channel) via kubectl server-side apply.
 # For Kata runtime, PodOverhead is configured (130Mi memory, 250m CPU)
 # to enable sandbox_cgroup_only=true with Dragonball VMM.
 function install_k3s_server {
@@ -343,7 +346,7 @@ function install_k3s_server {
   configure_kubectl
   configure_registry
   configure_k3s_mirrors
-  INSTALL_K3S_EXEC="server ${INSTALL_K3S_EXEC} --embedded-registry --flannel-backend=none --disable-network-policy --disable=traefik --disable=servicelb --disable-kube-proxy --cluster-cidr=${CLUSTER_CIDR} --service-cidr=${SERVICE_CIDR}"
+  INSTALL_K3S_EXEC="server ${INSTALL_K3S_EXEC} --embedded-registry --flannel-backend=none --disable-network-policy --disable=traefik --disable=servicelb --disable=gateway-api-crd --disable-kube-proxy --cluster-cidr=${CLUSTER_CIDR} --service-cidr=${SERVICE_CIDR}"
   if [[ -n "${K3S_DATA_DIR}" ]] ; then
     INSTALL_K3S_EXEC="$INSTALL_K3S_EXEC --data-dir=${K3S_DATA_DIR}/rancher/k3s"
   fi
@@ -522,30 +525,74 @@ EOF
   echo -e "\\033[32m---> Metallb install completed!\\033[0m"
 }
 
-# install_gateway deploys the Istio Gateway API and Istio ingress gateway.
-# Installs: Gateway API CRDs, istio-base, istiod, and istio-gateway.
+# install_gateway deploys Envoy Gateway as the Gateway API implementation.
+# Installs: Gateway API standard-channel CRDs + Envoy Gateway CRDs (rendered
+# from the envoy-gateway-crds chart, applied with kubectl server-side apply),
+# and the Envoy Gateway controller in GatewayNamespace mode (one Envoy
+# dataplane per Gateway, in the Gateway's own namespace).
 # Usage: install_gateway [helm-options...]
 function install_gateway() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install gateway...\\033[0m"
-  if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    gateway_api_url=https://drycc-mirrors.drycc.cc/kubernetes-sigs/gateway-api
-  else
-    gateway_api_url=https://github.com/kubernetes-sigs/gateway-api
-  fi
-  version=$(get_latest_github_release "kubernetes-sigs/gateway-api" "^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$")
 
-  helm repo add istio https://drycc-mirrors.drycc.cc/istio-charts
-  helm repo update
-  kubectl apply -f $gateway_api_url/releases/download/${version}/experimental-install.yaml
-  helm_upgrade istio-base istio/base -n istio-system --set defaultRevision=default --create-namespace --wait $options
-  helm_upgrade istio-istiod istio/istiod -n istio-system \
-    --set pilot.env.PILOT_ENABLE_ALPHA_GATEWAY_API=true \
-    --set pilot.env.PILOT_ENABLE_QUIC_LISTENERS=true \
+  # Gateway API standard-channel CRDs (version bundled by the EG release,
+  # includes the safe-upgrades policy) and Envoy Gateway's own CRDs.
+  # Rendered and applied, not helm-installed: the rendered CRDs exceed the
+  # 1MB helm release Secret limit (verified live), so EG's documented
+  # helm template | kubectl apply pattern is used. All CRDs carry the
+  # kubectl field manager; re-rendering on upgrades applies CRD updates.
+  helm template envoy-gateway-crds $PROXY_CHARTS_URL/envoy-gateway-crds \
+    --set crds.gatewayAPI.enabled=true \
+    --set crds.gatewayAPI.channel=standard \
+    --set crds.envoyGateway.enabled=true \
+    | kubectl apply --server-side --force-conflicts -f -
+
+  # Envoy Gateway controller. Each Gateway gets its own Envoy dataplane
+  # in the Gateway's namespace (GatewayNamespace mode). The chart's
+  # bundled crds/ subchart is install-only and never upgrades CRDs, so
+  # it stays disabled.
+  helm_upgrade envoy-gateway $PROXY_CHARTS_URL/envoy-gateway \
+    -n envoy-gateway-system \
+    --set crds.enabled=false \
+    --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
+    --set global.imageRegistry=registry.drycc.cc \
     --wait $options
-  helm_upgrade istio-gateway istio/gateway -n istio-gateway \
-    --set service.type=ClusterIP \
-    --create-namespace --wait $options
+
+  # GatewayClass + dataplane defaults (not shipped by any EG chart).
+  kubectl apply --server-side -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: eg
+    namespace: envoy-gateway-system
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      envoyService:
+        type: LoadBalancer
+  telemetry:
+    metrics:
+      enableRequestResponseSizesStats: true
+EOF
   echo -e "\\033[32m---> Gateway install completed!\\033[0m"
 }
 
