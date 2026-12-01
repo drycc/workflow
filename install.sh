@@ -5,6 +5,7 @@ shopt -s expand_aliases
 # default vars
 CHANNEL="${CHANNEL:-testing}"
 GATEWAY_CLASS="eg"
+ENVOY_GATEWAY_VERSION="${ENVOY_GATEWAY_VERSION:-v1.10.0}"
 CLUSTER_CIDR=${CLUSTER_CIDR:-"10.42.0.0/16"}
 SERVICE_CIDR=${SERVICE_CIDR:-"10.43.0.0/16"}
 CERT_MANAGER_ENABLED="${CERT_MANAGER_ENABLED:-false}"
@@ -541,7 +542,8 @@ function install_gateway() {
   # 1MB helm release Secret limit (verified live), so EG's documented
   # helm template | kubectl apply pattern is used. All CRDs carry the
   # kubectl field manager; re-rendering on upgrades applies CRD updates.
-  helm template envoy-gateway-crds $PROXY_CHARTS_URL/envoy-gateway-crds \
+  helm template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm \
+    --version ${ENVOY_GATEWAY_VERSION} \
     --set crds.gatewayAPI.enabled=true \
     --set crds.gatewayAPI.channel=standard \
     --set crds.envoyGateway.enabled=true \
@@ -551,11 +553,11 @@ function install_gateway() {
   # in the Gateway's namespace (GatewayNamespace mode). The chart's
   # bundled crds/ subchart is install-only and never upgrades CRDs, so
   # it stays disabled.
-  helm_upgrade envoy-gateway $PROXY_CHARTS_URL/envoy-gateway \
+  helm_upgrade envoy-gateway oci://docker.io/envoyproxy/gateway-helm \
+    --version ${ENVOY_GATEWAY_VERSION} \
     -n envoy-gateway-system \
     --set crds.enabled=false \
     --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
-    --set global.imageRegistry=registry.drycc.cc \
     --wait $options
 
   # GatewayClass + dataplane defaults (not shipped by any EG chart).
