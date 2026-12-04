@@ -23,8 +23,8 @@ requirements.
 
 The authoritative global Organization integration documents are:
 
-- `docs/superpowers/specs/2026-11-13-organization-billing-integration-design.md`
-- `docs/superpowers/plans/2026-11-13-organization-billing-integration.md`
+- `docs/specs/2026-11-13-organization-billing-integration-design.md`
+- `docs/plans/2026-11-13-organization-billing-integration.md`
 
 Ownership rules:
 
@@ -33,14 +33,14 @@ Ownership rules:
 2. Component repositories own their internal implementation designs,
    conventions, and project-specific `AGENTS.md` files.
 3. Controller owns its durable Usage delivery design in
-   `controller/docs/superpowers/specs/2026-11-18-controller-usage-outbox-design.md`
+   `controller/docs/specs/2026-11-18-controller-usage-outbox-design.md`
    and its commercial status client design in
-   `controller/docs/superpowers/specs/2026-11-18-controller-commercial-status-design.md`.
+   `controller/docs/specs/2026-11-18-controller-commercial-status-design.md`.
 4. Dashboard owns its closed-source Organization, Payment, Billing, Stripe,
    and commercial UI implementation design in
-   `dashboard/docs/superpowers/specs/2026-11-13-dashboard-payment-design.md`,
+   `dashboard/docs/specs/2026-11-13-dashboard-payment-design.md`,
    and its clickable commercial UI prototype design in
-   `dashboard/docs/superpowers/specs/2026-11-19-dashboard-commercial-ui-prototype-design.md`.
+   `dashboard/docs/specs/2026-11-19-dashboard-commercial-ui-prototype-design.md`.
 5. Do not keep duplicate copies of global designs in component repositories.
    Link to the authoritative document instead.
 6. Update the relevant global and component documents when architecture,
@@ -142,7 +142,7 @@ workflow/
   AGENTS.md                  # Integration context and document ownership
   README.md                  # Component index and documentation entry points
   charts/workflow/           # Umbrella Helm chart and component dependencies
-  docs/superpowers/
+  docs/
     specs/                   # Global integration architecture
     plans/                   # Cross-repository implementation plans
   _scripts/                  # Repository/release helper scripts
@@ -207,3 +207,73 @@ up the freshly published dependency charts.
 - Do not treat installation scripts as harmless test commands.
 - Do not write commit messages, comments, or documentation in a language
   other than English (see Language above).
+
+## Why We Keep Self-Managed valkey, database, and storage Components
+
+The platform ships its own `valkey`, `database`, and `storage` components
+instead of adopting Kubernetes operators for the same workloads
+(for example CloudNativePG for PostgreSQL). This is a deliberate
+architectural decision, not a gap to close. Changing it requires an
+explicit architecture review.
+
+### The core property: self-contained namespace footprint
+
+The whole platform installs into one namespace with a single Helm release
+and no cluster-scoped footprint:
+
+- No operator deployments, no custom resource definitions, and no
+  cluster-scoped webhooks owned by the platform. CRDs are cluster-scoped
+  by Kubernetes design; introducing any operator breaks this property.
+- Uninstalling or migrating the platform means removing one namespace.
+  There is no CRD ownership to unwind, and no deletion cascade that
+  could drop `Cluster` custom resources across other namespaces.
+- Two Workflow installations can coexist on one cluster without
+  conflicts. Operator-based components share one global CRD set and
+  cannot.
+- The target cluster belongs to the user, not to us. A PaaS must not
+  pollute the host cluster; "namespace-scoped only" is a product
+  property, not an installation preference.
+
+The only cluster-scoped object we require is one read-only `ClusterRole`
+granting `get` on the `kubernetes` Endpoints object, which the
+database component uses for Patroni leader election via the Kubernetes
+API. It is minimal, read-only, and documented here on purpose.
+
+### Why the remaining operator benefits do not outweigh this
+
+The decision was evaluated against CloudNativePG as the reference
+operator (CNCF Incubating, Apache 2.0, about 9.7k stars as of
+December 2026), including its single-namespace mode. Conclusions:
+
+- Physical backup and PITR are already covered. The database component
+  runs wal-g for base backups and WAL archiving to object storage.
+  CNPG would add little here; its backup story (Barman Cloud plugin)
+  would add a cert-manager dependency instead.
+- Major version upgrades are handled by `pg_dumpall`/restore bound to
+  platform releases. The database holds platform state (controller,
+  passport, grafana, quickwit), which is small; physical in-place
+  upgrades are valuable for large datasets, not for this size. This
+  also naturally verifies that backups restore.
+- CVE and version tracking stay in our own pipeline (Renovate +
+  Woodpecker), at a cost comparable to tracking operator releases,
+  without coupling the platform to a six-month upstream support
+  window per minor line.
+- Community hardening was the strongest argument for an operator, but
+  it does not differentiate the product: users choose Drycc for
+  controller, builder, and gateway, not for its PostgreSQL chart.
+
+### Re-evaluation triggers
+
+Any of the following changes the trade-off and should reopen this
+decision:
+
+- The platform starts offering multi-tenant database services (per-user
+  PostgreSQL instances). That is operator territory (CloudNativePG, or a
+  control plane such as OpenEverest).
+- Platform state grows so large that dump/restore windows become
+  unacceptable.
+- Cross-cluster automated failover or disaster recovery is required.
+- Patroni Kubernetes DCS mechanisms we rely on (Endpoints-based leader
+  election) break on future Kubernetes versions; track
+  `PATRONI_KUBERNETES_USE_ENDPOINTS` and the EndpointSlice migration
+  path closely.
