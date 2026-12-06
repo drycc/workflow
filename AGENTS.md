@@ -141,7 +141,7 @@ The target global design requires an explicit architecture review to change:
 workflow/
   AGENTS.md                  # Integration context and document ownership
   README.md                  # Component index and documentation entry points
-  charts/workflow/           # Umbrella Helm chart and component dependencies
+  charts/workflow/           # Umbrella chart; values.yaml is the operator surface
   docs/
     specs/                   # Global integration architecture
     plans/                   # Cross-repository implementation plans
@@ -169,6 +169,37 @@ are not a complete standalone release configuration.
 
 Do not run `install.sh` or `uninstall.sh` against a real cluster unless the user
 explicitly requests that deployment operation.
+
+## Umbrella Values Synchronization
+
+`charts/workflow/values.yaml` is the umbrella chart's operator-facing values
+surface. The umbrella chart has no templates of its own, so any key that a
+component subchart does not read is silently ignored.
+
+When a component chart adds, renames, or removes an operator-facing value,
+update this file and `install.sh` in the same cross-repository delivery.
+
+Keep the surface small and curated:
+
+- Expose integration wiring, credentials and admin identity, replica counts,
+  persistence, enable/disable toggles, external-service overrides, and new
+  capabilities an operator must choose.
+- Do not mirror every component value. Leave per-container resources, affinity
+  presets, diagnostic mode, internal tuning, and template bodies to the
+  component chart.
+- Use the component's current key names. When a chart moves a value, rename the
+  umbrella key instead of leaving the old one; a stale key such as
+  `controller.replicas` or `passport.replicas` does nothing when the chart now
+  reads `api.replicas`.
+- Write installer values at the level the subchart reads. A root-level `acme`
+  block is ignored when the gateway chart reads `gateway.acme`.
+- Keep commercial-only values out of the community umbrella. For example,
+  `controller.workflowManagerUrl` is set by commercial overlays with `--set` or
+  an overlay values file, not by `charts/workflow/values.yaml`.
+
+Verify a values change by parsing the YAML, confirming each key exists in the
+component chart, and rendering the affected chart with `helm template` to show
+the value is consumed.
 
 ## Build and Release
 
@@ -205,6 +236,11 @@ up the freshly published dependency charts.
 - Do not cascade Organization archival or Workspace unbinding into resource
   deletion.
 - Do not treat installation scripts as harmless test commands.
+- Do not leave `charts/workflow/values.yaml` or `install.sh` stale when a
+  component chart adds, renames, or removes a value; umbrella keys that the
+  subchart does not read are silently ignored.
+- Do not mirror every component chart value into the umbrella; keep the
+  operator surface curated and small.
 - Do not write commit messages, comments, or documentation in a language
   other than English (see Language above).
 

@@ -247,6 +247,12 @@ Validate the complete result set before mutating a batch. Apply per-event termin
 
 Implement `upload_pending_usage`, the five-minute CronJob, retention, and `WORKFLOW_MANAGER_URL` propagation. Add `controller.workflowManagerUrl` and `controller.usageOutbox.schedule` pass-through documentation to the Workflow umbrella values; do not add Dashboard as a community dependency.
 
+> **Decision (2026-12-06):** The community umbrella intentionally does not
+> expose `controller.workflowManagerUrl`. Commercial deployments set it with
+> `--set` or an overlay values file. This supersedes the pass-through
+> instruction above and is enforced by the umbrella values rules in
+> `workflow/AGENTS.md`.
+
 - [ ] **Step 5: Update Controller instructions and run focused/Chart verification**
 
 Document the Usage wire contract, outbox states, recovery command, and test commands in `controller/AGENTS.md`. Run the Step 2 tests and the focused producer tests from Task 3, then:
