@@ -38,8 +38,8 @@
 #     requires a labeled Deployment/Service with a ready endpoint.
 #   - values-core.yaml/values-extended.yaml agree with PLATFORM_DOMAIN and
 #     carry the kind wiring (eg gateway classes, s3-rwx storage class); the
-#     tracked values keep the empty adminPassword placeholder, csi-s3.yaml
-#     configures GeeseFS without credentials, and no NFS fixture files remain.
+#     tracked values keep credential placeholders, csi-s3.yaml configures
+#     GeeseFS without credentials, and no NFS fixture files remain.
 #   - strip_observability_dependencies drops exactly the observability
 #     dependency entries; umbrella_image_list returns unique images.
 #   - generate_install_values injects a runtime Passport password into a 0600
@@ -947,6 +947,10 @@ platform_values_match_library() {
   grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
+  grep -qx '  password: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  password: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
+  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-core.yaml" | grep -qx '  replicas: 1' || return 1
+  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-extended.yaml" | grep -qx '  replicas: 1' || return 1
 
   local values="$SCRIPT_DIR/csi-s3.yaml"
   [ -f "$values" ] || return 1
@@ -1011,9 +1015,13 @@ generate_install_values_injects_runtime_password() {
   [ -f "$dir/values.yaml" ] || return 1
   [ "$(stat -c %a "$dir/values.yaml")" = "600" ] || return 1
   grep -qx '  adminPassword: "e2e-runtime-Passw0rd"' "$dir/values.yaml" || return 1
+  grep -qx '  password: ""' "$dir/values.yaml" || return 1
+  # Single-replica kind wiring retains the chart-generated password and proxy.
+  ! grep -q '__E2E_VALKEY_PASSWORD__\|valkeyUrl:' "$dir/values.yaml" || return 1
   [ "$(grep -c '^passport:$' "$dir/values.yaml")" -eq 1 ] || return 1
   # The tracked file keeps only the empty placeholder.
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  password: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
   if grep -q 'e2e-runtime-Passw0rd' "$SCRIPT_DIR/values-core.yaml"; then
     return 1
   fi

@@ -44,9 +44,11 @@ controller:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # Empty password: the valkey chart generates a URL-safe one (see
-  # values-core.yaml).
-  replicas: 3
+  # Single-replica workaround for the multi-replica HAProxy <NOSRV> failure;
+  # values-core.yaml explains the scope. The chart generates the password.
+  username: default
+  password: ""
+  replicas: 1
   persistence:
     enabled: false
 

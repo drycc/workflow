@@ -87,6 +87,13 @@ is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
 resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
 
+The test profiles currently run one Valkey replica. The multi-replica HAProxy
+configuration assigns `weight 0` to every backend and was reproduced closing
+client connections with `<NOSRV>`; one replica retains the normal chart-generated
+password and proxy path without that failure. This keeps the install scenario
+independent of the component bug, but deliberately does not test Sentinel
+failover.
+
 ## Environment variables
 
 | Variable | Meaning |

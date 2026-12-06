@@ -54,10 +54,13 @@ controller:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # Leave the password empty: the valkey chart generates a URL-safe one. The
-  # old umbrella default contained a space and broke the server config.
-  # One primary plus two replicas; the chart runs Sentinel alongside them.
-  replicas: 3
+  # The multi-replica HAProxy configuration can close every client connection
+  # with <NOSRV>. One server is sufficient on disposable single-node kind and
+  # keeps the normal chart-generated password and proxy path working. Sentinel
+  # failover is outside this install scenario's scope.
+  username: default
+  password: ""
+  replicas: 1
   persistence:
     enabled: false
 
