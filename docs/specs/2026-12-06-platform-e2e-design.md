@@ -124,8 +124,9 @@ removed; this suite replaces it inside the repository that owns integration.
   Valkey, and RustFS) with persistence disabled to fit the single kind node.
   The database keeps its three Patroni replicas (one primary plus two
   replicas) because the Controller and Passport set a read-replica URL to
-  `drycc-database-replica`; Valkey keeps its three-node cluster and Storage
-  keeps its four RustFS replicas.
+  `drycc-database-replica`; Valkey runs a single replica because the
+  multi-replica HAProxy proxy answers `<NOSRV>` (a Valkey chart bug found by
+  this suite); Storage keeps its four RustFS replicas.
 - CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and
   `DRYCC_WORKSPACE` (the CLI's documented environment path); the admin token
   is seeded in the Controller and the workspace is created through the CLI.
