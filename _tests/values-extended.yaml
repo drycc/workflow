@@ -33,8 +33,6 @@ controller:
   filerImagePullPolicy: IfNotPresent
   appGatewayClass: eg
   appStorageClass: s3-rwx
-  replicas: 1
-  webhookReplicas: 1
   api:
     replicas: 1
   celery:
@@ -57,6 +55,9 @@ storage:
   replicas: 4
   zones: 1
   drivesPerNode: 1
+  otelcolResources:
+    limits:
+      memory: 512Mi
   persistence:
     enabled: false
 
@@ -75,7 +76,10 @@ registry:
 
 passport:
   imagePullPolicy: IfNotPresent
-  replicas: 1
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
   adminUsername: admin
   # Placeholder only; generate_install_values replaces it at install time.
   adminPassword: ""

@@ -43,8 +43,6 @@ controller:
   appGatewayClass: eg
   # The harness's GeeseFS/RustFS ReadWriteMany StorageClass (csi-s3).
   appStorageClass: s3-rwx
-  replicas: 1
-  webhookReplicas: 1
   api:
     replicas: 1
   celery:
@@ -69,6 +67,11 @@ storage:
   replicas: 4
   zones: 1
   drivesPerNode: 1
+  # The storage chart's 256Mi otelcol sidecar limit OOMs on this stack; raise
+  # it in the test profile. Not mirrored into the umbrella values surface.
+  otelcolResources:
+    limits:
+      memory: 512Mi
   persistence:
     enabled: false
 
@@ -90,7 +93,10 @@ registry:
 
 passport:
   imagePullPolicy: IfNotPresent
-  replicas: 1
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
   adminUsername: admin
   # Placeholder only. generate_install_values replaces this exact line with a
   # runtime password in $E2E_TMP/values.yaml; never commit a real password.
