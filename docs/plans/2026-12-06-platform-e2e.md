@@ -14,9 +14,12 @@
 
 - Repository: `../workflow`. The suite gates `charts/workflow`/values changes; it installs the working-tree umbrella (generated), not the published chart.
 - Core installs a minimal dependency set; observability and TLS are extended.
+- Longhorn is replaced by an NFS server fixture plus `nfs-subdir-external-provisioner` and a `nfs-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. Do not use Longhorn on kind.
+- Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
+- The kind node's containerd treats `127.0.0.1:5555` as HTTP, and the harness adds a CoreDNS rewrite for `drycc-passport.<platformDomain>`.
 - Host kind/helm are authoritative and recorded; helm v3/v4 accepted.
-- The CLI uses `DRYCC_ENDPOINT` and `DRYCC_TOKEN`; the browser login is out of scope.
+- The CLI uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and `DRYCC_WORKSPACE`; the browser login is out of scope.
 - The sample app is container-mode with an in-cluster base image pushed by the harness.
 - Never print tokens, passwords, SSH keys, or registry credentials.
 - Unique kind cluster and temp dir per run; cleanup only the run's resources.
@@ -28,6 +31,7 @@
 - **Journey faked by direct API calls:** every core step must go through workflow-cli where the CLI exposes it (`whoami`, `create`, `config`, `ps`, `scale`, `destroy`); direct curl only for the app's HTTP response.
 - **CLI auth not real:** the token must be a real Controller token accepted by the API; `whoami` must succeed before the journey.
 - **Build/release not proven:** assert the Release and the built image tag, and that `ps` shows a running web process.
+- **RWX faked:** the `csi` volume must bind a real `ReadWriteMany` claim from the `nfs-rwx` StorageClass, the app Pod must mount it, and a file written in one Pod must be readable from another.
 - **Foreign resource deletion:** cleanup and preflight never blanket-delete clusters; fake-binary tests cover it.
 
 ---
@@ -49,18 +53,20 @@
 
 ---
 
-### Task 2: Umbrella generation and core install
+### Task 2: Umbrella generation, RWX storage, and core install
 
 **Files:**
-- Create: `_tests/values-core.yaml`, `_tests/values-extended.yaml`
-- Modify: `_tests/e2e_lib.sh` (`generate_umbrella`, `install_umbrella`, `wait_platform_ready`)
+- Create: `_tests/values-core.yaml`, `_tests/values-extended.yaml`, `_tests/nfs.yaml`, `_tests/nfs-client.yaml`
+- Modify: `_tests/e2e_lib.sh` (`generate_umbrella`, `install_umbrella`, `add_passport_dns`, `install_rwx_storage`, `wait_platform_ready`)
 - Modify: `_tests/platform-e2e.sh` (register `install`)
 
 **Interfaces:**
-- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL, drop the observability dependencies for core, `helm dependency update`.
+- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.cc/drycc/charts-testing` by default), remove the observability dependency entries and their `.tgz` files from `charts/` for core, `helm dependency update`.
 - `install_umbrella`: `helm upgrade --install drycc $E2E_TMP/umbrella -n drycc --values ... --wait --timeout 30m`.
-- Values: database/valkey/storage with kind default StorageClass; controller `appGatewayClass=eg`, `appStorageClass=standard`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas.
-- `scenario_install`: every Deployment/Job Ready; GatewayClass accepted; Gateway programmed; Registry/Passport/Controller/Builder healthy.
+- `add_passport_dns`: rewrite `drycc-passport.<platformDomain>` to `drycc-passport.drycc.svc.cluster.local` in the CoreDNS Corefile and restart CoreDNS; assert the name resolves from a pod.
+- `install_rwx_storage`: apply the NFS server fixture (reuse the Controller E2E `nfs.yaml`) and raw `nfs-client.yaml` manifests (ServiceAccount/RBAC, `nfs-subdir-external-provisioner` Deployment, `nfs-rwx` StorageClass), avoiding an extra Helm repo; assert a test PVC binds.
+- Values: database three Patroni replicas with persistence disabled (the Controller and Passport use a read-replica URL); valkey three nodes; storage four RustFS replicas with persistence disabled; controller `appGatewayClass=eg`, `appStorageClass=nfs-rwx`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas for stateless components.
+- `scenario_install`: every Deployment/Job Ready; GatewayClass accepted; Gateway programmed; Registry/Passport/Controller/Builder healthy; `nfs-rwx` StorageClass present.
 
 - [ ] **Step 1: Failing install assertions (RED).**
 - [ ] **Step 2: Implement generation/values/install.**
@@ -69,19 +75,20 @@
 
 ---
 
-### Task 3: CLI build, seed, and the create/config journey
+### Task 3: CLI acquisition, seed, and the create/config journey
 
 **Files:**
 - Create: `_tests/cli.sh`
-- Modify: `_tests/e2e_lib.sh` (`build_cli`, `seed_admin_token`, `cli_env`)
+- Modify: `_tests/e2e_lib.sh` (`acquire_cli`, `seed_admin_token`, `cli_env`, `create_workspace`)
 - Modify: `_tests/platform-e2e.sh` (register `seed-cli`, `create-config`)
 
 **Interfaces:**
-- `build_cli`: build `../workflow-cli` (or use `CLI_BIN`); record version.
+- `acquire_cli`: use `CLI_BIN`; else build `../workflow-cli` if it exists and Go is present; else pull `registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64` and extract `/usr/local/bin/drycc`. Record the resolved source and binary hash.
 - `seed_admin_token`: `manage.py shell` in the Controller pod to get/create the admin user and Token.
-- `cli.sh`: runs `drycc` with `DRYCC_ENDPOINT`/`DRYCC_TOKEN` and a profile file under `$E2E_TMP`.
+- `create_workspace`: `drycc workspaces create <workspace> --email ...`; export `DRYCC_WORKSPACE`.
+- `cli.sh`: runs `drycc` with `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`, `LANG=C`, and a profile file under `$E2E_TMP`.
 - `seed-cli`: `drycc whoami` succeeds.
-- `create-config`: `drycc create <app>`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it; `drycc destroy` removes the app.
+- `create-config`: `drycc create <app> --no-remote`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it. `drycc volumes add data 1G` creates a `ReadWriteMany` PVC that becomes Bound; `drycc volumes mount data web=/data` records the mount. The app is kept for the build scenario; `scale-destroy-rwx` destroys it.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
@@ -93,13 +100,13 @@
 ### Task 4: Push, build, and Release
 
 **Files:**
-- Create: `_tests/sample-app/` (`Dockerfile`, `.drycc/web.yml`, static entry)
+- Create: `_tests/sample-app/` (`Dockerfile` on an in-cluster base, static content); container mode needs no `.drycc` (default `web` ptype, Controller default port 5000)
 - Modify: `_tests/e2e_lib.sh` (`push_base_image`, `configure_git_remote`, `wait_build_and_release`)
 - Modify: `_tests/platform-e2e.sh` (register `git-push-build`)
 
 **Interfaces:**
-- `push_base_image`: push a tiny base image into the in-cluster Registry using `registry-secret` credentials (port-forward `deploy/drycc-registry`), so the app Dockerfile's `FROM` needs no external network.
-- `configure_git_remote`: `drycc git remote <app>` or set `ssh://...` directly; generate an SSH key, register it via `drycc keys add` (CLI) or the Controller API.
+- `push_base_image`: push a tiny base image into the in-cluster Registry using `registry-secret` credentials (port-forward `svc/drycc-registry`), so the app Dockerfile's `FROM 127.0.0.1:5555/e2e/base:latest` needs no external network. Set the imagebuilder chart's `containerRegistries` to mark `127.0.0.1:5555` insecure; the build logs in to that proxy address only.
+- `configure_git_remote`: generate an SSH key, register it via `drycc keys add`, and set the remote directly to the port-forwarded Builder (`ssh://git@127.0.0.1:<port>/<app>.git`); do not use the CLI-derived Builder hostname.
 - `git-push-build`: push; wait for the Builder Job and the Release; assert the built image tag in the Registry.
 
 - [ ] **Step 1: Failing assertions (RED).**
@@ -116,7 +123,7 @@
 - Modify: `_tests/platform-e2e.sh` (register `ps-route`)
 
 **Interfaces:**
-- `ps-route`: `drycc ps` shows the web process type with a running pod; discover the app's Envoy data-plane Service by the owning-gateway label in the app namespace (Gateway E2E pattern); port-forward it; `curl -H "Host: <app>.<domain>"` returns the sample app response.
+- `ps-route`: `drycc ps` shows the web process type with a running pod; the Pod has the `data` PVC mounted at `/data`; the app namespace is the app id; discover the Envoy data-plane Service in the Gateway's namespace (`drycc`) by the Gateway E2E owning-gateway label; port-forward it; `curl -H "Host: <app>.<domain>"` (or `--resolve`) returns the sample app response.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
@@ -125,18 +132,18 @@
 
 ---
 
-### Task 6: Scale and destroy
+### Task 6: Scale, RWX, and destroy
 
 **Files:**
-- Modify: `_tests/platform-e2e.sh` (register `scale-destroy`)
+- Modify: `_tests/platform-e2e.sh` (register `scale-destroy-rwx`)
 
 **Interfaces:**
-- `scale-destroy`: `drycc scale web=2`; assert two Ready pods; `drycc destroy`; assert the namespace and HTTPRoutes are gone.
+- `scale-destroy-rwx`: `drycc scale web=2`; assert two Ready pods; write a marker under `/data` in one web Pod and read it from the other with `kubectl exec`; `drycc destroy`; assert the namespace and HTTPRoutes are gone.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
-- [ ] **Step 3: Live run `E2E_ONLY=scale-destroy`; expect PASS.**
-- [ ] **Step 4: Commit** `test(platform): scale and destroy the app`.
+- [ ] **Step 3: Live run `E2E_ONLY=scale-destroy-rwx`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): prove rwx volumes and destroy the app`.
 
 ---
 
@@ -157,14 +164,15 @@
 
 ---
 
-### Task 8: TLS and failure path
+### Task 8: TLS, object-storage volume, and failure path
 
 **Files:**
-- Modify: `_tests/e2e_lib.sh` (`install_cert_manager`, `enable_tls`)
-- Modify: `_tests/platform-e2e.sh` (register `tls`, `failure`)
+- Modify: `_tests/e2e_lib.sh` (`install_cert_manager`, `enable_tls`, `create_bucket`, `check_fuse`)
+- Modify: `_tests/platform-e2e.sh` (register `tls`, `oss-volume`, `failure`)
 
 **Interfaces:**
 - `tls`: install cert-manager; upgrade with `certManagerEnabled=true` and a test issuer; assert the Certificate Ready and HTTPS through Envoy.
+- `oss-volume`: skip with a clear message when the kind node has no `/dev/fuse`; create a RustFS bucket, `drycc volumes add ossdata 1G --type oss` with the bucket endpoint and `storage-creds` keys; assert the static PV/PVC bind and a web Pod can write/read through `s3.csi.drycc.cc`.
 - `failure`: an invalid `drycc create` name fails with a clear API error; a failing Dockerfile leaves no new Release.
 
 - [ ] **Step 1: Failing assertions (RED).**

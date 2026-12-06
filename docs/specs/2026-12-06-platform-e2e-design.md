@@ -76,25 +76,50 @@ removed; this suite replaces it inside the repository that owns integration.
 - Core installs a **minimal dependency set**: builder, imagebuilder,
   controller, gateway, valkey, storage, database, registry, passport. The
   generated Chart.yaml drops fluentbit, quickwit, grafana, and
-  victoriametrics; extended installs the complete umbrella.
+  victoriametrics; their `.tgz` files must also be removed from the generated
+  `charts/` directory, because Helm renders every chart present there; extended
+  installs the complete umbrella.
 - Envoy Gateway is installed outside the umbrella, mirroring `install_gateway`
   (Gateway API standard CRDs + EG controller in `GatewayNamespace` mode +
   `GatewayClass/eg` + `EnvoyProxy/eg` with a ClusterIP data-plane Service).
   No MetalLB: the suite port-forwards the per-app Envoy data-plane Service.
+- The kind node's containerd is configured to pull `127.0.0.1:5555` over plain
+  HTTP: the Controller records app images as `127.0.0.1:5555/<app>:<tag>` and
+  the Registry proxy DaemonSet serves pulls on that host port.
+- The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
+  for both the Controller and the Builder. On kind that name has no DNS, so
+  the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to
+  `drycc-passport.drycc.svc.cluster.local` and restarts CoreDNS. This keeps
+  the production wiring instead of overriding it with service URLs.
 - `global.platformDomain` is a test domain (for example `example.test`);
   the app hostname is `<app>.<platformDomain>`.
-- Controller values: `appGatewayClass=eg`, `appStorageClass` = the kind
-  default StorageClass (`standard`), `filerImage` from the Drycc registry,
-  single replicas.
+- Controller values: `appGatewayClass=eg`, `appStorageClass=nfs-rwx` (the
+  harness's lightweight RWX StorageClass), `filerImage` from the Drycc
+  registry, single replicas.
+- Core installs an NFS server fixture plus `nfs-subdir-external-provisioner`
+  and a `nfs-rwx` StorageClass. The Controller's `csi` volume type requests
+  `ReadWriteMany`, so this is the app-volume path under test; Longhorn is a
+  production choice, not a platform requirement on kind.
+- The E2E core does not install Cilium or MetalLB; kindnet and port-forwarding
+  provide the same platform behavior for this journey.
 - Database, Valkey, and Storage use the umbrella subcharts (real Patroni,
-  Valkey, and RustFS) with the kind default StorageClass.
-- The Builder/Imagebuilder run privileged nested podman; the first real run
-  must verify the CI `type: e2e` agent supports it.
-- CLI headless auth uses `DRYCC_ENDPOINT` and `DRYCC_TOKEN` (the CLI's
-  documented environment path); the admin token is seeded in the Controller.
+  Valkey, and RustFS) with persistence disabled to fit the single kind node.
+  The database keeps its three Patroni replicas (one primary plus two
+  replicas) because the Controller and Passport set a read-replica URL to
+  `drycc-database-replica`; Valkey keeps its three-node cluster and Storage
+  keeps its four RustFS replicas.
+- CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and
+  `DRYCC_WORKSPACE` (the CLI's documented environment path); the admin token
+  is seeded in the Controller and the workspace is created through the CLI.
 - The sample app is container-mode with a `Dockerfile` whose base image is
   pushed into the in-cluster Registry by the harness (the kind node cannot
-  reach Docker Hub).
+  reach Docker Hub). The Dockerfile uses
+  `FROM 127.0.0.1:5555/e2e/base:latest`: inside the imagebuilder pod that
+  address is the build's own Caddy proxy to the Registry, which is the only
+  registry the build logs in to. The Dockerfile listens on the Controller's
+  default container port (5000) because no `PORT` override is necessary.
+- The Builder/Imagebuilder run privileged nested podman; the first real run
+  must verify the CI `type: e2e` agent supports it.
 - Host kind/helm are authoritative and recorded; helm v3 and v4 accepted.
 
 ## 7. Approaches considered
@@ -113,10 +138,23 @@ removed; this suite replaces it inside the repository that owns integration.
   keeps a development cluster.
 - Platform components in `drycc`; the app deploys to its own namespace.
 - Installed outside the umbrella: Envoy Gateway (CRDs + controller +
-  GatewayClass/EnvoyProxy), cert-manager in extended.
+  GatewayClass/EnvoyProxy), cert-manager in extended, and a lightweight RWX
+  storage class for app volumes.
 - Installed by the umbrella (core): database, valkey, storage, registry,
   passport, controller, builder, imagebuilder, gateway.
 - Extended adds: fluentbit, quickwit, grafana, victoriametrics.
+
+The production `install.sh` also installs Cilium, MetalLB, Longhorn, and the
+Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
+
+| install.sh component | E2E choice | Reason |
+|---|---|---|
+| Cilium CNI | kind's default kindnet | Cilium's BPF/kube-proxy replacement is privileged node plumbing and does not change the platform journey |
+| MetalLB | none; port-forward the Envoy Service | no node IP pool on kind |
+| Envoy Gateway | installed identically | required for app routing |
+| cert-manager | installed in extended | TLS is an extended scenario |
+| Longhorn (RWX `csi` volumes) | NFS server + `nfs-subdir-external-provisioner` StorageClass | lightweight RWX; the Controller is provisioner-agnostic |
+| Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.cc` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.cc`; Mountpoint is not referenced |
 
 ### 8.2 Harness layout
 
@@ -127,15 +165,40 @@ _tests/
   cli.sh               # thin wrapper: DRYCC_ENDPOINT/DRYCC_TOKEN + drycc binary
   values-core.yaml     # install_drycc-equivalent values, minimal deps
   values-extended.yaml # full umbrella + observability
-  sample-app/          # Dockerfile (in-cluster base) + .drycc web ptype
+  nfs.yaml             # NFS server fixture (reused from the Controller E2E)
+  nfs-client.yaml      # raw nfs-subdir-external-provisioner Deployment/RBAC + nfs-rwx StorageClass
+  sample-app/          # Dockerfile (in-cluster base), container mode
   test_e2e_lib.sh      # fake-binary unit tests for the harness
   README.md            # prerequisites, profiles, failure artifacts
 ```
 
-The suite builds the `workflow-cli` binary from the sibling repository at its
-current commit (or uses an already built binary via `CLI_BIN`), and drives
-the API through it for the journey. Direct `curl` is used only for
-assertions the CLI does not expose (for example the app's HTTP response).
+The suite obtains the `workflow-cli` binary without requiring a sibling
+checkout, because CI clones only this repository:
+
+- `CLI_BIN` points at an existing binary (local development).
+- Otherwise, if `../workflow-cli` exists and the host has Go, the binary is
+  built from that working tree.
+- Otherwise the published CLI image
+  `registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64` is pulled and the
+  binary is extracted from `/usr/local/bin/drycc` (the CI path).
+
+The CLI drives the journey. Direct `curl` is used only for assertions the CLI
+does not expose (for example the app's HTTP response).
+
+### 8.2.1 CLI contract details
+
+- The CLI requires a workspace. `seed-cli` creates one with
+  `drycc workspaces create <workspace> --email ...` and exports
+  `DRYCC_WORKSPACE`; `DRYCC_ENDPOINT` and `DRYCC_TOKEN` come from the seeded
+  Controller token.
+- `drycc create <app> --no-remote` is used, and the git remote is configured
+  directly to the port-forwarded Builder (`ssh://git@127.0.0.1:<port>/<app>.git`).
+  The CLI's derived Builder hostname (`<controller-host>-builder.<domain>`)
+  assumes DNS that a kind cluster does not provide.
+- The Controller gives each app its own namespace named after the app id, so
+  `drycc destroy` removes that namespace.
+- Assertions that parse CLI output set `LANG=C`/`LC_ALL=C` so the CLI emits
+  English on any host.
 
 ### 8.3 Install flow
 
@@ -146,10 +209,15 @@ assertions the CLI does not expose (for example the app's HTTP response).
    test is the umbrella Chart.yaml/values only. (Component images are covered
    by their own suites.) The e2e records the resolved chart versions.
 3. Install Envoy Gateway (CRDs, controller, GatewayClass/EnvoyProxy).
-4. Generate the installable umbrella chart from `charts/workflow` (repository
+4. Install the NFS server fixture and `nfs-subdir-external-provisioner`,
+   create the `nfs-rwx` StorageClass, and assert a test RWX PVC binds.
+5. Generate the installable umbrella chart from `charts/workflow` (repository
    sed + dependency update) and `helm upgrade --install drycc ... --wait`.
-5. Wait for every Deployment/Job Ready; assert the Database, Storage,
-   Registry, Passport, Controller, Builder, and Gateway are healthy.
+6. Add the CoreDNS rewrite for `drycc-passport.<platformDomain>` and restart
+   CoreDNS.
+7. Wait for every Deployment/Job Ready; assert the Database, Storage,
+   Registry, Passport, Controller, Builder, and Gateway are healthy; assert
+   the Passport `drycc-passport.<platformDomain>` name resolves in-cluster.
 
 ### 8.4 Scenario matrix
 
@@ -162,21 +230,30 @@ assertions the CLI does not expose (for example the app's HTTP response).
 2. `seed-cli`
    - Create an admin token in the Controller pod (`manage.py shell`, the
      Controller E2E pattern); export `DRYCC_ENDPOINT`/`DRYCC_TOKEN`.
-   - `drycc whoami` succeeds; `drycc create <app>` creates the app and its
-     namespace; `drycc config set KEY=value` persists.
+   - `drycc whoami` succeeds; `drycc workspaces create <workspace>` owns a
+     workspace and `DRYCC_WORKSPACE` selects it.
+   - `drycc create <app> --no-remote` creates the app namespace;
+     `drycc config set KEY=value` persists.
+   - `drycc volumes add data 1G` (the `csi` volume type) creates a
+     `ReadWriteMany` PVC in the app namespace and it becomes Bound;
+     `drycc volumes mount data web=/data` records the mount.
 3. `git-push-build`
    - Prepare the sample app with a Dockerfile based on the in-cluster base
-     image, `.drycc` web ptype, and a `drycc` git remote pointing at the
-     Builder SSH endpoint.
+     image, no `.drycc` (container mode, default `web` ptype), and a git
+     remote pointing at the port-forwarded Builder
+     (`ssh://git@127.0.0.1:<port>/<app>.git`).
    - Push; wait for the Builder Job and the Controller Release; assert the
      pushed image tag appears in the Registry.
 4. `ps-route`
-   - `drycc ps` shows the web process type with a running pod.
+   - `drycc ps` shows the web process type with a running pod, and the Pod
+     has the `data` PVC mounted at `/data`.
    - Port-forward the app's Envoy data-plane Service and `curl` with the app
      Host header; assert the sample app's response.
-5. `scale-destroy`
-   - `drycc scale web=2`; assert two Ready pods; `drycc destroy`; assert the
-     namespace and routes are removed.
+5. `scale-destroy-rwx`
+   - `drycc scale web=2`; assert two Ready pods.
+   - Write a file under `/data` in one web Pod and read it from the other;
+     this proves the RWX StorageClass end to end.
+   - `drycc destroy`; assert the app namespace and routes are removed.
 
 **Extended profile (tag/cron)**
 
@@ -193,6 +270,11 @@ assertions the CLI does not expose (for example the app's HTTP response).
 9. `failure`
    - `drycc create` for an invalid name fails with a clear API error; a build
      with a failing Dockerfile leaves no new Release.
+10. `oss-volume` (only when the kind node exposes `/dev/fuse`)
+    - Create a bucket in RustFS, `drycc volumes add ossdata 1G --type oss`
+      with the bucket endpoint and `storage-creds` keys; assert the static PV
+      and PVC bind and a web Pod can write and read through the platform's
+      `s3.csi.drycc.cc` driver.
 
 ### 8.5 Assertion rules
 
@@ -230,8 +312,17 @@ These are my calls, open to correction:
 - Core installs a minimal component set; observability and TLS are extended.
 - EG is installed outside the umbrella; no MetalLB; port-forward the Envoy
   data-plane Service for HTTP assertions.
-- CLI auth uses the headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path; the token is
-  seeded in the Controller. The browser login is out of scope.
+- Longhorn is replaced by an NFS server plus
+  `nfs-subdir-external-provisioner` and a `nfs-rwx` StorageClass. The
+  Controller's `csi` volume type requests `ReadWriteMany`, so the suite proves
+  the RWX app-volume path without a distributed block store. Cilium and
+  Mountpoint are production choices that do not change this journey.
+- CLI auth uses the headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`
+  path; the token is seeded in the Controller and the workspace is created
+  through the CLI. The browser login is out of scope.
+- The CLI binary is obtained from `CLI_BIN`, a local sibling build when Go is
+  available, or the published `workflow-cli` image in CI. CI does not have
+  sibling checkouts.
 - Component images are the pinned published charts; this suite does not build
   component images.
 - The sample app uses container mode with an in-cluster base image.
@@ -242,9 +333,11 @@ These are my calls, open to correction:
 
 - The exact minimal dependency list and values (derived from `install_drycc`,
   with kind-appropriate storage classes and no MetalLB).
-- The `workflow-cli` build/install step and its config seeding details.
-- The sample app contents and the In-cluster base-image push.
-- Whether `drycc git remote` is used or the remote is configured directly.
+- The `workflow-cli` acquisition path, the workspace bootstrap, and the config
+  seeding details.
+- The sample app contents and the in-cluster base-image push.
+- The NFS fixture and `nfs-subdir-external-provisioner` versions and the
+  `nfs-rwx` StorageClass parameters.
 - Runner sizing/timeouts; the first real run verifies privileged nested
   builds, EG, and the full stack fit the CI e2e agent.
 - Whether the gateway/cert-manager install is shared with the Gateway E2E.
@@ -262,9 +355,17 @@ These are my calls, open to correction:
 - **Database/Storage subcharts on kind:** Patroni and distributed RustFS must
   come up on one node with the kind default StorageClass; resource limits may
   need tuning.
+- **RWX storage substitute:** the NFS server is a privileged Pod (proven in
+  the Controller E2E) and the subdir provisioner must create Bind-able RWX
+  claims. If it cannot, the fallback is the Controller E2E's static `nfs`
+  volume type; the `csi` path is the one this suite must keep.
 - **CLI headless auth:** `DRYCC_TOKEN` must be accepted by the Controller and
   the CLI must not require a browser for the commands used. The seed scenario
   asserts this before the journey.
+- **App image pull path:** the Controller deploys
+  `127.0.0.1:5555/<app>:<tag>`; the node's containerd must reach the Registry
+  proxy DaemonSet host port and treat it as HTTP. The kind containerd patch
+  and the first app deployment prove this before the HTTP assertion.
 - **Envoy Gateway on kind:** `GatewayNamespace` mode and the per-app service
   discovery are already proven by the Gateway E2E; reuse that knowledge.
 - **CI runner provisioning:** the e2e pipeline needs a runner with nested
@@ -273,8 +374,8 @@ These are my calls, open to correction:
 
 ## 12. Rollout
 
-1. Harness, kind, Envoy Gateway, umbrella chart generation and install.
-2. Seed CLI, create/config, and a minimal journey without a build.
+1. Harness, kind, Envoy Gateway, CoreDNS rewrite, NFS RWX storage, umbrella chart generation and install.
+2. Seed CLI, workspace, create/config/volume, and a minimal journey without a build.
 3. Git push → build → Release, `ps`, and the Envoy HTTP assertion.
 4. Scale/destroy, extended full umbrella, upgrade.
 5. TLS and the failure path.
