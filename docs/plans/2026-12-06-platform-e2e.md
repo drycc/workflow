@@ -14,7 +14,7 @@
 
 - Repository: `../workflow`. The suite gates `charts/workflow`/values changes; it installs the working-tree umbrella (generated), not the published chart.
 - Core installs a minimal dependency set; observability and TLS are extended.
-- Longhorn is replaced by an NFS server fixture plus `nfs-subdir-external-provisioner` and a `nfs-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. Do not use Longhorn on kind.
+- Longhorn is replaced by an NFS server fixture plus `csi-driver-nfs` (v4.13.6) and a `nfs-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. Do not use Longhorn on kind.
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
 - The kind node's containerd treats `127.0.0.1:5555` as HTTP, and the harness adds a CoreDNS rewrite for `drycc-passport.<platformDomain>`.
@@ -56,7 +56,7 @@
 ### Task 2: Umbrella generation, RWX storage, and core install
 
 **Files:**
-- Create: `_tests/values-core.yaml`, `_tests/values-extended.yaml`, `_tests/nfs.yaml`, `_tests/nfs-client.yaml`
+- Create: `_tests/values-core.yaml`, `_tests/values-extended.yaml`, `_tests/nfs.yaml`, `_tests/csi-driver-nfs.yaml` (values/install notes)
 - Modify: `_tests/e2e_lib.sh` (`generate_umbrella`, `install_umbrella`, `add_passport_dns`, `install_rwx_storage`, `wait_platform_ready`)
 - Modify: `_tests/platform-e2e.sh` (register `install`)
 
@@ -64,7 +64,7 @@
 - `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.cc/drycc/charts-testing` by default), remove the observability dependency entries and their `.tgz` files from `charts/` for core, `helm dependency update`.
 - `install_umbrella`: `helm upgrade --install drycc $E2E_TMP/umbrella -n drycc --values ... --wait --timeout 30m`.
 - `add_passport_dns`: rewrite `drycc-passport.<platformDomain>` to `drycc-passport.drycc.svc.cluster.local` in the CoreDNS Corefile and restart CoreDNS; assert the name resolves from a pod.
-- `install_rwx_storage`: apply the NFS server fixture (reuse the Controller E2E `nfs.yaml`) and raw `nfs-client.yaml` manifests (ServiceAccount/RBAC, `nfs-subdir-external-provisioner` Deployment, `nfs-rwx` StorageClass), avoiding an extra Helm repo; assert a test PVC binds.
+- `install_rwx_storage`: apply the NFS server fixture (reuse the Controller E2E `nfs.yaml`), install `csi-driver-nfs` v4.13.6 from its upstream Helm chart with `storageClass.create=true`, `name=nfs-rwx`, `server=nfs-server.drycc.svc`, `share=/nfsshare`, snapshotter disabled; preload its images; assert a test RWX PVC binds.
 - Values: database three Patroni replicas with persistence disabled (the Controller and Passport use a read-replica URL); valkey three nodes; storage four RustFS replicas with persistence disabled; controller `appGatewayClass=eg`, `appStorageClass=nfs-rwx`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas for stateless components.
 - `scenario_install`: every Deployment/Job Ready; GatewayClass accepted; Gateway programmed; Registry/Passport/Controller/Builder healthy; `nfs-rwx` StorageClass present.
 
@@ -123,7 +123,7 @@
 - Modify: `_tests/platform-e2e.sh` (register `ps-route`)
 
 **Interfaces:**
-- `ps-route`: `drycc ps` shows the web process type with a running pod; the Pod has the `data` PVC mounted at `/data`; the app namespace is the app id; discover the Envoy data-plane Service in the Gateway's namespace (`drycc`) by the Gateway E2E owning-gateway label; port-forward it; `curl -H "Host: <app>.<domain>"` (or `--resolve`) returns the sample app response.
+- `ps-route`: `drycc ps` shows the web process type with a running pod; the Pod has the `data` PVC mounted at `/data`; the app namespace is the app id and the Controller creates `Gateway/<app>` there; discover that Gateway's Envoy data-plane Service in the app namespace by the Gateway E2E owning-gateway label (`gateway.envoyproxy.io/owning-gateway-name=<app>`), port-forward it, and `curl -H "Host: <app>.<domain>"` (or `--resolve`) returns the sample app response. Assert the app Gateway is Accepted and Programmed with its ClusterIP data-plane Service.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
