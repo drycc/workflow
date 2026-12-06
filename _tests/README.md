@@ -17,30 +17,29 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
   `KIND_EXPERIMENTAL_PROVIDER` only to override deliberately.
 - Envoy Gateway is pulled from `oci://docker.io/envoyproxy`; set
   `EG_CHARTS_URL` to a mirror when docker.io is unreachable.
-- The `csi-driver-nfs` chart comes from
-  `https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts`;
-  the repo is added with `--force-update` (set `CSI_NFS_REPO_URL` to a mirror).
+- The `csi-s3` chart comes from
+  `https://yandex-cloud.github.io/k8s-csi-s3/charts`; the repo is added with
+  `--force-update` (set `CSI_S3_REPO_URL` to a mirror).
 
-### Rootless hosts cannot run this suite
+### Rootless hosts and FUSE
 
-The core install needs a kind node in the initial user and mount namespace.
-Two hard requirements fail on a rootless podman host:
+The ReadWriteMany path uses `yandex-cloud/k8s-csi-s3` with GeeseFS, backed by
+the umbrella's RustFS at `http://drycc-storage.drycc.svc:9000`. The driver
+dynamically creates a bucket/prefix for each claim. Its node plugin is
+**privileged** and mounts **`/dev/fuse`** from the kind node; the runner must
+permit both. GeeseFS then mounts the volume over FUSE, which is allowed in a
+rootless user namespace. The `s3-rwx` mount options include `--no-systemd`
+because kind has no systemd.
 
-- **NFS cannot be mounted.** The kernel refuses filesystems without
-  `FS_USERNS_MOUNT` (NFS, ext4, ...) outside the initial user namespace, so
-  `csi-driver-nfs` returns `mount failed: exit status 32` /
-  `Operation not permitted` and the `nfs-rwx` claim never binds. The
-  Controller's `csi` volume type and the app-volume path need it.
-- **The per-user keyring quota is small.** Rootless kind runs every container
-  of every cluster under one uid, and each container's session keyring counts
-  against `kernel.keys.maxkeys` (200 by default). The platform runs about 40
-  containers; once the quota is exhausted containers fail at init with
-  `unable to join session keyring: ... disk quota exceeded`. The harness warns
-  when fewer than 100 key slots remain.
+The harness reads `accesskey` and `secretkey` from the umbrella's
+`storage-creds` Secret only after the platform is Ready, and injects them into
+the csi-s3 Helm release at runtime. They never enter tracked values or logs.
 
-Run the suite on a rootful kind/podman host (as the CI `type: e2e` agent does),
-or raise the host limits (`sysctl -w kernel.keys.maxkeys=1000000
-kernel.keys.maxbytes=10000000`) and switch kind to a rootful provider. The
+Rootless podman otherwise charges every nested runc session keyring to one host
+uid, exhausting `kernel.keys.maxkeys` (200 by default). The disposable kind
+node's containerd config sets `NoNewKeyring = true`, so test containers share
+keyrings instead of consuming one per container. The harness still checks the
+quota before creating the outer Podman node and warns when it is tight. The
 harness itself never requires root.
 
 Future scenarios need more: a `workflow-cli` binary (or `CLI_BIN`), a sibling
@@ -67,9 +66,9 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
 
 ## Profiles
 
-- `core` (default): kind cluster, Envoy Gateway, the NFS server fixture plus
-  `csi-driver-nfs` (`nfs-rwx` ReadWriteMany StorageClass), the CoreDNS
-  Passport rewrite, the umbrella install with the minimal component set, and
+- `core` (default): kind cluster, Envoy Gateway, `csi-s3` with GeeseFS on
+  RustFS (`s3-rwx` ReadWriteMany StorageClass), the CoreDNS Passport rewrite,
+  the umbrella install with the minimal component set, and
   the CLI journey (create/config, git push build, `ps`, HTTP through Envoy,
   scale, destroy).
 - `extended`: core plus the full umbrella (observability components), upgrade
@@ -78,13 +77,15 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
 Task 2 registers `install` as the first core scenario: it creates the cluster,
 installs the Gateway API standard CRDs, the Envoy Gateway controller in
 `GatewayNamespace` mode, `GatewayClass/eg` and `EnvoyProxy/eg` (ClusterIP data
-plane), installs the NFS server fixture and `csi-driver-nfs` with the `nfs-rwx`
-StorageClass, adds the CoreDNS rewrite that resolves
+plane), adds the CoreDNS rewrite that resolves
 `drycc-passport.<platformDomain>`, generates the installable umbrella chart
-from `charts/workflow`, installs it into `drycc`, and asserts every workload
-and upgrade Job is Ready, the Gateway is `Accepted` and `Programmed`, the
-Registry answers 401 on `/v2/`, and `nfs-rwx` exists. `preflight` remains the
-smaller harness-only smoke test for debugging (`--only preflight`).
+from `charts/workflow`, and installs it into `drycc`. Once every workload and
+upgrade Job is Ready, it installs `csi-s3`, creates StorageClass `s3-rwx`, and
+runs a busybox Pod that writes and reads a marker through a real GeeseFS
+ReadWriteMany mount before checking PV cleanup. Finally it asserts the Gateway
+is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
+resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
+smoke test for debugging (`--only preflight`).
 
 ## Environment variables
 
@@ -97,7 +98,9 @@ smaller harness-only smoke test for debugging (`--only preflight`).
 | `E2E_PRELOAD` | `0` skips preloading the chart images into kind (the node then needs registry egress). |
 | `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.cc/drycc/charts-testing`). |
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
-| `CSI_NFS_CHART_VERSION` | `csi-driver-nfs` chart version (default `4.13.6`). |
+| `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |
+| `CSI_S3_REPO_URL` | csi-s3 Helm repository (default `https://yandex-cloud.github.io/k8s-csi-s3/charts`). |
+| `BUSYBOX_IMAGE` | Preloaded DNS and GeeseFS mount-probe image (default `docker.io/library/busybox:1.37`). |
 | `EG_CHARTS_URL` | Envoy Gateway OCI chart registry (default `oci://docker.io/envoyproxy`). |
 | `ENVOY_GATEWAY_VERSION` | Envoy Gateway release (default `v1.10.0`). |
 | `EG_CONTROLLER_IMAGE` / `EG_ENVOY_IMAGE` | Preloaded EG control-plane and Envoy data-plane images. |
@@ -107,14 +110,15 @@ smaller harness-only smoke test for debugging (`--only preflight`).
 ## Layout
 
 - `drycc`: fixed release namespace for the umbrella chart (not configurable);
-  it also hosts the NFS server fixture and the RWX probe claim.
+  it also hosts RustFS and the throwaway RWX probe Pod and claim.
 - `envoy-gateway-system`: Envoy Gateway controller. EG is installed outside the
   umbrella, mirroring `install.sh`; there is no MetalLB, so the data-plane
   Services are ClusterIP and scenarios port-forward them.
-- `kube-system`: the `csi-driver-nfs` controller and node plugin, installed from
-  the upstream Helm chart; the chart creates StorageClass `nfs-rwx`
-  (provisioner `nfs.csi.k8s.io`, server `nfs-server.drycc.svc`, share
-  `/nfsshare`). The Controller's `csi` volume type requests `ReadWriteMany`.
+- `kube-system`: the `csi-s3` provisioner StatefulSet and privileged node
+  DaemonSet, installed from the upstream Helm chart. The chart creates
+  StorageClass `s3-rwx` (provisioner `ru.yandex.s3.csi`, GeeseFS, runtime
+  `csi-s3-secret` credentials). The Controller's `csi` volume type requests
+  `ReadWriteMany` from this class.
 - Each app deploys to its own namespace.
 - The kind config patches containerd with a registry mirror for
   `127.0.0.1:5555`: the in-cluster Registry proxy serves on the node hostPort

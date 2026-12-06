@@ -57,7 +57,7 @@ export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
 # Scenario registry. `install` proves the assembled platform: kind cluster,
-# Envoy Gateway, the NFS-backed ReadWriteMany storage, the CoreDNS Passport
+# Envoy Gateway, GeeseFS/RustFS ReadWriteMany storage, the CoreDNS Passport
 # rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
@@ -66,19 +66,20 @@ EXTENDED_SCENARIOS=()
 
 # scenario_install: install the assembled platform and prove it is healthy.
 # Order mirrors docs/specs/2026-12-06-platform-e2e-design.md section 8.3:
-# Envoy Gateway (CRDs, controller, GatewayClass), the RWX storage class, the
-# CoreDNS Passport rewrite (before the umbrella so Controller/Builder can
-# resolve the public Passport name), then the generated umbrella chart.
+# Envoy Gateway (CRDs, controller, GatewayClass), the CoreDNS Passport rewrite
+# (before the umbrella so Controller/Builder can resolve the public Passport
+# name), then the generated umbrella chart. csi-s3 runs after the platform is
+# Ready because it uses RustFS and reads storage-creds from the umbrella.
 # Idempotent for E2E_REUSE=1: helm upgrade --install and kubectl apply.
 scenario_install() {
   install_gateway_crds
   install_envoy_gateway
   install_gateway_class
-  install_rwx_storage
   add_passport_dns
   generate_umbrella
   install_umbrella
   wait_platform_ready
+  install_rwx_storage
 
   wait_for 300 gatewayclass_accepted \
     || fail "GatewayClass/eg did not reach Accepted=True within 300s"
@@ -100,7 +101,7 @@ scenario_install() {
   # created (the rewrite itself was installed before the umbrella).
   assert_passport_name_resolves
   assert_passport_name_resolves_in_controller
-  storageclass_nfs_rwx_present \
+  storageclass_s3_rwx_present \
     || fail "StorageClass/$RWX_STORAGE_CLASS is missing"
   log "StorageClass/$RWX_STORAGE_CLASS present"
 }

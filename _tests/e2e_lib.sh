@@ -298,26 +298,29 @@ DRYCC_CHARTS_URL=${DRYCC_CHARTS_URL:-oci://registry.drycc.cc/drycc/charts-testin
 # every chart present in charts/ whether or not Chart.yaml lists it.
 OBSERVABILITY_CHARTS="fluentbit grafana quickwit victoriametrics"
 
-# Images the harness installs outside the umbrella charts. Recorded in the
-# run's images.txt and preloaded into kind like the umbrella images.
-NFS_SERVER_IMAGE=${NFS_SERVER_IMAGE:-docker.io/itsthenetwork/nfs-server-alpine:12}
+# Images the harness installs outside the umbrella charts. The umbrella image
+# list also records the on-demand filer; busybox serves the DNS and RWX probes.
+BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-docker.io/library/busybox:1.37}
 FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
 
 # The ReadWriteMany StorageClass the Controller's csi volume type requests
-# (controller.appStorageClass in the values files). The real CSI driver
-# (csi-driver-nfs, installed from its upstream chart in kube-system) serves it,
-# backed by the NFS server fixture.
-RWX_STORAGE_CLASS=nfs-rwx
-CSI_NFS_CHART_VERSION=${CSI_NFS_CHART_VERSION:-4.13.6}
-CSI_NFS_REPO_NAME=csi-driver-nfs
-CSI_NFS_REPO_URL=${CSI_NFS_REPO_URL:-https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts}
-CSI_NFS_RELEASE=csi-driver-nfs
-CSI_NFS_NAMESPACE=kube-system
-CSI_NFS_PROVISIONER=nfs.csi.k8s.io
+# (controller.appStorageClass in the values files). The upstream csi-s3 chart
+# dynamically provisions buckets/prefixes in the platform's RustFS and mounts
+# them with GeeseFS over FUSE, which works in rootless kind's user namespace.
+RWX_STORAGE_CLASS=s3-rwx
+CSI_S3_CHART_VERSION=${CSI_S3_CHART_VERSION:-0.43.7}
+CSI_S3_REPO_NAME=csi-s3
+CSI_S3_REPO_URL=${CSI_S3_REPO_URL:-https://yandex-cloud.github.io/k8s-csi-s3/charts}
+CSI_S3_RELEASE=csi-s3
+CSI_S3_NAMESPACE=kube-system
+CSI_S3_PROVISIONER=ru.yandex.s3.csi
+CSI_S3_SECRET_NAME=csi-s3-secret
+CSI_S3_MOUNT_OPTIONS="--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd"
+RWX_PROBE_POD=drycc-platform-e2e-rwx-probe
 
 # Throwaway pod that proves the Passport name resolves from inside the
-# cluster. It runs the preloaded NFS server image (Alpine busybox nslookup)
-# because the umbrella is not installed yet when the rewrite is added.
+# cluster. It runs the preloaded busybox image because the umbrella is not
+# installed yet when the rewrite is added.
 DNS_PROBE_POD=drycc-platform-e2e-dns-probe
 
 # strip_observability_dependencies <Chart.yaml>: print the manifest without
@@ -469,86 +472,106 @@ install_umbrella() {
 # path. The provisioner is immutable, so a wrong class is deleted first.
 ensure_rwx_storage_class() {
   if [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
-    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_NFS_PROVISIONER" ]; then
+    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_S3_PROVISIONER" ]; then
     return 0
   fi
-  warn "the csi-driver-nfs chart did not create StorageClass/$RWX_STORAGE_CLASS; applying it directly"
+  warn "the csi-s3 chart did not create StorageClass/$RWX_STORAGE_CLASS; applying it directly"
   kubectl delete storageclass "$RWX_STORAGE_CLASS" --ignore-not-found > /dev/null
   kubectl apply -f - << EOF
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: $RWX_STORAGE_CLASS
-provisioner: $CSI_NFS_PROVISIONER
+provisioner: $CSI_S3_PROVISIONER
 parameters:
-  server: nfs-server.$PLATFORM_NAMESPACE.svc
-  share: /nfsshare
+  mounter: geesefs
+  options: "$CSI_S3_MOUNT_OPTIONS"
+  csi.storage.k8s.io/provisioner-secret-name: $CSI_S3_SECRET_NAME
+  csi.storage.k8s.io/provisioner-secret-namespace: $CSI_S3_NAMESPACE
+  csi.storage.k8s.io/controller-publish-secret-name: $CSI_S3_SECRET_NAME
+  csi.storage.k8s.io/controller-publish-secret-namespace: $CSI_S3_NAMESPACE
+  csi.storage.k8s.io/node-stage-secret-name: $CSI_S3_SECRET_NAME
+  csi.storage.k8s.io/node-stage-secret-namespace: $CSI_S3_NAMESPACE
+  csi.storage.k8s.io/node-publish-secret-name: $CSI_S3_SECRET_NAME
+  csi.storage.k8s.io/node-publish-secret-namespace: $CSI_S3_NAMESPACE
 reclaimPolicy: Delete
-volumeBindingMode: Immediate
 EOF
   [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
-    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_NFS_PROVISIONER" ] \
-    || fail "StorageClass/$RWX_STORAGE_CLASS does not use the $CSI_NFS_PROVISIONER provisioner"
+    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_S3_PROVISIONER" ] \
+    || fail "StorageClass/$RWX_STORAGE_CLASS does not use the $CSI_S3_PROVISIONER provisioner"
 }
 
-# install_csi_nfs_driver: install the upstream csi-driver-nfs chart, preloading
-# its images first. The node DaemonSet mounts the NFS export on the kind node
-# and the controller provisions ReadWriteMany claims for the nfs-rwx class.
-install_csi_nfs_driver() {
-  log "install csi-driver-nfs $CSI_NFS_CHART_VERSION in $CSI_NFS_NAMESPACE (StorageClass/$RWX_STORAGE_CLASS)"
-  helm repo add "$CSI_NFS_REPO_NAME" "$CSI_NFS_REPO_URL" --force-update > /dev/null \
-    || fail "could not add the $CSI_NFS_REPO_NAME Helm repository"
-  helm repo update "$CSI_NFS_REPO_NAME" > /dev/null \
-    || fail "could not update the $CSI_NFS_REPO_NAME Helm repository"
-  # Render once: it lists the driver images to preload and proves the chart
-  # actually emits the StorageClass (logged, the direct apply is the fallback).
-  helm template "$CSI_NFS_RELEASE" "$CSI_NFS_REPO_NAME/csi-driver-nfs" \
-    --version "$CSI_NFS_CHART_VERSION" -n "$CSI_NFS_NAMESPACE" \
-    --values "$E2E_REPO_ROOT/_tests/csi-driver-nfs.yaml" \
-    > "$E2E_TMP/csi-driver-nfs-rendered.yaml" \
-    || fail "helm template failed for csi-driver-nfs $CSI_NFS_CHART_VERSION"
+# install_csi_s3_driver: install the upstream csi-s3 chart, preloading its
+# images first. The provisioner creates a bucket/prefix per claim and the node
+# DaemonSet mounts it with GeeseFS. The pinned chart names the provisioner
+# StatefulSet csi-s3-provisioner and sets its serviceName to csi-provisioner-s3.
+install_csi_s3_driver() {
+  log "install csi-s3 $CSI_S3_CHART_VERSION in $CSI_S3_NAMESPACE (StorageClass/$RWX_STORAGE_CLASS)"
+  helm repo add "$CSI_S3_REPO_NAME" "$CSI_S3_REPO_URL" --force-update > /dev/null \
+    || fail "could not add the $CSI_S3_REPO_NAME Helm repository"
+  helm repo update "$CSI_S3_REPO_NAME" > /dev/null \
+    || fail "could not update the $CSI_S3_REPO_NAME Helm repository"
+
+  # RustFS was installed and made Ready by the umbrella. Read its credentials
+  # without logging them; only the helm upgrade receives the runtime values.
+  require_cmd base64
+  local access_key secret_key
+  access_key=$(kubectl -n "$PLATFORM_NAMESPACE" get secret storage-creds \
+    -o jsonpath='{.data.accesskey}' | base64 --decode) \
+    || fail "could not read storage-creds accesskey"
+  secret_key=$(kubectl -n "$PLATFORM_NAMESPACE" get secret storage-creds \
+    -o jsonpath='{.data.secretkey}' | base64 --decode) \
+    || fail "could not read storage-creds secretkey"
+  [ -n "$access_key" ] && [ -n "$secret_key" ] \
+    || fail "secret/storage-creds must contain non-empty accesskey and secretkey fields"
+
+  # Render once to extract the exact image set. Credentials are deliberately
+  # absent from this render and from the tracked values file.
+  helm template "$CSI_S3_RELEASE" "$CSI_S3_REPO_NAME/csi-s3" \
+    --version "$CSI_S3_CHART_VERSION" -n "$CSI_S3_NAMESPACE" \
+    --values "$E2E_REPO_ROOT/_tests/csi-s3.yaml" \
+    > "$E2E_TMP/csi-s3-rendered.yaml" \
+    || fail "helm template failed for csi-s3 $CSI_S3_CHART_VERSION"
   local images image
-  images=$(umbrella_image_list "$E2E_TMP/csi-driver-nfs-rendered.yaml")
-  printf '%s\n' "$images" > "$E2E_TMP/csi-driver-nfs-images.txt"
-  log "csi-driver-nfs images: $(printf '%s\n' "$images" | tr '\n' ' ')"
+  images=$(umbrella_image_list "$E2E_TMP/csi-s3-rendered.yaml")
+  printf '%s\n' "$images" > "$E2E_TMP/csi-s3-images.txt"
+  log "csi-s3 images: $(printf '%s\n' "$images" | tr '\n' ' ')"
   if [ "${E2E_PRELOAD:-1}" = "0" ]; then
-    warn "E2E_PRELOAD=0: not preloading the csi-driver-nfs images"
+    warn "E2E_PRELOAD=0: not preloading the csi-s3 images"
   else
     while IFS= read -r image; do
       [ -n "$image" ] || continue
       kind_load_image "$image"
     done <<< "$images"
   fi
-  helm upgrade --install "$CSI_NFS_RELEASE" "$CSI_NFS_REPO_NAME/csi-driver-nfs" \
-    --version "$CSI_NFS_CHART_VERSION" -n "$CSI_NFS_NAMESPACE" \
-    --values "$E2E_REPO_ROOT/_tests/csi-driver-nfs.yaml" \
+  helm upgrade --install "$CSI_S3_RELEASE" "$CSI_S3_REPO_NAME/csi-s3" \
+    --version "$CSI_S3_CHART_VERSION" -n "$CSI_S3_NAMESPACE" \
+    --values "$E2E_REPO_ROOT/_tests/csi-s3.yaml" \
+    --set-string "secret.accessKey=$access_key" \
+    --set-string "secret.secretKey=$secret_key" \
     --wait --timeout 300s \
-    || fail "csi-driver-nfs $CSI_NFS_CHART_VERSION install failed"
-  kubectl -n "$CSI_NFS_NAMESPACE" rollout status deployment/csi-nfs-controller --timeout=300s \
-    || fail "csi-nfs-controller did not become Ready within 300s"
-  kubectl -n "$CSI_NFS_NAMESPACE" rollout status daemonset/csi-nfs-node --timeout=300s \
-    || fail "csi-nfs-node did not become Ready within 300s"
+    || fail "csi-s3 $CSI_S3_CHART_VERSION install failed"
+  kubectl -n "$CSI_S3_NAMESPACE" rollout status statefulset/csi-s3-provisioner --timeout=300s \
+    || fail "csi-s3-provisioner did not become Ready within 300s"
+  kubectl -n "$CSI_S3_NAMESPACE" rollout status daemonset/csi-s3 --timeout=300s \
+    || fail "csi-s3 node plugin did not become Ready within 300s"
   ensure_rwx_storage_class
-  log "csi-driver-nfs controller and node plugin are Ready; StorageClass/$RWX_STORAGE_CLASS provisioner is $CSI_NFS_PROVISIONER"
+  log "csi-s3 provisioner and node plugin are Ready; StorageClass/$RWX_STORAGE_CLASS provisioner is $CSI_S3_PROVISIONER"
 }
 
-# install_rwx_storage: install the NFS server fixture and csi-driver-nfs, then
-# prove a ReadWriteMany claim binds and its PV is cleaned up again. Idempotent:
-# re-running on a reused cluster re-applies the fixture and upgrades the chart.
+# install_rwx_storage: after the umbrella is Ready, install csi-s3 against its
+# RustFS and prove the FUSE path with real Pod I/O, not merely a bound claim.
+# Delete the probe Pod before its claim and verify provisioner PV cleanup.
 install_rwx_storage() {
-  log "install NFS server fixture in $PLATFORM_NAMESPACE"
-  kind_load_image "$NFS_SERVER_IMAGE"
-  kubectl create namespace "$PLATFORM_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-  kubectl apply -f "$E2E_REPO_ROOT/_tests/nfs.yaml" \
-    || fail "could not apply _tests/nfs.yaml"
-  kubectl -n "$PLATFORM_NAMESPACE" rollout status deployment/nfs-server --timeout=180s \
-    || fail "the NFS server did not become Ready within 180s"
-
-  install_csi_nfs_driver
+  install_csi_s3_driver
+  kind_load_image "$BUSYBOX_IMAGE"
 
   local pvc=drycc-platform-e2e-rwx-probe pv
-  kubectl delete pvc "$pvc" -n "$PLATFORM_NAMESPACE" --ignore-not-found --wait=true \
-    > /dev/null 2>&1
+  local marker=drycc-platform-e2e-rwx-ok actual
+  kubectl -n "$PLATFORM_NAMESPACE" delete pod "$RWX_PROBE_POD" \
+    --ignore-not-found --wait=true --timeout=180s > /dev/null 2>&1
+  kubectl -n "$PLATFORM_NAMESPACE" delete pvc "$pvc" \
+    --ignore-not-found --wait=true --timeout=180s > /dev/null 2>&1
   kubectl apply -f - << EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -567,6 +590,43 @@ EOF
     || fail "the ReadWriteMany test claim did not bind to $RWX_STORAGE_CLASS within 180s"
   pv=$(kubectl -n "$PLATFORM_NAMESPACE" get pvc "$pvc" -o jsonpath='{.spec.volumeName}')
   log "ReadWriteMany test claim bound to PV ${pv:-unknown}"
+
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $RWX_PROBE_POD
+  namespace: $PLATFORM_NAMESPACE
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: probe
+    image: $BUSYBOX_IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: $pvc
+EOF
+  wait_for 180 pod_ready "$PLATFORM_NAMESPACE" "$RWX_PROBE_POD" \
+    || fail "the GeeseFS RWX probe Pod did not become Ready within 180s"
+  kubectl -n "$PLATFORM_NAMESPACE" exec "$RWX_PROBE_POD" -- \
+    sh -c "printf '%s\\n' '$marker' > /data/rwx-probe" \
+    || fail "the GeeseFS RWX probe could not write its marker"
+  actual=$(kubectl -n "$PLATFORM_NAMESPACE" exec "$RWX_PROBE_POD" -- \
+    cat /data/rwx-probe) || fail "the GeeseFS RWX probe could not read its marker"
+  [ "$actual" = "$marker" ] \
+    || fail "the GeeseFS RWX probe read back an unexpected marker"
+  log "GeeseFS RWX probe wrote and read back $actual from the mounted claim"
+
+  kubectl -n "$PLATFORM_NAMESPACE" delete pod "$RWX_PROBE_POD" \
+    --ignore-not-found --wait=true --timeout=180s > /dev/null \
+    || fail "could not delete the GeeseFS RWX probe Pod"
   kubectl -n "$PLATFORM_NAMESPACE" delete pvc "$pvc" --wait=true --timeout=180s > /dev/null \
     || fail "could not delete the ReadWriteMany test claim"
   if [ -n "$pv" ]; then
@@ -660,7 +720,7 @@ assert_passport_name_resolves() {
   kubectl -n "$PLATFORM_NAMESPACE" delete pod "$DNS_PROBE_POD" \
     --ignore-not-found --wait=true > /dev/null 2>&1
   kubectl -n "$PLATFORM_NAMESPACE" run "$DNS_PROBE_POD" \
-    --image="$NFS_SERVER_IMAGE" --restart=Never --command -- nslookup "$fqdn" > /dev/null \
+    --image="$BUSYBOX_IMAGE" --restart=Never --command -- nslookup "$fqdn" > /dev/null \
     || fail "could not create the DNS probe pod"
   if ! wait_for 120 probe_pod_finished; then
     kubectl -n "$PLATFORM_NAMESPACE" describe pod "$DNS_PROBE_POD" >&2 || true
@@ -779,8 +839,8 @@ if "controller:hook" not in scopes.split():
 '
 }
 
-# storageclass_nfs_rwx_present: the harness's ReadWriteMany class exists.
-storageclass_nfs_rwx_present() {
+# storageclass_s3_rwx_present: the harness's ReadWriteMany class exists.
+storageclass_s3_rwx_present() {
   [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
     -o jsonpath='{.metadata.name}' 2> /dev/null)" = "$RWX_STORAGE_CLASS" ]
 }
@@ -788,6 +848,13 @@ storageclass_nfs_rwx_present() {
 # pvc_phase_bound <namespace> <name>: poll step for PVC binding.
 pvc_phase_bound() {
   [ "$(kubectl -n "$1" get pvc "$2" -o jsonpath='{.status.phase}' 2> /dev/null)" = "Bound" ]
+}
+
+# pod_ready <namespace> <name>: poll step for the RWX mount probe. A Pod is not
+# Ready until kubelet has successfully mounted its volumes and started it.
+pod_ready() {
+  [ "$(kubectl -n "$1" get pod "$2" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
 }
 
 # persistentvolume_gone <name>: poll step for provisioner cleanup.
@@ -874,12 +941,9 @@ check_podman_prerequisites() {
   fi
 }
 
-# check_keyring_quota: a rootless kind host runs every container of every
-# cluster under one uid, and each container joins a session keyring counted
-# against the per-user quota (kernel.keys.maxkeys, 200 by default). The
-# platform runs ~40 containers; an exhausted quota fails containers at init
-# with "unable to join session keyring: ... disk quota exceeded". Warn before
-# a long install instead of letting the stack crash-loop.
+# check_keyring_quota: record the host quota before creating a rootless kind
+# node. setup_kind sets NoNewKeyring for nested runc containers, but an already
+# exhausted quota can still prevent the outer Podman node from starting.
 check_keyring_quota() {
   local maxkeys used
   [ -r /proc/sys/kernel/keys/maxkeys ] || return 0
@@ -887,7 +951,7 @@ check_keyring_quota() {
   used=$(wc -l < /proc/keys 2> /dev/null) || return 0
   [ -n "$maxkeys" ] && [ -n "$used" ] || return 0
   if [ "$((maxkeys - used))" -lt 100 ]; then
-    warn "kernel keyring quota is tight: $used/$maxkeys keys in use for this user; the platform needs ~40 container session keyrings. Raise kernel.keys.maxkeys/maxbytes on the host or containers fail with 'unable to join session keyring'."
+    warn "kernel keyring quota is tight: $used/$maxkeys keys in use for this user; nested keyrings are disabled for this suite, but the outer node and other containers still need free keys"
   else
     log "kernel keyring quota: $used/$maxkeys keys in use"
   fi
@@ -926,6 +990,9 @@ setup_kind() {
   # hostPort 5555 and the Controller pulls app images as
   # 127.0.0.1:5555/<app>:<tag>. containerd must treat that endpoint as plain
   # HTTP: the registry has no TLS in kind, so a mirror entry is required.
+  # Rootless podman also charges every nested runc session keyring to the one
+  # host uid. This disposable test node shares keyrings (NoNewKeyring) instead
+  # of exhausting the kernel's small per-user maxkeys/maxbytes quota.
   cat > "$config" << EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -935,6 +1002,9 @@ containerdConfigPatches:
 - |-
   [plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"]
     endpoint = ["http://127.0.0.1:5555"]
+- |-
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    NoNewKeyring = true
 EOF
   kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"

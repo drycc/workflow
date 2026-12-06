@@ -20,7 +20,7 @@
 #     is inherited, creates or reuses the named cluster, waits for node Ready
 #     on both paths, and writes the kind config with the 127.0.0.1:5555
 #     containerd registry mirror (plain HTTP for the in-cluster registry
-#     proxy's node hostPort).
+#     proxy's node hostPort) and NoNewKeyring for rootless podman.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -37,8 +37,9 @@
 #     only Accepted/Programmed=True, and preflight_envoy_dataplane_ready
 #     requires a labeled Deployment/Service with a ready endpoint.
 #   - values-core.yaml/values-extended.yaml agree with PLATFORM_DOMAIN and
-#     carry the kind wiring (eg gateway classes, nfs-rwx storage class); the
-#     tracked values keep the empty adminPassword placeholder.
+#     carry the kind wiring (eg gateway classes, s3-rwx storage class); the
+#     tracked values keep the empty adminPassword placeholder, csi-s3.yaml
+#     configures GeeseFS without credentials, and no NFS fixture files remain.
 #   - strip_observability_dependencies drops exactly the observability
 #     dependency entries; umbrella_image_list returns unique images.
 #   - generate_install_values injects a runtime Passport password into a 0600
@@ -48,17 +49,17 @@
 #     records the resolved chart versions.
 #   - add_passport_dns inserts the rewrite immediately before the kubernetes
 #     plugin line, restarts CoreDNS, and is idempotent on a second run.
-#   - install_rwx_storage applies the NFS fixture, installs csi-driver-nfs from
-#     its upstream chart with the pinned version after preloading its images,
-#     waits for the controller and node plugin, verifies (or applies) the
-#     nfs-rwx StorageClass, binds a ReadWriteMany test claim, and waits for the
-#     PV to be cleaned up.
+#   - install_rwx_storage reads the RustFS credentials without logging them,
+#     installs csi-s3 from its upstream chart with the pinned version after
+#     preloading its images, waits for the provisioner and node plugin, verifies
+#     (or applies) the s3-rwx StorageClass, binds and mounts a ReadWriteMany test
+#     claim, writes and reads a marker through GeeseFS, and waits for PV cleanup.
 #   - install_umbrella generates the runtime values, preloads every rendered
 #     image plus the filer image, and runs helm upgrade --install with --wait;
 #     E2E_PRELOAD=0 skips the preload.
 #   - platform_workloads_ready, platform_jobs_complete,
 #     platform_gateway_programmed, platform_passport_creds_ok,
-#     storageclass_nfs_rwx_present and registry_requires_auth accept only a
+#     storageclass_s3_rwx_present and registry_requires_auth accept only a
 #     healthy platform and reject each broken condition.
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
@@ -416,6 +417,10 @@ setup_kind_config_writes_registry_mirror() {
   grep -q '^containerdConfigPatches:$' "$config" || return 1
   grep -q '^  \[plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"\]$' "$config" || return 1
   grep -q '^    endpoint = \["http://127.0.0.1:5555"\]$' "$config" || return 1
+  # Rootless podman accounts every nested runc session keyring to one user.
+  # The disposable kind node shares keyrings instead of exhausting maxkeys.
+  grep -q '^  \[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options\]$' "$config" || return 1
+  grep -q '^    NoNewKeyring = true$' "$config" || return 1
   # The patch file is what kind is actually given.
   grep -q '^kind create cluster --name drycc-platform-e2e-mirror --config '"$config"' ' \
     "$TEST_TMP/setup-mirror-kind.log"
@@ -606,7 +611,7 @@ setup_kind_fails_without_podman() {
 
 check "setup_kind creates the named cluster, waits Ready, selects podman" \
   setup_kind_creates_cluster_and_waits_ready
-check "setup_kind config carries the 127.0.0.1:5555 containerd mirror patch" \
+check "setup_kind config carries the registry mirror and no-new-keyring patches" \
   setup_kind_config_writes_registry_mirror
 check "setup_kind reuse path waits for node Ready without recreating" \
   setup_kind_reuse_waits_ready
@@ -870,7 +875,7 @@ make_platform_sandbox() {
   : > "$dir/helm.log"; : > "$dir/kubectl.log"
   : > "$dir/podman.log"; : > "$dir/kind.log"
   local tool
-  for tool in awk bash cat chmod cp date grep head ls mkdir mv python3 rm sed sleep sort tr wc; do
+  for tool in awk base64 bash cat chmod cp date grep head ls mkdir mv python3 rm sed sleep sort tr wc; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
   cat > "$dir/helm" << EOF
@@ -891,10 +896,11 @@ case "\$1" in
     ;;
   template)
     case "\$*" in
-      *csi-driver-nfs/csi-driver-nfs*)
+      *csi-s3/csi-s3*)
         cat <<'YAML'
-            image: "registry.k8s.io/sig-storage/nfsplugin:v4.13.6"
-            image: "registry.k8s.io/sig-storage/csi-provisioner:v6.3.0"
+            image: "cr.yandex/crp9ftr22d26age3hulg/yandex-cloud/csi-s3/csi-s3-driver:0.43.7"
+            image: "cr.yandex/crp9ftr22d26age3hulg/yandex-cloud/csi-s3/csi-provisioner:v6.2.0"
+            image: "cr.yandex/crp9ftr22d26age3hulg/yandex-cloud/csi-s3/csi-node-driver-registrar:v2.16.0"
 YAML
         ;;
       *)
@@ -936,10 +942,26 @@ platform_values_match_library() {
   grep -qx "  platformDomain: $PLATFORM_DOMAIN" "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  gatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  appGatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
-  grep -qx '  appStorageClass: nfs-rwx' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
-  grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml"
+  grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
+
+  local values="$SCRIPT_DIR/csi-s3.yaml"
+  [ -f "$values" ] || return 1
+  grep -qx '  create: true' "$values" || return 1
+  grep -qx '  name: s3-rwx' "$values" || return 1
+  grep -qx '  mounter: geesefs' "$values" || return 1
+  grep -qx '  mountOptions: "--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd"' "$values" || return 1
+  grep -qx '  reclaimPolicy: Delete' "$values" || return 1
+  grep -qx '  name: csi-s3-secret' "$values" || return 1
+  grep -qx '  endpoint: http://drycc-storage.drycc.svc:9000' "$values" || return 1
+  grep -qx '  region: ""' "$values" || return 1
+  # Credentials are runtime inputs, never tracked values.
+  ! grep -Eq '^  (accessKey|secretKey): "?[^"[:space:]]' "$values" || return 1
+  [ ! -e "$SCRIPT_DIR/nfs.yaml" ] || return 1
+  [ ! -e "$SCRIPT_DIR/csi-driver-nfs.yaml" ]
 }
 
 strip_observability_dependencies_drops_entries() {
@@ -1142,8 +1164,9 @@ check "add_passport_dns inserts one rewrite before kubernetes and is idempotent"
 
 # ------------------------------------------------------------- RWX storage
 
-# make_rwx_sandbox <dir>: kubectl answers the csi-driver-nfs/StorageClass/PVC
-# interactions and captures the probe PVC created from stdin.
+# make_rwx_sandbox <dir>: kubectl answers the csi-s3/StorageClass/PVC/Pod
+# interactions and captures every manifest created from stdin. Set
+# FAKE_STORAGECLASS_MISSING=1 to exercise the direct StorageClass fallback.
 make_rwx_sandbox() {
   local dir=$1
   make_platform_sandbox "$dir"
@@ -1151,13 +1174,36 @@ make_rwx_sandbox() {
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 case "\$*" in
-  'create namespace drycc --dry-run=client -o yaml')
-    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: drycc\n'
+  '-n drycc get secret storage-creds -o jsonpath={.data.accesskey}')
+    # Fake credential: decodes to test-access-key.
+    printf 'dGVzdC1hY2Nlc3Mta2V5'
     ;;
-  'apply -f -') cat > "$dir/pvc.yaml" ;;
-  'get storageclass nfs-rwx -o jsonpath={.provisioner}') printf 'nfs.csi.k8s.io' ;;
+  '-n drycc get secret storage-creds -o jsonpath={.data.secretkey}')
+    # Fake credential: decodes to test-secret-key.
+    printf 'dGVzdC1zZWNyZXQta2V5'
+    ;;
+  'apply -f -')
+    cat > "$dir/stdin.yaml"
+    if grep -q '^kind: StorageClass$' "$dir/stdin.yaml"; then
+      cp "$dir/stdin.yaml" "$dir/storageclass.yaml"
+      : > "$dir/storageclass-state"
+    elif grep -q '^kind: PersistentVolumeClaim$' "$dir/stdin.yaml"; then
+      cp "$dir/stdin.yaml" "$dir/pvc.yaml"
+    elif grep -q '^kind: Pod$' "$dir/stdin.yaml"; then
+      cp "$dir/stdin.yaml" "$dir/pod.yaml"
+    fi
+    ;;
+  'get storageclass s3-rwx -o jsonpath={.provisioner}')
+    if [ "\${FAKE_STORAGECLASS_MISSING:-0}" != "1" ] || [ -f "$dir/storageclass-state" ]; then
+      printf 'ru.yandex.s3.csi'
+    fi
+    ;;
   '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.status.phase}') printf 'Bound' ;;
   '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.spec.volumeName}') printf 'pvc-e2e-uid' ;;
+  '-n drycc get pod drycc-platform-e2e-rwx-probe -o jsonpath='*'Ready'*) printf 'True' ;;
+  '-n drycc exec drycc-platform-e2e-rwx-probe -- cat /data/rwx-probe')
+    printf 'drycc-platform-e2e-rwx-ok\n'
+    ;;
   'get persistentvolume pvc-e2e-uid') exit 1 ;;
 esac
 exit 0
@@ -1165,7 +1211,7 @@ EOF
   chmod +x "$dir/kubectl"
 }
 
-install_rwx_storage_installs_csi_driver_and_binds_claim() {
+install_rwx_storage_installs_csi_driver_and_mounts_claim() {
   local dir="$TEST_TMP/rwx-sandbox"
   local tmp="$TEST_TMP/rwx-tmp"
   make_rwx_sandbox "$dir"
@@ -1176,87 +1222,63 @@ install_rwx_storage_installs_csi_driver_and_binds_claim() {
     CLUSTER=drycc-platform-e2e-test
     install_rwx_storage
   ) > /dev/null 2>&1 || return 1
-  # Only the NFS server fixture is applied; the old raw provisioner manifests
-  # are gone.
-  grep -q "^kubectl apply -f $SCRIPT_DIR/nfs.yaml$" "$dir/kubectl.log" || return 1
-  if grep -q 'nfs-client' "$dir/kubectl.log"; then
-    return 1
-  fi
-  # csi-driver-nfs comes from its upstream chart at the pinned version.
-  grep -q '^helm repo add csi-driver-nfs https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts --force-update$' "$dir/helm.log" || return 1
-  grep -q '^helm repo update csi-driver-nfs$' "$dir/helm.log" || return 1
-  grep -q '^helm template csi-driver-nfs csi-driver-nfs/csi-driver-nfs --version 4.13.6 -n kube-system --values '"$SCRIPT_DIR"'/csi-driver-nfs.yaml$' "$dir/helm.log" || return 1
-  grep -q '^helm upgrade --install csi-driver-nfs csi-driver-nfs/csi-driver-nfs --version 4.13.6 -n kube-system --values '"$SCRIPT_DIR"'/csi-driver-nfs.yaml --wait --timeout 300s$' "$dir/helm.log" || return 1
-  grep -q '^kubectl -n kube-system rollout status deployment/csi-nfs-controller --timeout=300s$' "$dir/kubectl.log" || return 1
-  grep -q '^kubectl -n kube-system rollout status daemonset/csi-nfs-node --timeout=300s$' "$dir/kubectl.log" || return 1
-  grep -q '^kubectl get storageclass nfs-rwx -o jsonpath={.provisioner}$' "$dir/kubectl.log" || return 1
-  # The chart images plus the NFS server image were preloaded.
-  grep -q '^kind load image-archive .*nfsplugin_v4.13.6.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*csi-provisioner_v6.3.0.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*nfs-server-alpine.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  # The test claim requested ReadWriteMany from nfs-rwx, then was deleted and
-  # the PV cleanup checked.
+  # csi-s3 comes from its upstream chart at the pinned version. Runtime keys
+  # are injected only into the install, never into the tracked values or render.
+  grep -q '^helm repo add csi-s3 https://yandex-cloud.github.io/k8s-csi-s3/charts --force-update$' "$dir/helm.log" || return 1
+  grep -q '^helm repo update csi-s3$' "$dir/helm.log" || return 1
+  grep -q '^helm template csi-s3 csi-s3/csi-s3 --version 0.43.7 -n kube-system --values '"$SCRIPT_DIR"'/csi-s3.yaml$' "$dir/helm.log" || return 1
+  grep -q '^helm upgrade --install csi-s3 csi-s3/csi-s3 --version 0.43.7 -n kube-system --values '"$SCRIPT_DIR"'/csi-s3.yaml --set-string secret.accessKey=test-access-key --set-string secret.secretKey=test-secret-key --wait --timeout 300s$' "$dir/helm.log" || return 1
+  grep -q '^kubectl -n kube-system rollout status statefulset/csi-s3-provisioner --timeout=300s$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n kube-system rollout status daemonset/csi-s3 --timeout=300s$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl get storageclass s3-rwx -o jsonpath={.provisioner}$' "$dir/kubectl.log" || return 1
+  # All three chart images and the busybox mount-probe image were preloaded.
+  grep -q '^kind load image-archive .*csi-s3-driver_0.43.7.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*csi-provisioner_v6.2.0.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*csi-node-driver-registrar_v2.16.0.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*busybox_1.37.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  # The claim requested ReadWriteMany from s3-rwx and the probe Pod mounted it.
   grep -q '^  - ReadWriteMany$' "$dir/pvc.yaml" || return 1
-  grep -q '^  storageClassName: nfs-rwx$' "$dir/pvc.yaml" || return 1
+  grep -q '^  storageClassName: s3-rwx$' "$dir/pvc.yaml" || return 1
+  grep -q '^      storage: 1Mi$' "$dir/pvc.yaml" || return 1
+  grep -q '^    image: docker.io/library/busybox:1.37$' "$dir/pod.yaml" || return 1
+  grep -q '^      mountPath: /data$' "$dir/pod.yaml" || return 1
+  grep -q '^      claimName: drycc-platform-e2e-rwx-probe$' "$dir/pod.yaml" || return 1
+  grep -q '^kubectl -n drycc exec drycc-platform-e2e-rwx-probe -- sh -c ' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc exec drycc-platform-e2e-rwx-probe -- cat /data/rwx-probe$' "$dir/kubectl.log" || return 1
+  # The Pod is removed before the claim, then PV cleanup is checked.
+  grep -q '^kubectl -n drycc delete pod drycc-platform-e2e-rwx-probe --ignore-not-found --wait=true --timeout=180s$' "$dir/kubectl.log" || return 1
   grep -q '^kubectl -n drycc delete pvc drycc-platform-e2e-rwx-probe --wait=true --timeout=180s$' "$dir/kubectl.log" || return 1
   grep -q '^kubectl get persistentvolume pvc-e2e-uid$' "$dir/kubectl.log"
-}
-
-# The chart's storageClass.create path is verified, not assumed: when the class
-# is missing, install_rwx_storage applies the same StorageClass directly.
-make_rwx_fallback_sandbox() {
-  local dir=$1
-  make_platform_sandbox "$dir"
-  cat > "$dir/kubectl" << EOF
-#!/usr/bin/env bash
-printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
-case "\$*" in
-  'create namespace drycc --dry-run=client -o yaml')
-    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: drycc\n'
-    ;;
-  'apply -f -')
-    cat > "$dir/stdin.yaml"
-    if grep -q 'provisioner: nfs.csi.k8s.io' "$dir/stdin.yaml"; then
-      cp "$dir/stdin.yaml" "$dir/storageclass.yaml"
-      : > "$dir/storageclass-state"
-    else
-      cp "$dir/stdin.yaml" "$dir/pvc.yaml"
-    fi
-    ;;
-  'get storageclass nfs-rwx -o jsonpath={.provisioner}')
-    if [ -f "$dir/storageclass-state" ]; then printf 'nfs.csi.k8s.io'; fi
-    ;;
-  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.status.phase}') printf 'Bound' ;;
-  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.spec.volumeName}') printf 'pvc-e2e-uid' ;;
-  'get persistentvolume pvc-e2e-uid') exit 1 ;;
-esac
-exit 0
-EOF
-  chmod +x "$dir/kubectl"
 }
 
 install_rwx_storage_falls_back_to_a_direct_storageclass() {
   local dir="$TEST_TMP/rwx-fallback-sandbox"
   local tmp="$TEST_TMP/rwx-fallback-tmp"
-  make_rwx_fallback_sandbox "$dir"
+  make_rwx_sandbox "$dir"
   mkdir -p "$tmp"
   (
     export PATH="$dir"
     export E2E_TMP="$tmp"
+    export FAKE_STORAGECLASS_MISSING=1
     CLUSTER=drycc-platform-e2e-test
     install_rwx_storage
   ) > /dev/null 2>&1 || return 1
-  grep -q '^kubectl delete storageclass nfs-rwx --ignore-not-found$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl delete storageclass s3-rwx --ignore-not-found$' "$dir/kubectl.log" || return 1
   grep -q '^kind: StorageClass$' "$dir/storageclass.yaml" || return 1
-  grep -q '^provisioner: nfs.csi.k8s.io$' "$dir/storageclass.yaml" || return 1
-  grep -q '^  server: nfs-server.drycc.svc$' "$dir/storageclass.yaml" || return 1
-  grep -q '^  share: /nfsshare$' "$dir/storageclass.yaml" || return 1
-  # The probe claim still bound through the fallback class.
-  grep -q '^  storageClassName: nfs-rwx$' "$dir/pvc.yaml"
+  grep -q '^provisioner: ru.yandex.s3.csi$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  mounter: geesefs$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  options: "--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd"$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  csi.storage.k8s.io/provisioner-secret-name: csi-s3-secret$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  csi.storage.k8s.io/provisioner-secret-namespace: kube-system$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  csi.storage.k8s.io/node-publish-secret-name: csi-s3-secret$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  csi.storage.k8s.io/node-publish-secret-namespace: kube-system$' "$dir/storageclass.yaml" || return 1
+  # The probe claim still bound and mounted through the fallback class.
+  grep -q '^  storageClassName: s3-rwx$' "$dir/pvc.yaml" || return 1
+  grep -q '^kind: Pod$' "$dir/pod.yaml"
 }
 
-check "install_rwx_storage installs csi-driver-nfs and binds/cleans a RWX claim" \
-  install_rwx_storage_installs_csi_driver_and_binds_claim
+check "install_rwx_storage installs csi-s3 and mounts/cleans a RWX claim" \
+  install_rwx_storage_installs_csi_driver_and_mounts_claim
 check "install_rwx_storage applies a StorageClass when the chart does not" \
   install_rwx_storage_falls_back_to_a_direct_storageclass
 
@@ -1335,8 +1357,8 @@ case "\$*" in
   '-n drycc get gateway drycc-gateway -o jsonpath='*'Programmed'*)
     printf '%s' "\${FAKE_GATEWAY_PROGRAMMED:-True}" ;;
   '-n drycc get secret passport-creds -o json') cat "$dir/passport-creds.json" ;;
-  'get storageclass nfs-rwx -o jsonpath={.metadata.name}')
-    printf '%s' "\${FAKE_STORAGECLASS:-nfs-rwx}" ;;
+  'get storageclass s3-rwx -o jsonpath={.metadata.name}')
+    printf '%s' "\${FAKE_STORAGECLASS:-s3-rwx}" ;;
 esac
 exit 0
 EOF
@@ -1377,7 +1399,7 @@ platform_assertions_accept_healthy_platform() {
     platform_jobs_complete || exit 1
     platform_gateway_programmed || exit 1
     platform_passport_creds_ok || exit 1
-    storageclass_nfs_rwx_present || exit 1
+    storageclass_s3_rwx_present || exit 1
     PLATFORM_READY_TIMEOUT=5 wait_platform_ready > /dev/null 2>&1 || exit 1
   )
 }
@@ -1466,7 +1488,7 @@ PY
   (
     export PATH="$dir"
     export FAKE_STORAGECLASS=standard
-    if storageclass_nfs_rwx_present; then exit 1; fi
+    if storageclass_s3_rwx_present; then exit 1; fi
     exit 0
   )
 }
@@ -1543,6 +1565,55 @@ orchestrator_rejects_unknown_profile() {
   printf '%s' "$out" | grep -q 'PROFILE must be core or extended'
 }
 
+scenario_install_mounts_rwx_only_after_platform_ready() {
+  local dir="$TEST_TMP/install-order"
+  local calls="$dir/calls"
+  mkdir -p "$dir"
+  sed '$d' "$SCRIPT_DIR/platform-e2e.sh" > "$dir/platform-e2e.sh"
+  ln -sf "$LIB" "$dir/e2e_lib.sh"
+  (
+    export E2E_TMP="$dir/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0 E2E_ONLY=install
+    export CLUSTER=drycc-platform-e2e-test KUBECONFIG="$dir/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$dir/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$calls"; }
+    install_gateway_crds() { record install_gateway_crds; }
+    install_envoy_gateway() { record install_envoy_gateway; }
+    install_gateway_class() { record install_gateway_class; }
+    add_passport_dns() { record add_passport_dns; }
+    generate_umbrella() { record generate_umbrella; }
+    install_umbrella() { record install_umbrella; }
+    wait_platform_ready() { record wait_platform_ready; }
+    install_rwx_storage() { record install_rwx_storage; }
+    wait_for() { shift; "$@"; }
+    gatewayclass_accepted() { record gatewayclass_accepted; }
+    platform_gateway_programmed() { record platform_gateway_programmed; }
+    platform_passport_creds_ok() { record platform_passport_creds_ok; }
+    registry_requires_auth() { record registry_requires_auth; }
+    assert_passport_name_resolves() { record assert_passport_name_resolves; }
+    assert_passport_name_resolves_in_controller() { record assert_passport_name_resolves_in_controller; }
+    storageclass_s3_rwx_present() { record storageclass_s3_rwx_present; }
+    scenario_install
+  ) || return 1
+  [ "$(cat "$calls")" = "$(printf '%s\n' \
+    install_gateway_crds \
+    install_envoy_gateway \
+    install_gateway_class \
+    add_passport_dns \
+    generate_umbrella \
+    install_umbrella \
+    wait_platform_ready \
+    install_rwx_storage \
+    gatewayclass_accepted \
+    platform_gateway_programmed \
+    platform_passport_creds_ok \
+    registry_requires_auth \
+    assert_passport_name_resolves \
+    assert_passport_name_resolves_in_controller \
+    storageclass_s3_rwx_present)" ]
+}
+
 check "platform-e2e.sh --list prints the core scenario registry" orchestrator_list_core
 check "platform-e2e.sh --list prints the extended scenario registry" \
   orchestrator_list_extended
@@ -1551,6 +1622,8 @@ check "platform-e2e.sh splits E2E_ONLY on commas" \
 check "platform-e2e.sh rejects unknown scenarios before cluster work" \
   orchestrator_rejects_unknown_scenario_before_cluster_work
 check "platform-e2e.sh rejects an unknown PROFILE" orchestrator_rejects_unknown_profile
+check "scenario_install proves the FUSE mount after the platform is Ready" \
+  scenario_install_mounts_rwx_only_after_platform_ready
 
 # ------------------------------------------------------------------- summary
 

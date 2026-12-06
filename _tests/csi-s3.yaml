@@ -1,0 +1,21 @@
+# Values for the upstream yandex-cloud/k8s-csi-s3 chart, installed outside the
+# umbrella after RustFS is Ready. Each dynamically provisioned volume gets its
+# own bucket/prefix and is mounted with GeeseFS over FUSE.
+#
+# Installed by _tests/e2e_lib.sh install_csi_s3_driver (version pinned there).
+# The accessKey and secretKey values come from secret/storage-creds in drycc at
+# runtime; they are intentionally absent from this tracked file and its render.
+storageClass:
+  create: true
+  name: s3-rwx
+  mounter: geesefs
+  # kind has no systemd, so --no-systemd is mandatory. The relaxed modes let
+  # arbitrary app containers use the shared volume; bound memory caps GeeseFS.
+  mountOptions: "--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd"
+  reclaimPolicy: Delete
+  # volumeBindingMode is not a chart value; the upstream default is Immediate.
+secret:
+  create: true
+  name: csi-s3-secret
+  endpoint: http://drycc-storage.drycc.svc:9000
+  region: ""
