@@ -807,6 +807,11 @@ builder:
 
 gateway:
   gatewayClass: ${GATEWAY_CLASS}
+  acme:
+    server: ${ACME_SERVER:-"https://acme-v02.api.letsencrypt.org/directory"}
+    externalAccountBinding:
+      keyID: ${ACME_EAB_KEY_ID:-""}
+      keySecret: ${ACME_EAB_KEY_SECRET:-""}
 
 quickwit:
   imageRegistry: ${DRYCC_REGISTRY}
@@ -825,7 +830,6 @@ fluentbit:
   imageRegistry: ${DRYCC_REGISTRY}
 
 controller:
-  webhookReplicas: ${CONTROLLER_WEBHOOK_REPLICAS:-1}
   imageRegistry: ${DRYCC_REGISTRY}
   appRuntimeClass: ${CONTROLLER_APP_RUNTIME_CLASS:-""}
   appGatewayClass: ${CONTROLLER_APP_GATEWAY_CLASS:-$GATEWAY_CLASS}
@@ -843,6 +847,7 @@ controller:
 
 valkey:
   imageRegistry: ${DRYCC_REGISTRY}
+  username: ${VALKEY_USERNAME:-default}
   persistence:
     enabled: true
     size: ${VALKEY_PERSISTENCE_SIZE:-5Gi}
@@ -850,7 +855,7 @@ valkey:
 
 storage:
   zones: 1
-  drives: 1
+  drivesPerNode: 1
   replicas: 4
   imageRegistry: ${DRYCC_REGISTRY}
   persistence:
@@ -869,20 +874,18 @@ grafana:
     storageClass: ${MONITOR_GRAFANA_PERSISTENCE_STORAGE_CLASS:-""}
 
 passport:
-  replicas: ${PASSPORT_REPLICAS:-1}
+  api:
+    replicas: ${PASSPORT_REPLICAS:-1}
+  celery:
+    replicas: ${PASSPORT_REPLICAS:-1}
   imageRegistry: ${DRYCC_REGISTRY}
   adminUsername: ${DRYCC_ADMIN_USERNAME}
   adminPassword: ${DRYCC_ADMIN_PASSWORD}
+  adminEmail: ${DRYCC_ADMIN_EMAIL:-admin@email.com}
 
 registry:
   replicas: ${REGISTRY_REPLICAS:-1}
   imageRegistry: ${DRYCC_REGISTRY}
-
-acme:
-  server: ${ACME_SERVER:-"https://acme-v02.api.letsencrypt.org/directory"}
-  externalAccountBinding:
-    keyID: ${ACME_EAB_KEY_ID:-""}
-    keySecret: ${ACME_EAB_KEY_SECRET:-""}
 EOF
   chmod 600 "/tmp/drycc-values.yaml"
 

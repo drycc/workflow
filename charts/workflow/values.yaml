@@ -20,6 +20,8 @@ builder:
     type: ClusterIP
     # If service.type is not set to NodePort, the following statement will be ignored.
     nodePort: ""
+  # Override the in-cluster Valkey endpoint (external Valkey/Redis only).
+  valkeyUrl: ""
 
 # Drycc Gateway is a gateway chart that integrates cert-manager.
 gateway:
@@ -48,21 +50,37 @@ controller:
   appGatewayClass: ""
   # Set storageClassName, It is used for application mount.
   appStorageClass: "longhorn"
-  # Set controller deployment  replicas
-  replicas: 1
-  # Set celery replicas
-  celeryReplicas: 1
-  ## databaseUrl and databaseReplicaUrl are will no longer use the built-in database component
+  # Set the controller timezone.
+  timezone: "UTC"
+  # Override the in-cluster Valkey endpoint (external Valkey/Redis only).
+  valkeyUrl: ""
+  ## databaseUrl and databaseReplicaUrl will no longer use the built-in database component
   databaseUrl: ""
   databaseReplicaUrl: ""
+  # Replica counts for each controller workload.
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
+  metric:
+    replicas: 1
+  mutate:
+    replicas: 1
 
 valkey:
   enabled: true
-  # The addrs parameters are configured only when using an off-cluster Valkey instance
-  addrs: "" # A list of clusters: "127.0.0.1:7001/1,127.0.0.2:7002/1"
-  password: "valkey password" # "" == no password
   # The following parameters are configured only when using an on-cluster Valkey instance
   replicas: 3
+  # Valkey ACL user used by clients, replication, Sentinel, HAProxy health checks
+  # and metrics. Choose it at installation time; changing it on an existing
+  # release is not supported.
+  username: "default"
+  # Empty generates a random password. Set username and password explicitly for
+  # offline/GitOps rendering so repeated renders produce the same credentials.
+  password: ""
+  # Pod termination grace period. It must leave enough room for the preStop hooks
+  # to request a controlled Sentinel failover.
+  terminationGracePeriodSeconds: 60
   persistence:
     enabled: false # Set to true to enable persistence
     size: 5Gi
@@ -77,9 +95,17 @@ storage:
     enabled: false
     size: 5Gi
     storageClass: ""
+  # Deploy the S3 CSI driver DaemonSet and its cluster resources.
+  csi:
+    enabled: true
 
 grafana:
   enabled: true
+  # Empty values generate random credentials on first install.
+  adminUsername: ""
+  adminPassword: ""
+  # Override the in-cluster Valkey endpoint (external Valkey/Redis only).
+  valkeyUrl: ""
   persistence:
     enabled: false
     size: 5Gi
@@ -100,11 +126,21 @@ registry:
 passport:
   enabled: true
   # The following parameters are configured only when using an on-cluster passport
-  # Set passport deployment replicas
-  replicas: 1
-  ## databaseUrl and databaseReplicaUrl are will no longer use the built-in database component
+  # Override the in-cluster Valkey endpoint (external Valkey/Redis only).
+  valkeyUrl: ""
+  # Used to create the Django admin user on first install.
+  adminUsername: "admin"
+  # Empty generates a random 32-character password on first install.
+  adminPassword: ""
+  adminEmail: "admin@email.com"
+  ## databaseUrl and databaseReplicaUrl will no longer use the built-in database component
   databaseUrl: ""
   databaseReplicaUrl: ""
+  # Replica counts for each passport workload.
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
 
 database:
   enabled: true
@@ -118,10 +154,18 @@ database:
   replicatorPassword: ""
   user: ""
   password: ""
+  # Comma-separated databases to create on first install.
+  initDatabases: "controller,passport,grafana,quickwit"
+  # Comma-separated PostgreSQL extensions to install.
+  databaseExtensions: ""
   persistence:
     enabled: false
     size: 5Gi
     storageClass: ""
+
+quickwit:
+  # Retention period for the log index. The janitor deletes older splits.
+  logIndexRetention: "30 days"
 
 victoriametrics:
   enabled: true
