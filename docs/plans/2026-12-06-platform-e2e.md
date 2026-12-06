@@ -1,0 +1,202 @@
+# Workflow Platform E2E Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add the Workflow-owned platform E2E suite that installs the umbrella chart on kind and proves the CLI user journey: create → push → build → Release → env HTTP → scale → destroy.
+
+**Architecture:** Bash orchestrator + shared library. Envoy Gateway installed outside the umbrella; the umbrella generated from `charts/workflow` (working tree); component images are the pinned published charts. workflow-cli drives the journey via its headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path.
+
+**Tech Stack:** Bash, podman, kind, kubectl, Helm, Envoy Gateway, workflow-cli, git/ssh, curl, python3 (stdlib), Woodpecker.
+
+**Spec:** `docs/specs/2026-12-06-platform-e2e-design.md`
+
+## Global Constraints
+
+- Repository: `../workflow`. The suite gates `charts/workflow`/values changes; it installs the working-tree umbrella (generated), not the published chart.
+- Core installs a minimal dependency set; observability and TLS are extended.
+- Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
+- Host kind/helm are authoritative and recorded; helm v3/v4 accepted.
+- The CLI uses `DRYCC_ENDPOINT` and `DRYCC_TOKEN`; the browser login is out of scope.
+- The sample app is container-mode with an in-cluster base image pushed by the harness.
+- Never print tokens, passwords, SSH keys, or registry credentials.
+- Unique kind cluster and temp dir per run; cleanup only the run's resources.
+- English only in tracked files.
+
+## Review Focus
+
+- **Installing the wrong artifact:** the install must use the generated working-tree umbrella, not the OCI-published chart; the resolved dependency versions must be recorded.
+- **Journey faked by direct API calls:** every core step must go through workflow-cli where the CLI exposes it (`whoami`, `create`, `config`, `ps`, `scale`, `destroy`); direct curl only for the app's HTTP response.
+- **CLI auth not real:** the token must be a real Controller token accepted by the API; `whoami` must succeed before the journey.
+- **Build/release not proven:** assert the Release and the built image tag, and that `ps` shows a running web process.
+- **Foreign resource deletion:** cleanup and preflight never blanket-delete clusters; fake-binary tests cover it.
+
+---
+
+### Task 1: Harness skeleton, preflight, kind, and Envoy Gateway
+
+**Files:**
+- Create: `_tests/platform-e2e.sh`, `_tests/e2e_lib.sh`, `_tests/test_e2e_lib.sh`, `_tests/README.md`, `Makefile`
+- (Envoy Gateway install helpers ported from `../gateway/_tests/e2e_lib.sh`)
+
+**Interfaces:**
+- `e2e_cluster_name`, `require_cmd`, `wait_for`, `setup_kind` (host kind/helm recorded; podman provider; helm v3/v4), `cleanup` (run's cluster only; preserves an inherited `KUBECONFIG`), `install_gateway_crds`, `install_envoy_gateway`, `install_gateway_class`, `dump_diagnostics`.
+- `PROFILE=core|extended`, `E2E_REUSE`, `E2E_KEEP`, `E2E_ONLY`.
+
+- [ ] **Step 1: Fake-binary tests** (missing tools, host kind/helm accepted, KUBECONFIG preserved, no blanket delete).
+- [ ] **Step 2: Implement skeleton + EG helpers; run green.**
+- [ ] **Step 3: Live preflight**: kind + EG Ready + GatewayClass accepted, then cleanup.
+- [ ] **Step 4: Commit** `test(platform): add e2e harness skeleton`.
+
+---
+
+### Task 2: Umbrella generation and core install
+
+**Files:**
+- Create: `_tests/values-core.yaml`, `_tests/values-extended.yaml`
+- Modify: `_tests/e2e_lib.sh` (`generate_umbrella`, `install_umbrella`, `wait_platform_ready`)
+- Modify: `_tests/platform-e2e.sh` (register `install`)
+
+**Interfaces:**
+- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL, drop the observability dependencies for core, `helm dependency update`.
+- `install_umbrella`: `helm upgrade --install drycc $E2E_TMP/umbrella -n drycc --values ... --wait --timeout 30m`.
+- Values: database/valkey/storage with kind default StorageClass; controller `appGatewayClass=eg`, `appStorageClass=standard`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas.
+- `scenario_install`: every Deployment/Job Ready; GatewayClass accepted; Gateway programmed; Registry/Passport/Controller/Builder healthy.
+
+- [ ] **Step 1: Failing install assertions (RED).**
+- [ ] **Step 2: Implement generation/values/install.**
+- [ ] **Step 3: Live run `E2E_ONLY=install`; expect PASS** (record resolved chart versions).
+- [ ] **Step 4: Commit** `test(platform): install the umbrella on kind`.
+
+---
+
+### Task 3: CLI build, seed, and the create/config journey
+
+**Files:**
+- Create: `_tests/cli.sh`
+- Modify: `_tests/e2e_lib.sh` (`build_cli`, `seed_admin_token`, `cli_env`)
+- Modify: `_tests/platform-e2e.sh` (register `seed-cli`, `create-config`)
+
+**Interfaces:**
+- `build_cli`: build `../workflow-cli` (or use `CLI_BIN`); record version.
+- `seed_admin_token`: `manage.py shell` in the Controller pod to get/create the admin user and Token.
+- `cli.sh`: runs `drycc` with `DRYCC_ENDPOINT`/`DRYCC_TOKEN` and a profile file under `$E2E_TMP`.
+- `seed-cli`: `drycc whoami` succeeds.
+- `create-config`: `drycc create <app>`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it; `drycc destroy` removes the app.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `PROFILE=core E2E_ONLY=seed-cli,create-config`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): drive create/config through the cli`.
+
+---
+
+### Task 4: Push, build, and Release
+
+**Files:**
+- Create: `_tests/sample-app/` (`Dockerfile`, `.drycc/web.yml`, static entry)
+- Modify: `_tests/e2e_lib.sh` (`push_base_image`, `configure_git_remote`, `wait_build_and_release`)
+- Modify: `_tests/platform-e2e.sh` (register `git-push-build`)
+
+**Interfaces:**
+- `push_base_image`: push a tiny base image into the in-cluster Registry using `registry-secret` credentials (port-forward `deploy/drycc-registry`), so the app Dockerfile's `FROM` needs no external network.
+- `configure_git_remote`: `drycc git remote <app>` or set `ssh://...` directly; generate an SSH key, register it via `drycc keys add` (CLI) or the Controller API.
+- `git-push-build`: push; wait for the Builder Job and the Release; assert the built image tag in the Registry.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `E2E_ONLY=git-push-build`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): push build and release through the stack`.
+
+---
+
+### Task 5: ps and Envoy routing
+
+**Files:**
+- Modify: `_tests/e2e_lib.sh` (`envoy_service_for_app`, `port_forward_envoy`)
+- Modify: `_tests/platform-e2e.sh` (register `ps-route`)
+
+**Interfaces:**
+- `ps-route`: `drycc ps` shows the web process type with a running pod; discover the app's Envoy data-plane Service by the owning-gateway label in the app namespace (Gateway E2E pattern); port-forward it; `curl -H "Host: <app>.<domain>"` returns the sample app response.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `E2E_ONLY=ps-route`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): verify ps and envoy routing`.
+
+---
+
+### Task 6: Scale and destroy
+
+**Files:**
+- Modify: `_tests/platform-e2e.sh` (register `scale-destroy`)
+
+**Interfaces:**
+- `scale-destroy`: `drycc scale web=2`; assert two Ready pods; `drycc destroy`; assert the namespace and HTTPRoutes are gone.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `E2E_ONLY=scale-destroy`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): scale and destroy the app`.
+
+---
+
+### Task 7: Extended full umbrella and upgrade
+
+**Files:**
+- Modify: `_tests/e2e_lib.sh` (`generate_full_umbrella`, `upgrade_umbrella`)
+- Modify: `_tests/platform-e2e.sh` (register `full-umbrella`, `upgrade`)
+
+**Interfaces:**
+- `full-umbrella`: generate the complete dependency list; install/upgrade; assert observability components Ready.
+- `upgrade`: `helm upgrade` with the same values; assert components stay Ready and the app still serves.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `E2E_ONLY=full-umbrella` and `upgrade`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): cover the full umbrella and upgrade`.
+
+---
+
+### Task 8: TLS and failure path
+
+**Files:**
+- Modify: `_tests/e2e_lib.sh` (`install_cert_manager`, `enable_tls`)
+- Modify: `_tests/platform-e2e.sh` (register `tls`, `failure`)
+
+**Interfaces:**
+- `tls`: install cert-manager; upgrade with `certManagerEnabled=true` and a test issuer; assert the Certificate Ready and HTTPS through Envoy.
+- `failure`: an invalid `drycc create` name fails with a clear API error; a failing Dockerfile leaves no new Release.
+
+- [ ] **Step 1: Failing assertions (RED).**
+- [ ] **Step 2: Implement.**
+- [ ] **Step 3: Live run `E2E_ONLY=tls` and `failure`; expect PASS.**
+- [ ] **Step 4: Commit** `test(platform): cover tls and failure paths`.
+
+---
+
+### Task 9: CI pipeline and publication gating
+
+**Files:**
+- Create: `.woodpecker/e2e-linux.yml`
+- Modify: `.woodpecker/publish.yml` (`depends_on: [e2e-linux]`)
+- Modify: `_tests/README.md`
+
+**Interfaces:**
+- `labels: type: e2e`; core on `push`/`tag`/`cron` (PR optional after stable runs); extended on `tag`/`cron`; no publish credentials; the umbrella publish waits on the E2E.
+
+- [ ] **Step 1: Write and validate the pipeline (PyYAML, dependency names).**
+- [ ] **Step 2: Update README.**
+- [ ] **Step 3: Commit** `ci: gate umbrella publication on platform e2e`.
+
+---
+
+### Task 10: Full verification and status
+
+**Files:**
+- Modify: `docs/specs/2026-12-06-platform-e2e-design.md` (status)
+- Modify: `_tests/README.md` (evidence)
+
+- [ ] **Step 1: Run `PROFILE=core` and `PROFILE=extended` on the current HEAD; both must PASS.**
+- [ ] **Step 2: Record evidence: date, commit, kind/node, resolved umbrella chart versions, CLI version, scenario durations, commands.**
+- [ ] **Step 3: Set the design status to `Implemented` only if both profiles pass; otherwise `Partially implemented` with the gaps.**
+- [ ] **Step 4: Commit** `docs: record platform e2e verification`.

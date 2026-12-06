@@ -1,0 +1,281 @@
+# Workflow Platform E2E Design
+
+**Date:** 2026-12-06
+**Status:** Not implemented
+
+## 1. Purpose
+
+Add the Workflow-owned platform end-to-end suite: install the assembled Drycc
+platform on a disposable kind cluster from the umbrella chart, then drive the
+user journey through **workflow-cli** — create an app, configure it, push
+source through the real Builder, wait for the build and Release, reach the app
+through Envoy Gateway, scale it, and destroy it.
+
+This is the integration layer above the component E2E suites. Component
+suites isolate internal behavior; this suite proves the assembled platform
+works from the user's entry point.
+
+## 2. Why this suite exists
+
+Every component now has (or is getting) its own gate, but nothing exercises
+the platform as a product:
+
+- The umbrella chart's dependency set, values, and install order are only
+  exercised at manual install time or by the publish pipeline's packaging.
+- The CLI's controller contract (`create`, `config`, `git`, `ps`, `scale`,
+  `destroy`) is unit-tested against mocks, not a live Controller.
+- Auth wiring (CLI token → Controller → Builder → Passport), storage wiring
+  (Database/Valkey/RustFS), and routing (Controller → Gateway API → Envoy)
+  cross repository boundaries and have no end-to-end proof.
+- The Builder's full `git push` journey was deliberately excluded from the
+  component-level Builder work in favor of this suite.
+
+The old `drycc/workflow-e2e` repository filled part of this role and was
+removed; this suite replaces it inside the repository that owns integration.
+
+## 3. Goals
+
+- One command (`make test-e2e`) installs the umbrella chart on kind and runs
+  the core journey.
+- Core proves: install/ready, headless CLI auth, create/config, `git push` →
+  build → image → Release, `ps`, HTTP reachability through Envoy, scale,
+  destroy.
+- Extended proves: the full umbrella (observability components), upgrade and
+  uninstall, TLS/HTTPS through cert-manager, and one failure path.
+- Every assertion crosses a real boundary; the suite is self-contained in the
+  Workflow repository and does not use `install.sh` (which targets k3s on
+  real nodes).
+
+## 4. Non-goals
+
+- Replacing component E2E suites or `install.sh` acceptance on a real k3s
+  cluster.
+- Multi-cluster, Dashboard/Organization billing, or the Manager control
+  plane.
+- Performance, HA, or disaster recovery.
+- The browser OAuth login page interaction (the Passport E2E and the
+  cross-component PKCE acceptance own that); the CLI uses its documented
+  headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path.
+
+## 5. Anti-goals
+
+- Installing the published umbrella chart from the OCI registry instead of
+  the working tree (the suite must gate changes in this repository).
+- Mocking the Controller, Passport, Registry, Database, Storage, Builder, or
+  Gateway.
+- A slow, flaky suite on every Workflow PR.
+- Printing tokens, passwords, SSH keys, or registry credentials.
+- Deleting clusters or resources the run did not create.
+
+## 6. Constraints
+
+- The checked-in `charts/workflow/Chart.yaml` contains `{{repository}}`
+  placeholders and `x.x.x` dependency versions; the suite generates a
+  temporary installable chart (sed the repository, `helm dependency update`),
+  exactly as the publish pipeline does.
+- Core installs a **minimal dependency set**: builder, imagebuilder,
+  controller, gateway, valkey, storage, database, registry, passport. The
+  generated Chart.yaml drops fluentbit, quickwit, grafana, and
+  victoriametrics; extended installs the complete umbrella.
+- Envoy Gateway is installed outside the umbrella, mirroring `install_gateway`
+  (Gateway API standard CRDs + EG controller in `GatewayNamespace` mode +
+  `GatewayClass/eg` + `EnvoyProxy/eg` with a ClusterIP data-plane Service).
+  No MetalLB: the suite port-forwards the per-app Envoy data-plane Service.
+- `global.platformDomain` is a test domain (for example `example.test`);
+  the app hostname is `<app>.<platformDomain>`.
+- Controller values: `appGatewayClass=eg`, `appStorageClass` = the kind
+  default StorageClass (`standard`), `filerImage` from the Drycc registry,
+  single replicas.
+- Database, Valkey, and Storage use the umbrella subcharts (real Patroni,
+  Valkey, and RustFS) with the kind default StorageClass.
+- The Builder/Imagebuilder run privileged nested podman; the first real run
+  must verify the CI `type: e2e` agent supports it.
+- CLI headless auth uses `DRYCC_ENDPOINT` and `DRYCC_TOKEN` (the CLI's
+  documented environment path); the admin token is seeded in the Controller.
+- The sample app is container-mode with a `Dockerfile` whose base image is
+  pushed into the in-cluster Registry by the harness (the kind node cannot
+  reach Docker Hub).
+- Host kind/helm are authoritative and recorded; helm v3 and v4 accepted.
+
+## 7. Approaches considered
+
+| Approach | What it covers | Trade-offs | Decision |
+|---|---|---|---|
+| **A. Workflow-owned platform E2E from the CLI** | The assembled platform and the user journey | Heaviest suite; owns cross-component acceptance | **Chosen** |
+| B. Builder-owned full-stack suite | The build journey | Duplicates the platform install inside a component repo; the user entry point is still untested | Rejected after design review |
+| C. Extend component suites | Component internals | Never proves the assembled platform | Rejected |
+
+## 8. Design
+
+### 8.1 Topology
+
+- One kind cluster per run, `drycc-platform-e2e-<suffix>`; `E2E_REUSE=1`
+  keeps a development cluster.
+- Platform components in `drycc`; the app deploys to its own namespace.
+- Installed outside the umbrella: Envoy Gateway (CRDs + controller +
+  GatewayClass/EnvoyProxy), cert-manager in extended.
+- Installed by the umbrella (core): database, valkey, storage, registry,
+  passport, controller, builder, imagebuilder, gateway.
+- Extended adds: fluentbit, quickwit, grafana, victoriametrics.
+
+### 8.2 Harness layout
+
+```text
+_tests/
+  platform-e2e.sh      # orchestrator: preflight, cluster, EG, umbrella, scenarios
+  e2e_lib.sh           # helpers: waits, port-forward, chart generation, diagnostics
+  cli.sh               # thin wrapper: DRYCC_ENDPOINT/DRYCC_TOKEN + drycc binary
+  values-core.yaml     # install_drycc-equivalent values, minimal deps
+  values-extended.yaml # full umbrella + observability
+  sample-app/          # Dockerfile (in-cluster base) + .drycc web ptype
+  test_e2e_lib.sh      # fake-binary unit tests for the harness
+  README.md            # prerequisites, profiles, failure artifacts
+```
+
+The suite builds the `workflow-cli` binary from the sibling repository at its
+current commit (or uses an already built binary via `CLI_BIN`), and drives
+the API through it for the journey. Direct `curl` is used only for
+assertions the CLI does not expose (for example the app's HTTP response).
+
+### 8.3 Install flow
+
+1. Preflight: kind/helm/kubectl/podman/curl/python3 present; host versions
+   recorded; podman provider forced.
+2. Build and load the component images under test? No — the umbrella uses the
+   components' pinned published charts/images; the workflow working tree under
+   test is the umbrella Chart.yaml/values only. (Component images are covered
+   by their own suites.) The e2e records the resolved chart versions.
+3. Install Envoy Gateway (CRDs, controller, GatewayClass/EnvoyProxy).
+4. Generate the installable umbrella chart from `charts/workflow` (repository
+   sed + dependency update) and `helm upgrade --install drycc ... --wait`.
+5. Wait for every Deployment/Job Ready; assert the Database, Storage,
+   Registry, Passport, Controller, Builder, and Gateway are healthy.
+
+### 8.4 Scenario matrix
+
+**Core profile (push/tag/cron; PR optional)**
+
+1. `install`
+   - Cluster, EG, umbrella install, all components Ready.
+   - GatewayClass accepted and Gateway programmed.
+   - Passport admin application set seeded; Registry reachable.
+2. `seed-cli`
+   - Create an admin token in the Controller pod (`manage.py shell`, the
+     Controller E2E pattern); export `DRYCC_ENDPOINT`/`DRYCC_TOKEN`.
+   - `drycc whoami` succeeds; `drycc create <app>` creates the app and its
+     namespace; `drycc config set KEY=value` persists.
+3. `git-push-build`
+   - Prepare the sample app with a Dockerfile based on the in-cluster base
+     image, `.drycc` web ptype, and a `drycc` git remote pointing at the
+     Builder SSH endpoint.
+   - Push; wait for the Builder Job and the Controller Release; assert the
+     pushed image tag appears in the Registry.
+4. `ps-route`
+   - `drycc ps` shows the web process type with a running pod.
+   - Port-forward the app's Envoy data-plane Service and `curl` with the app
+     Host header; assert the sample app's response.
+5. `scale-destroy`
+   - `drycc scale web=2`; assert two Ready pods; `drycc destroy`; assert the
+     namespace and routes are removed.
+
+**Extended profile (tag/cron)**
+
+6. `full-umbrella`
+   - Reinstall with the complete dependency set (observability components);
+     assert Quickwit/FluentBit/Grafana/VictoriaMetrics are Ready and app logs
+     reach Quickwit (or the component's documented endpoint).
+7. `upgrade`
+   - Run the documented upgrade path (`helm upgrade` with the same values)
+     and assert components stay Ready and the app still serves.
+8. `tls`
+   - Install cert-manager, enable `certManagerEnabled`, assert the Certificate
+     is Ready and HTTPS through Envoy works.
+9. `failure`
+   - `drycc create` for an invalid name fails with a clear API error; a build
+     with a failing Dockerfile leaves no new Release.
+
+### 8.5 Assertion rules
+
+- Assert real CLI output, real Kubernetes objects, real HTTP, and real chart
+  releases; never internal component state.
+- Bounded waits; no fixed sleeps. The umbrella `--wait` has a long timeout.
+- Never print tokens, passwords, or keys.
+
+### 8.6 Diagnostics and cleanup
+
+- `E2E_KEEP=1` preserves the cluster.
+- On failure, dump `helm status`, all Pods/Events, the app namespace, the
+  Controller/Builder/Passport logs, the Gateway/route status, and the CLI
+  config (redacted).
+- Cleanup deletes only the run's kind cluster and temp directory.
+
+### 8.7 CI and local entry points
+
+- New `.woodpecker/e2e-linux.yml` (`labels: type: e2e`): core on `push`,
+  `tag`, `cron` (PR optional after the first stable runs); extended on `tag`
+  and `cron`; `depends_on: test-linux`? The Workflow repo has no test
+  pipeline today — the e2e pipeline runs on its own, and the umbrella
+  publish pipeline gains `depends_on: [e2e-linux]`.
+- `Makefile` does not exist yet; add one with `test-e2e`/`test-e2e-extended`,
+  or document the script entry points.
+- Local development uses `E2E_REUSE=1` and `E2E_KEEP=1`.
+
+## 9. Decisions made in this design
+
+These are my calls, open to correction:
+
+- Platform E2E lives in Workflow, driven by workflow-cli.
+- The umbrella is installed from the working tree (generated chart), not the
+  published release.
+- Core installs a minimal component set; observability and TLS are extended.
+- EG is installed outside the umbrella; no MetalLB; port-forward the Envoy
+  data-plane Service for HTTP assertions.
+- CLI auth uses the headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path; the token is
+  seeded in the Controller. The browser login is out of scope.
+- Component images are the pinned published charts; this suite does not build
+  component images.
+- The sample app uses container mode with an in-cluster base image.
+- Core runs on push/tag/cron initially; PR runs are added after the suite is
+  proven stable.
+
+## 10. Left to the builder
+
+- The exact minimal dependency list and values (derived from `install_drycc`,
+  with kind-appropriate storage classes and no MetalLB).
+- The `workflow-cli` build/install step and its config seeding details.
+- The sample app contents and the In-cluster base-image push.
+- Whether `drycc git remote` is used or the remote is configured directly.
+- Runner sizing/timeouts; the first real run verifies privileged nested
+  builds, EG, and the full stack fit the CI e2e agent.
+- Whether the gateway/cert-manager install is shared with the Gateway E2E.
+
+## 11. Risks
+
+- **Runtime and capacity:** the full stack on kind is the heaviest suite; the
+  shared `type: e2e` agent may need more CPU/memory, and the privileged
+  imagebuilder build must be supported. This is the first thing the first
+  real run must prove.
+- **Umbrella dependency drift:** the umbrella pulls latest published
+  component charts (`x.x.x` wildcard); a component release can change
+  defaults the journey assumes. Record the resolved versions on every run and
+  pin them if flakiness appears.
+- **Database/Storage subcharts on kind:** Patroni and distributed RustFS must
+  come up on one node with the kind default StorageClass; resource limits may
+  need tuning.
+- **CLI headless auth:** `DRYCC_TOKEN` must be accepted by the Controller and
+  the CLI must not require a browser for the commands used. The seed scenario
+  asserts this before the journey.
+- **Envoy Gateway on kind:** `GatewayNamespace` mode and the per-app service
+  discovery are already proven by the Gateway E2E; reuse that knowledge.
+- **CI runner provisioning:** the e2e pipeline needs a runner with nested
+  containers and enough memory; a dedicated `type: e2e` capacity increase may
+  be required.
+
+## 12. Rollout
+
+1. Harness, kind, Envoy Gateway, umbrella chart generation and install.
+2. Seed CLI, create/config, and a minimal journey without a build.
+3. Git push → build → Release, `ps`, and the Envoy HTTP assertion.
+4. Scale/destroy, extended full umbrella, upgrade.
+5. TLS and the failure path.
+6. CI pipeline, publication gating, evidence record, and design status.
