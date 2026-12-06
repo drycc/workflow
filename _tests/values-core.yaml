@@ -1,9 +1,9 @@
 # Values for the core platform profile: the minimal component set installed on
 # a single kind node. It mirrors install_drycc from install.sh with the kind
 # substitutions documented in docs/specs/2026-12-06-platform-e2e-design.md:
-# an NFS-backed ReadWriteMany StorageClass instead of Longhorn, Envoy Gateway
-# outside the umbrella with a ClusterIP data plane instead of MetalLB, and
-# persistence disabled for the stateful components.
+# a GeeseFS/RustFS ReadWriteMany StorageClass (csi-s3) instead of Longhorn,
+# Envoy Gateway outside the umbrella with a ClusterIP data plane instead of
+# MetalLB, and persistence disabled for the stateful components.
 #
 # global.platformDomain must match PLATFORM_DOMAIN in _tests/e2e_lib.sh (the
 # CoreDNS rewrite the harness installs uses that name); the unit tests assert
@@ -41,8 +41,8 @@ controller:
   filerImage: registry.drycc.cc/drycc/filer:canary
   filerImagePullPolicy: IfNotPresent
   appGatewayClass: eg
-  # The harness's NFS-backed ReadWriteMany StorageClass (no Longhorn on kind).
-  appStorageClass: nfs-rwx
+  # The harness's GeeseFS/RustFS ReadWriteMany StorageClass (csi-s3).
+  appStorageClass: s3-rwx
   replicas: 1
   webhookReplicas: 1
   api:
@@ -56,11 +56,8 @@ controller:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # The umbrella default password ("valkey password") contains a space; the
-  # valkey chart writes it unquoted into the server config and every
-  # DRYCC_VALKEY_URL, so the server and the Builder fail to start. Use a
-  # URL-safe password instead of relying on the broken default.
-  password: e2e-valkey-password
+  # Leave the password empty: the valkey chart generates a URL-safe one. The
+  # old umbrella default contained a space and broke the server config.
   # One primary plus two replicas; the chart runs Sentinel alongside them.
   replicas: 3
   persistence:

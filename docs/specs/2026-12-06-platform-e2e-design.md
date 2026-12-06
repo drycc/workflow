@@ -94,13 +94,30 @@ removed; this suite replaces it inside the repository that owns integration.
   the production wiring instead of overriding it with service URLs.
 - `global.platformDomain` is a test domain (for example `example.test`);
   the app hostname is `<app>.<platformDomain>`.
-- Controller values: `appGatewayClass=eg`, `appStorageClass=nfs-rwx` (the
-  harness's lightweight RWX StorageClass), `filerImage` from the Drycc
-  registry, single replicas.
-- Core installs an NFS server fixture plus the `csi-driver-nfs` CSI driver
-  and a `nfs-rwx` StorageClass. The Controller's `csi` volume type requests
-  `ReadWriteMany`, so this is the app-volume path under test; Longhorn is a
-  production choice, not a platform requirement on kind.
+- Controller values: `appGatewayClass=eg`, `appStorageClass=s3-rwx` (the
+  harness's RWX StorageClass), `filerImage` from the Drycc registry, single
+  replicas.
+- The RWX proof uses **`yandex-cloud/k8s-csi-s3` with the GeeseFS mounter**,
+  installed outside the umbrella and backed by the platform's RustFS. It has a
+  real CSI provisioner: a `csi` volume PVC dynamically creates a bucket/prefix
+  and mounts it over FUSE, which is `FS_USERNS_MOUNT` and therefore works on
+  the rootless podman kind runner. `appStorageClass=s3-rwx`.
+- Rejected RWX options, with evidence:
+  - `csi-driver-nfs` and the Controller's in-tree `nfs` volume type: the
+    kernel denies NFS mounts outside the initial user namespace
+    (`mount.nfs4: Operation not permitted`), so they cannot run on rootless
+    kind. They need a rootful host.
+  - The platform's own `s3.csi.drycc.cc` driver: node-only, no provisioner;
+    the Controller's `oss` volume type hand-builds a static PV/PVC, so it
+    cannot serve the `csi` volume type's dynamic claim.
+  - Longhorn: the production choice, but it is a distributed block store and
+    has the same rootful requirement.
+  - `cloud-provider-kind` for LoadBalancer Services: it manages node
+    containers through the Docker/Podman socket and rootless mode requires
+    sudo or `--enable-lb-tunnel`; kind itself ships no LoadBalancer. The
+    suite keeps ClusterIP data planes and port-forwarding instead.
+- The E2E core does not install Cilium or MetalLB; kindnet and port-forwarding
+  provide the same platform behavior for this journey.
 - The E2E core does not install Cilium or MetalLB; kindnet and port-forwarding
   provide the same platform behavior for this journey.
 - Database, Valkey, and Storage use the umbrella subcharts (real Patroni,
@@ -139,8 +156,8 @@ removed; this suite replaces it inside the repository that owns integration.
   keeps a development cluster.
 - Platform components in `drycc`; the app deploys to its own namespace.
 - Installed outside the umbrella: Envoy Gateway (CRDs + controller +
-  GatewayClass/EnvoyProxy), cert-manager in extended, and a lightweight RWX
-  storage class for app volumes.
+  GatewayClass/EnvoyProxy), cert-manager in extended, and the `csi-s3`
+  (GeeseFS) RWX driver backed by RustFS.
 - Installed by the umbrella (core): database, valkey, storage, registry,
   passport, controller, builder, imagebuilder, gateway.
 - Extended adds: fluentbit, quickwit, grafana, victoriametrics.
@@ -154,7 +171,7 @@ Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
 | MetalLB | none; port-forward the Envoy Services | the `eg` GatewayClass's `EnvoyProxy` sets `envoyService.type=ClusterIP`, so every data-plane Service (including the Controller-generated per-app Gateways) is ClusterIP; kind has no node IP pool |
 | Envoy Gateway | installed identically | required for app routing |
 | cert-manager | installed in extended | TLS is an extended scenario |
-| Longhorn (RWX `csi` volumes) | NFS server + `csi-driver-nfs` StorageClass | lightweight, real CSI RWX; the Controller is provisioner-agnostic |
+| Longhorn (RWX `csi` volumes) | `yandex-cloud/k8s-csi-s3` (GeeseFS) + the platform's RustFS, StorageClass `s3-rwx` | dynamic RWX CSI over FUSE; works on rootless kind |
 | Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.cc` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.cc`; Mountpoint is not referenced |
 
 The Controller creates a `Gateway/<app>` in the app namespace for each app.
@@ -176,8 +193,7 @@ _tests/
   cli.sh               # thin wrapper: DRYCC_ENDPOINT/DRYCC_TOKEN + drycc binary
   values-core.yaml     # install_drycc-equivalent values, minimal deps
   values-extended.yaml # full umbrella + observability
-  nfs.yaml             # NFS server fixture (reused from the Controller E2E)
-  csi-driver-nfs.yaml # values/install notes for the upstream csi-driver-nfs chart (nfs-rwx)
+  csi-s3.yaml          # csi-s3 chart values: geesefs, s3-rwx, --no-systemd
   sample-app/          # Dockerfile (in-cluster base), container mode
   test_e2e_lib.sh      # fake-binary unit tests for the harness
   README.md            # prerequisites, profiles, failure artifacts
@@ -220,15 +236,15 @@ does not expose (for example the app's HTTP response).
    test is the umbrella Chart.yaml/values only. (Component images are covered
    by their own suites.) The e2e records the resolved chart versions.
 3. Install Envoy Gateway (CRDs, controller, GatewayClass/EnvoyProxy).
-4. Install the NFS server fixture and `csi-driver-nfs` (with a `nfs-rwx`
-   StorageClass), and assert a test RWX PVC binds.
-5. Generate the installable umbrella chart from `charts/workflow` (repository
+4. Generate the installable umbrella chart from `charts/workflow` (repository
    sed + dependency update) and `helm upgrade --install drycc ... --wait`.
-6. Add the CoreDNS rewrite for `drycc-passport.<platformDomain>` and restart
+5. Add the CoreDNS rewrite for `drycc-passport.<platformDomain>` and restart
    CoreDNS.
-7. Wait for every Deployment/Job Ready; assert the Database, Storage,
-   Registry, Passport, Controller, Builder, and Gateway are healthy; assert
-   the Passport `drycc-passport.<platformDomain>` name resolves in-cluster.
+6. Wait for every Deployment/Job Ready; assert the Database, Storage,
+   Registry, Passport, Controller, Builder, and Gateway are healthy and the
+   Passport `drycc-passport.<platformDomain>` name resolves in-cluster.
+7. Install `csi-s3` (GeeseFS) against RustFS with the `storage-creds` keys,
+   create the `s3-rwx` StorageClass, and prove a ReadWriteMany claim binds.
 
 ### 8.4 Scenario matrix
 
@@ -245,9 +261,9 @@ does not expose (for example the app's HTTP response).
      workspace and `DRYCC_WORKSPACE` selects it.
    - `drycc create <app> --no-remote` creates the app namespace;
      `drycc config set KEY=value` persists.
-   - `drycc volumes add data 1G` (the `csi` volume type) creates a
-     `ReadWriteMany` PVC in the app namespace and it becomes Bound;
-     `drycc volumes mount data web=/data` records the mount.
+   - `drycc volumes add data 1G` (the default `csi` volume type) creates a
+     `ReadWriteMany` PVC on the `s3-rwx` class in the app namespace and it
+     becomes Bound; `drycc volumes mount data web=/data` records the mount.
 3. `git-push-build`
    - Prepare the sample app with a Dockerfile based on the in-cluster base
      image, no `.drycc` (container mode, default `web` ptype), and a git
@@ -281,11 +297,6 @@ does not expose (for example the app's HTTP response).
 9. `failure`
    - `drycc create` for an invalid name fails with a clear API error; a build
      with a failing Dockerfile leaves no new Release.
-10. `oss-volume` (only when the kind node exposes `/dev/fuse`)
-    - Create a bucket in RustFS, `drycc volumes add ossdata 1G --type oss`
-      with the bucket endpoint and `storage-creds` keys; assert the static PV
-      and PVC bind and a web Pod can write and read through the platform's
-      `s3.csi.drycc.cc` driver.
 
 ### 8.5 Assertion rules
 
@@ -323,11 +334,12 @@ These are my calls, open to correction:
 - Core installs a minimal component set; observability and TLS are extended.
 - EG is installed outside the umbrella; no MetalLB; port-forward the Envoy
   data-plane Service for HTTP assertions.
-- Longhorn is replaced by an NFS server plus `csi-driver-nfs` and a `nfs-rwx`
-  StorageClass. The Controller's `csi` volume type requests `ReadWriteMany`,
-  so the suite proves the RWX app-volume path with a real CSI driver without a
-  distributed block store. Cilium and Mountpoint are production choices that
-  do not change this journey.
+- Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (GeeseFS) backed by the
+  platform's RustFS, with the `s3-rwx` StorageClass. The Controller's `csi`
+  volume type requests `ReadWriteMany`, so the suite proves the RWX app-volume
+  path with a real dynamically provisioning CSI driver that works on rootless
+  kind. Cilium, MetalLB, and Mountpoint are production choices that do not
+  change this journey.
 - CLI auth uses the headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`
   path; the token is seeded in the Controller and the workspace is created
   through the CLI. The browser login is out of scope.
@@ -347,8 +359,9 @@ These are my calls, open to correction:
 - The `workflow-cli` acquisition path, the workspace bootstrap, and the config
   seeding details.
 - The sample app contents and the in-cluster base-image push.
-- The NFS fixture and `csi-driver-nfs` versions, its image set, and the
-  `nfs-rwx` StorageClass parameters.
+- The `csi-s3` chart version, its image set, the `s3-rwx` StorageClass
+  parameters (`mounter: geesefs`, `--no-systemd`, `--dir-mode 0777`), and the
+  RustFS endpoint wiring.
 - Runner sizing/timeouts; the first real run verifies privileged nested
   builds, EG, and the full stack fit the CI e2e agent.
 - Whether the gateway/cert-manager install is shared with the Gateway E2E.
@@ -366,17 +379,18 @@ These are my calls, open to correction:
 - **Database/Storage subcharts on kind:** Patroni and distributed RustFS must
   come up on one node with the kind default StorageClass; resource limits may
   need tuning.
-- **RWX storage substitute:** the NFS server is a privileged Pod (proven in
-  the Controller E2E) and `csi-driver-nfs` must create Bind-able RWX claims.
-  If it cannot, the fallback is the Controller E2E's static `nfs` volume
-  type; the `csi` path is the one this suite must keep.
+- **RWX storage substitute:** `csi-s3` runs privileged and mounts `/dev/fuse`
+  from the node; kind nodes expose it. GeeseFS must run with `--no-systemd`
+  because kind has no systemd. The provisioner creates buckets in RustFS, so
+  the StorageClass secret must carry the real `storage-creds` keys. If the
+  runner is ever rootful, `csi-driver-nfs` can be added as an alternative.
 - **CLI headless auth:** `DRYCC_TOKEN` must be accepted by the Controller and
   the CLI must not require a browser for the commands used. The seed scenario
   asserts this before the journey.
 - **App image pull path:** the Controller deploys
-  `127.0.0.1:5555/<app>:<tag>`; the node's containerd must reach the Registry
-  proxy DaemonSet host port and treat it as HTTP. The kind containerd patch
-  and the first app deployment prove this before the HTTP assertion.
+  `127.0.0.1:5555/<app>/<app>:<tag>`; the node's containerd must reach the
+  Registry proxy DaemonSet host port and treat it as HTTP. The kind containerd
+  patch and the first app deployment prove this before the HTTP assertion.
 - **Envoy Gateway on kind:** `GatewayNamespace` mode and the per-app service
   discovery are already proven by the Gateway E2E; reuse that knowledge.
 - **CI runner provisioning:** the e2e pipeline needs a runner with nested
@@ -385,7 +399,7 @@ These are my calls, open to correction:
 
 ## 12. Rollout
 
-1. Harness, kind, Envoy Gateway, CoreDNS rewrite, NFS RWX storage, umbrella chart generation and install.
+1. Harness, kind, Envoy Gateway, CoreDNS rewrite, umbrella chart generation and install, and the csi-s3 RWX driver.
 2. Seed CLI, workspace, create/config/volume, and a minimal journey without a build.
 3. Git push → build → Release, `ps`, and the Envoy HTTP assertion.
 4. Scale/destroy, extended full umbrella, upgrade.

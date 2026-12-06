@@ -32,7 +32,7 @@ controller:
   filerImage: registry.drycc.cc/drycc/filer:canary
   filerImagePullPolicy: IfNotPresent
   appGatewayClass: eg
-  appStorageClass: nfs-rwx
+  appStorageClass: s3-rwx
   replicas: 1
   webhookReplicas: 1
   api:
@@ -46,9 +46,8 @@ controller:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # URL-safe password: the umbrella default contains a space and breaks the
-  # valkey config and every DRYCC_VALKEY_URL (see values-core.yaml).
-  password: e2e-valkey-password
+  # Empty password: the valkey chart generates a URL-safe one (see
+  # values-core.yaml).
   replicas: 3
   persistence:
     enabled: false
