@@ -94,8 +94,12 @@ fluentbit:
 
 quickwit:
   imagePullPolicy: IfNotPresent
-  persistence:
-    enabled: false
+  indexer:
+    persistence:
+      enabled: false
+  searcher:
+    persistence:
+      enabled: false
 
 grafana:
   imagePullPolicy: IfNotPresent

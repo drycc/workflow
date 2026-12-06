@@ -4,7 +4,7 @@
 
 **Goal:** Add the Workflow-owned platform E2E suite that installs the umbrella chart on kind and proves the CLI user journey: create → push → build → Release → env HTTP → scale → destroy.
 
-**Architecture:** Bash orchestrator + shared library. Envoy Gateway installed outside the umbrella; the umbrella generated from `charts/workflow` (working tree); component images are the pinned published charts. workflow-cli drives the journey via its headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path.
+**Architecture:** Bash orchestrator + shared library. Envoy Gateway and cert-manager installed outside the umbrella; the umbrella generated from `charts/workflow` (working tree); component images are the pinned published charts. workflow-cli drives the journey via its headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN` path.
 
 **Tech Stack:** Bash, podman, kind, kubectl, Helm, Envoy Gateway, workflow-cli, git/ssh, curl, python3 (stdlib), Woodpecker.
 
@@ -13,7 +13,13 @@
 ## Global Constraints
 
 - Repository: `../workflow`. The suite gates `charts/workflow`/values changes; it installs the working-tree umbrella (generated), not the published chart.
-- Core installs a minimal dependency set; observability and TLS are extended.
+- Core installs a minimal dependency set that includes Quickwit; only FluentBit,
+  Grafana, and VictoriaMetrics move to extended. The suite discovered that the
+  Controller release pipeline fails without `drycc-quickwit-indexer:7280`.
+- Install the complete cert-manager chart in core and extended after Envoy
+  Gateway and before the umbrella, matching `install.sh`. The suite discovered
+  that app creation reconciles an Issuer even with `certManagerEnabled=false`.
+  TLS enablement remains extended.
 - Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (chart 0.43.7, GeeseFS mounter) backed by the platform's RustFS, with a `s3-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. NFS (`csi-driver-nfs`, in-tree `nfs`) cannot mount on rootless kind; the platform's own `s3.csi.drycc.cc` has no provisioner. Do not use Longhorn on kind.
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
@@ -61,11 +67,11 @@
 - Modify: `_tests/platform-e2e.sh` (register `install`)
 
 **Interfaces:**
-- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.cc/drycc/charts-testing` by default), remove the observability dependency entries and their `.tgz` files from `charts/` for core, `helm dependency update`.
+- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.cc/drycc/charts-testing` by default), remove only the fluentbit/grafana/victoriametrics dependency entries and their `.tgz` files from `charts/` for core, retain Quickwit, and run `helm dependency update`.
 - `install_umbrella`: `helm upgrade --install drycc $E2E_TMP/umbrella -n drycc --values ... --wait --timeout 30m`.
 - `add_passport_dns`: rewrite `drycc-passport.<platformDomain>` to `drycc-passport.drycc.svc.cluster.local` in the CoreDNS Corefile and restart CoreDNS; assert the name resolves from a pod.
 - `install_rwx_storage`: after the umbrella is Ready, read `storage-creds`, install `csi-s3` 0.43.7 from `https://yandex-cloud.github.io/k8s-csi-s3/charts` with `_tests/csi-s3.yaml` (StorageClass `s3-rwx`, `mounter: geesefs`, options `--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd`, endpoint `http://drycc-storage.drycc.svc:9000`, access/secret keys injected at runtime), preload its images, wait for the provisioner and node DaemonSet, then prove a ReadWriteMany claim binds and is cleaned up.
-- Values: database three Patroni replicas with persistence disabled (the Controller and Passport use a read-replica URL); valkey one replica (the multi-replica HAProxy proxy answers `<NOSRV>`, a Valkey chart bug); storage four RustFS replicas with persistence disabled and otelcol at 512Mi; controller `appGatewayClass=eg`, `appStorageClass=s3-rwx`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas for stateless components.
+- Values: database three Patroni replicas with persistence disabled (the Controller and Passport use a read-replica URL); valkey one replica (the multi-replica HAProxy proxy answers `<NOSRV>`, a Valkey chart bug); storage four RustFS replicas with persistence disabled and otelcol at 512Mi; quickwit preloaded with `IfNotPresent` and indexer/searcher persistence disabled; controller `appGatewayClass=eg`, `appStorageClass=s3-rwx`, `filerImage` from the registry; gateway `gatewayClass=eg`; platformDomain test domain; single replicas for stateless components.
 - `scenario_install`: every Deployment/Job Ready; GatewayClass accepted; Gateway programmed; Registry/Passport/Controller/Builder healthy; `s3-rwx` StorageClass present and a ReadWriteMany claim bound.
 
 - [ ] **Step 1: Failing install assertions (RED).**
@@ -79,20 +85,21 @@
 
 **Files:**
 - Create: `_tests/cli.sh`
-- Modify: `_tests/e2e_lib.sh` (`acquire_cli`, `seed_admin_token`, `cli_env`, `create_workspace`)
-- Modify: `_tests/platform-e2e.sh` (register `seed-cli`, `create-config`)
+- Modify: `_tests/e2e_lib.sh` (`acquire_cli`, `seed_admin_token`, `cli_env`, `create_workspace`, `install_cert_manager`)
+- Modify: `_tests/platform-e2e.sh` (register `seed-cli`, `create-config`; install cert-manager before the umbrella)
 
 **Interfaces:**
 - `acquire_cli`: use `CLI_BIN`; else build `../workflow-cli` if it exists and Go is present; else pull `registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64` and extract `/usr/local/bin/drycc`. Record the resolved source and binary hash.
 - `seed_admin_token`: `manage.py shell` in the Controller pod to get/create the admin user and Token.
 - `create_workspace`: `drycc workspaces create <workspace> --email ...`; export `DRYCC_WORKSPACE`.
 - `cli.sh`: runs `drycc` with `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`, `LANG=C`, and a profile file under `$E2E_TMP`.
+- `install_cert_manager`: install `oci://registry.drycc.cc/charts-testing/cert-manager` in namespace `cert-manager` with `--create-namespace`, `clusterResourceNamespace=drycc`, `config.gatewayAPI.enabled=true`, `crds.enabled=true`, and `--wait`; preload its rendered images before the umbrella.
 - `seed-cli`: `drycc whoami` succeeds.
-- `create-config`: `drycc create <app> --no-remote`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it. `drycc volumes add data 1G` (default `csi` type on `s3-rwx`) creates a `ReadWriteMany` PVC that becomes Bound; `drycc volumes mount data web=/data` records the mount. The app is kept for the build scenario; `scale-destroy-rwx` destroys it.
+- `create-config`: `drycc create <app> --no-remote`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it. `drycc volumes add data 1G` (default `csi` type on `s3-rwx`) creates a `ReadWriteMany` PVC that becomes Bound; `drycc volumes info data` records the csi volume without mounting it. The app is kept for the build scenario; `scale-destroy-rwx` destroys it. The suite discovered that `volumes mount` requires a build and its `web` ptype, so the mount moves to Task 4.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
-- [ ] **Step 3: Live run `PROFILE=core E2E_ONLY=seed-cli,create-config`; expect PASS.**
+- [ ] **Step 3: Live run `PROFILE=core E2E_ONLY=install,seed-cli,create-config`; expect PASS.**
 - [ ] **Step 4: Commit** `test(platform): drive create/config through the cli`.
 
 ---
@@ -107,7 +114,7 @@
 **Interfaces:**
 - `push_base_image`: push a tiny base image into the in-cluster Registry using `registry-secret` credentials (port-forward `svc/drycc-registry`), so the app Dockerfile's `FROM 127.0.0.1:5555/e2e/base:latest` needs no external network. Set the imagebuilder chart's `containerRegistries` to mark `127.0.0.1:5555` insecure; the build logs in to that proxy address only.
 - `configure_git_remote`: generate an SSH key, register it via `drycc keys add`, and set the remote directly to the port-forwarded Builder (`ssh://git@127.0.0.1:<port>/<app>.git`); do not use the CLI-derived Builder hostname.
-- `git-push-build`: push; wait for the Builder Job and the Release; assert the built image tag in the Registry.
+- `git-push-build`: push; wait for the Builder Job and the Release; assert the built image tag in the Registry. Once the Release supplies the `web` ptype, run `drycc volumes mount data web=/data` and assert `drycc volumes info data` shows the mount; do not attempt this before the first build.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
@@ -167,11 +174,11 @@
 ### Task 8: TLS and failure path
 
 **Files:**
-- Modify: `_tests/e2e_lib.sh` (`install_cert_manager`, `enable_tls`)
+- Modify: `_tests/e2e_lib.sh` (`enable_tls`)
 - Modify: `_tests/platform-e2e.sh` (register `tls`, `failure`)
 
 **Interfaces:**
-- `tls`: install cert-manager; upgrade with `certManagerEnabled=true` and a test issuer; assert the Certificate Ready and HTTPS through Envoy.
+- `tls`: reuse the cert-manager installation already required by core; upgrade with `certManagerEnabled=true` and a test issuer; assert the Certificate Ready and HTTPS through Envoy.
 - `failure`: an invalid `drycc create` name fails with a clear API error; a failing Dockerfile leaves no new Release.
 
 - [ ] **Step 1: Failing assertions (RED).**

@@ -20,6 +20,9 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
 - The `csi-s3` chart comes from
   `https://yandex-cloud.github.io/k8s-csi-s3/charts`; the repo is added with
   `--force-update` (set `CSI_S3_REPO_URL` to a mirror).
+- cert-manager comes from `oci://registry.drycc.cc/charts-testing/cert-manager`
+  and is installed with the same settings as `install.sh`; set
+  `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
 ### Rootless hosts and FUSE
 
@@ -42,10 +45,10 @@ keyrings instead of consuming one per container. The harness still checks the
 quota before creating the outer Podman node and warns when it is tight. The
 harness itself never requires root.
 
-Future scenarios need more: a `workflow-cli` binary (or `CLI_BIN`), a sibling
-source checkout for the CLI build, and nested-privileged-container support for
-the Builder/Imagebuilder pods. The imagebuilder build pod is privileged; the
-CI `type: e2e` agent must allow that.
+The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
+checkout when Go is available, or the published CLI image. Later build scenarios
+also need nested-privileged-container support for the Builder/Imagebuilder pods.
+The imagebuilder build pod is privileged; the CI `type: e2e` agent must allow that.
 
 ## Usage
 
@@ -66,18 +69,22 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
 
 ## Profiles
 
-- `core` (default): kind cluster, Envoy Gateway, `csi-s3` with GeeseFS on
-  RustFS (`s3-rwx` ReadWriteMany StorageClass), the CoreDNS Passport rewrite,
-  the umbrella install with the minimal component set, and
-  the CLI journey (create/config, git push build, `ps`, HTTP through Envoy,
-  scale, destroy).
-- `extended`: core plus the full umbrella (observability components), upgrade
-  and uninstall, TLS through cert-manager, and a failure path.
+- `core` (default): kind cluster, Envoy Gateway, the complete cert-manager
+  chart, `csi-s3` with GeeseFS on RustFS (`s3-rwx` ReadWriteMany StorageClass),
+  the CoreDNS Passport rewrite, and the umbrella install with the minimal
+  component set including Quickwit. The CLI journey covers create/config and a
+  Bound RWX claim, then git push build, the post-build volume mount, `ps`, HTTP
+  through Envoy, scale, and destroy.
+- `extended`: core plus the full umbrella (adding FluentBit, Grafana, and
+  VictoriaMetrics), upgrade and uninstall, TLS enablement through the installed
+  cert-manager, and a failure path.
 
-Task 2 registers `install` as the first core scenario: it creates the cluster,
-installs the Gateway API standard CRDs, the Envoy Gateway controller in
-`GatewayNamespace` mode, `GatewayClass/eg` and `EnvoyProxy/eg` (ClusterIP data
-plane), adds the CoreDNS rewrite that resolves
+The `install` scenario creates the cluster, installs the Gateway API standard
+CRDs, the Envoy Gateway controller in `GatewayNamespace` mode,
+`GatewayClass/eg` and `EnvoyProxy/eg` (ClusterIP data plane), then installs the
+complete cert-manager chart with CRDs and Gateway API support. App creation
+requires this even when `certManagerEnabled=false`. The scenario adds the
+CoreDNS rewrite that resolves
 `drycc-passport.<platformDomain>`, generates the installable umbrella chart
 from `charts/workflow`, and installs it into `drycc`. Once every workload and
 upgrade Job is Ready, it installs `csi-s3`, creates StorageClass `s3-rwx`, and
@@ -104,6 +111,8 @@ failover.
 | `E2E_ONLY` | Comma-separated scenario names to run instead of the profile list. |
 | `E2E_PRELOAD` | `0` skips preloading the chart images into kind (the node then needs registry egress). |
 | `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.cc/drycc/charts-testing`). |
+| `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://registry.drycc.cc/charts-testing/cert-manager`). |
+| `CLI_BIN` / `CLI_IMAGE` | Existing CLI binary override / published image fallback. |
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
 | `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |
 | `CSI_S3_REPO_URL` | csi-s3 Helm repository (default `https://yandex-cloud.github.io/k8s-csi-s3/charts`). |
@@ -121,6 +130,8 @@ failover.
 - `envoy-gateway-system`: Envoy Gateway controller. EG is installed outside the
   umbrella, mirroring `install.sh`; there is no MetalLB, so the data-plane
   Services are ClusterIP and scenarios port-forward them.
+- `cert-manager`: the complete cert-manager controller/webhook/cainjector
+  installation and CRDs, required by core app creation as well as extended TLS.
 - `kube-system`: the `csi-s3` provisioner StatefulSet and privileged node
   DaemonSet, installed from the upstream Helm chart. The chart creates
   StorageClass `s3-rwx` (provisioner `ru.yandex.s3.csi`, GeeseFS, runtime

@@ -10,6 +10,8 @@ if [ -z "${E2E_TMP:-}" ]; then
   E2E_TMP_OWNED=1
 fi
 mkdir -p "$E2E_TMP/bin"
+# cli.sh runs as a child process and needs the same run directory.
+export E2E_TMP
 
 # Repository root derived from this file's location, so the library never
 # depends on the caller exporting REPO_ROOT (the unit tests source it too).
@@ -81,6 +83,10 @@ EG_NAMESPACE=envoy-gateway-system
 # ENVOY_GATEWAY_VERSION.
 EG_CONTROLLER_IMAGE=${EG_CONTROLLER_IMAGE:-docker.io/envoyproxy/gateway:$ENVOY_GATEWAY_VERSION}
 EG_ENVOY_IMAGE=${EG_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:distroless-v1.40.2}
+
+# App creation reconciles an Issuer even when certManagerEnabled=false, so both
+# profiles need the complete cert-manager chart before the umbrella install.
+CERT_MANAGER_CHART_URL=${CERT_MANAGER_CHART_URL:-oci://registry.drycc.cc/charts-testing/cert-manager}
 
 # Throwaway Gateway the preflight scenario applies to prove EG programs a data
 # plane in the platform namespace. The umbrella chart owns the real
@@ -204,6 +210,40 @@ spec:
 EOF
 }
 
+# install_cert_manager mirrors install.sh: CRDs, controller, webhook, cainjector,
+# and Gateway API support are all required before an app can be created. Render
+# and preload every image first because the kind node may lack registry egress.
+install_cert_manager() {
+  log "install cert-manager with Gateway API support"
+  helm template cert-manager "$CERT_MANAGER_CHART_URL" \
+    --namespace cert-manager \
+    --set clusterResourceNamespace=drycc \
+    --set config.gatewayAPI.enabled=true \
+    --set crds.enabled=true \
+    > "$E2E_TMP/cert-manager-rendered.yaml" \
+    || fail "helm template failed for cert-manager"
+  local images
+  images=$(umbrella_image_list "$E2E_TMP/cert-manager-rendered.yaml")
+  printf '%s\n' "$images" > "$E2E_TMP/cert-manager-images.txt"
+  if [ "${E2E_PRELOAD:-1}" = "0" ]; then
+    warn "E2E_PRELOAD=0: not preloading cert-manager images; the kind node needs registry egress"
+  else
+    local image
+    while IFS= read -r image; do
+      [ -n "$image" ] || continue
+      kind_load_image "$image"
+    done <<< "$images"
+  fi
+  helm upgrade --install cert-manager "$CERT_MANAGER_CHART_URL" \
+    --namespace cert-manager \
+    --create-namespace \
+    --set clusterResourceNamespace=drycc \
+    --set config.gatewayAPI.enabled=true \
+    --set crds.enabled=true \
+    --wait \
+    || fail "helm upgrade --install of cert-manager failed"
+}
+
 # apply_preflight_gateway: a minimal Gateway in the fixed platform namespace,
 # proving EG can program a data plane where the umbrella chart will run. It is
 # throwaway: the scenario deletes it again and Task 2's umbrella owns the real
@@ -293,10 +333,11 @@ PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-example.test}
 # registry.drycc.cc is unreachable.
 DRYCC_CHARTS_URL=${DRYCC_CHARTS_URL:-oci://registry.drycc.cc/drycc/charts-testing}
 
-# Core drops the observability charts from the generated umbrella: their
-# Chart.yaml dependency entries AND any downloaded .tgz, because Helm renders
-# every chart present in charts/ whether or not Chart.yaml lists it.
-OBSERVABILITY_CHARTS="fluentbit grafana quickwit victoriametrics"
+# Core drops only the optional observability charts from the generated umbrella.
+# Quickwit stays: the Controller release pipeline writes application logs to its
+# indexer. Remove both Chart.yaml entries and downloaded .tgz files because Helm
+# renders every chart present in charts/ whether or not Chart.yaml lists it.
+OBSERVABILITY_CHARTS="fluentbit grafana victoriametrics"
 
 # Images the harness installs outside the umbrella charts. The umbrella image
 # list also records the on-demand filer; busybox serves the DNS and RWX probes.
@@ -888,6 +929,137 @@ wait_platform_ready() {
   wait_for 300 platform_jobs_complete \
     || fail "the Controller/Passport upgrade Jobs did not complete within 300s"
   log "the Controller and Passport upgrade Jobs completed"
+}
+
+# --------------------------------------------------------------- CLI helpers
+
+CLI_IMAGE=${CLI_IMAGE:-registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64}
+E2E_CLI_USER=e2e
+E2E_CLI_EMAIL=e2e@example.test
+E2E_CLI_WORKSPACE=e2e01
+
+# acquire_cli: install the CLI under the run directory. An explicit CLI_BIN
+# wins; otherwise use a sibling source checkout when Go is available, and fall
+# back to the published image so CI needs no sibling repositories. The source
+# and digest are run evidence; credentials are never included in the report.
+acquire_cli() {
+  local binary="$E2E_TMP/bin/drycc" source cid hash
+  mkdir -p "$E2E_TMP/bin"
+  if [ -n "${CLI_BIN:-}" ]; then
+    [ -f "$CLI_BIN" ] && [ -x "$CLI_BIN" ] \
+      || fail "CLI_BIN must point at an executable file: $CLI_BIN"
+    require_cmd cp chmod sha256sum awk
+    cp "$CLI_BIN" "$binary" || fail "could not copy CLI_BIN to $binary"
+    source="CLI_BIN:$CLI_BIN"
+  elif [ -d "$E2E_REPO_ROOT/../workflow-cli" ] && command -v go > /dev/null 2>&1; then
+    local cli_dir="$E2E_REPO_ROOT/../workflow-cli"
+    require_cmd go chmod sha256sum awk
+    log "build workflow-cli from $cli_dir"
+    (cd "$cli_dir" && CGO_ENABLED=0 go build -o "$binary" drycc.go) \
+      || fail "could not build workflow-cli from $cli_dir"
+    source="local:$cli_dir"
+  else
+    require_cmd podman chmod sha256sum awk
+    log "extract workflow-cli from $CLI_IMAGE"
+    cid=$(podman create "$CLI_IMAGE") || fail "could not create a container from $CLI_IMAGE"
+    if ! podman cp "$cid:/usr/local/bin/drycc" "$binary"; then
+      podman rm "$cid" > /dev/null 2>&1 || true
+      fail "could not extract /usr/local/bin/drycc from $CLI_IMAGE"
+    fi
+    podman rm "$cid" > /dev/null || fail "could not remove temporary CLI container $cid"
+    source="image:$CLI_IMAGE"
+  fi
+  chmod +x "$binary" || fail "could not make $binary executable"
+  hash=$(sha256sum "$binary" | awk '{print $1}') \
+    || fail "could not hash the acquired CLI binary"
+  [ -n "$hash" ] || fail "could not hash the acquired CLI binary"
+  printf 'source=%s\nsha256=%s\n' "$source" "$hash" > "$E2E_TMP/cli-report.txt"
+  log "CLI source: $source"
+  log "CLI sha256: $hash"
+}
+
+# cli_env: establish the common headless CLI environment after auth is seeded.
+# The workspace is intentionally optional until create_workspace has run.
+cli_env() {
+  [ -n "${DRYCC_ENDPOINT:-}" ] || fail "DRYCC_ENDPOINT must be set before using the CLI"
+  [ -n "${DRYCC_TOKEN:-}" ] || fail "DRYCC_TOKEN must be set before using the CLI"
+  LANG=C
+  LC_ALL=C
+  DRYCC_PROFILE="$E2E_TMP/client.json"
+  DRYCC_USER="$E2E_CLI_USER"
+  export LANG LC_ALL DRYCC_PROFILE DRYCC_USER DRYCC_ENDPOINT DRYCC_TOKEN
+  if [ -n "${DRYCC_WORKSPACE:-}" ]; then
+    export DRYCC_WORKSPACE
+  fi
+}
+
+# seed_admin_token: get or create the e2e Controller user and its stable Token.
+# Only the command substitution receives token.key; logs and reports never do.
+seed_admin_token() {
+  local token
+  token=$(kubectl -n "$PLATFORM_NAMESPACE" exec deployment/drycc-controller-api -- \
+    env LD_LIBRARY_PATH=/opt/drycc/python/lib \
+    /workspace/.venv/bin/python /workspace/manage.py shell -c '
+from django.contrib.auth import get_user_model
+from api.models.base import Token
+User = get_user_model()
+user = User.objects.filter(username="e2e").first()
+if user is None:
+    last_id = User.objects.order_by("-id").values_list("id", flat=True).first() or 0
+    user = User.objects.create(
+        id=last_id + 1, username="e2e", email="e2e@example.test", is_active=True)
+if not user.is_active:
+    user.is_active = True
+    user.save(update_fields=["is_active"])
+token = Token.objects.filter(owner=user).first()
+if token is None:
+    token = Token.objects.create(owner=user, oauth={
+        "access_token": "e2e", "expires_in": 604800,
+        "token_type": "Bearer", "scope": "openid", "refresh_token": "e2e"})
+print(token.key)
+' 2> /dev/null | tail -n 1) || fail "could not seed the e2e Controller API token"
+  [ -n "$token" ] || fail "the Controller returned an empty e2e API token"
+  DRYCC_TOKEN=$token
+  export DRYCC_TOKEN
+  log "seeded the Controller API token for $E2E_CLI_USER"
+}
+
+# create_workspace <workspace> [email]: create only when absent, then select it
+# through the headless environment. workspaces info works before a default
+# workspace exists; app commands cannot be used for this bootstrap check.
+create_workspace() {
+  local workspace=${1:-$E2E_CLI_WORKSPACE}
+  local email=${2:-$E2E_CLI_EMAIL}
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh"
+  if "$cli" workspaces info "$workspace" > /dev/null 2>&1; then
+    log "reuse workspace $workspace"
+  else
+    "$cli" workspaces create "$workspace" --email "$email" \
+      || fail "could not create workspace $workspace through the CLI"
+  fi
+  DRYCC_WORKSPACE=$workspace
+  export DRYCC_WORKSPACE
+}
+
+# pvc_csi_rwx_bound <namespace> <name>: silent poll step requiring the complete
+# Controller csi-volume contract, not merely a claim with phase Bound.
+pvc_csi_rwx_bound() {
+  kubectl -n "$1" get pvc "$2" -o json 2> /dev/null | python3 -c '
+import json
+import sys
+
+try:
+    pvc = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+spec = pvc.get("spec", {})
+if pvc.get("status", {}).get("phase") != "Bound":
+    sys.exit(1)
+if "ReadWriteMany" not in spec.get("accessModes", []):
+    sys.exit(1)
+if spec.get("storageClassName") != sys.argv[1]:
+    sys.exit(1)
+' "$RWX_STORAGE_CLASS" 2> /dev/null
 }
 
 # --------------------------------------------------------- routing helpers

@@ -2,8 +2,8 @@
 # Workflow platform E2E orchestrator (kind).
 #
 # Installs the assembled Drycc platform from the umbrella chart and drives the
-# user journey through workflow-cli. Envoy Gateway is installed outside the
-# umbrella, exactly as install.sh does.
+# user journey through workflow-cli. Envoy Gateway and cert-manager are
+# installed outside the umbrella, exactly as install.sh does.
 #
 # Usage:
 #   _tests/platform-e2e.sh --list
@@ -15,6 +15,9 @@
 #   E2E_KEEP=1             keep the cluster and artifacts after the run
 #   E2E_ONLY=<names>       run the named scenarios (comma-separated)
 #   E2E_PRELOAD=0          skip preloading the umbrella images into kind
+#   CLI_BIN                existing workflow-cli binary (overrides build/image)
+#   CLI_IMAGE              published CLI image fallback
+#                          (default: registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64)
 #   DRYCC_CHARTS_URL       OCI registry for the component charts
 #                          (default: oci://registry.drycc.cc/drycc/charts-testing)
 #   E2E_PASSPORT_ADMIN_PASSWORD
@@ -25,6 +28,7 @@
 #   EG_CONTROLLER_IMAGE    EG control-plane image preloaded into kind
 #   EG_ENVOY_IMAGE         Envoy data-plane image preloaded into kind
 #                          (see _tests/README.md for defaults)
+#   CERT_MANAGER_CHART_URL cert-manager chart (default: install.sh's testing chart)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.
@@ -57,24 +61,27 @@ export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
 # Scenario registry. `install` proves the assembled platform: kind cluster,
-# Envoy Gateway, GeeseFS/RustFS ReadWriteMany storage, the CoreDNS Passport
-# rewrite, and the generated umbrella chart. `preflight` is the smaller
+# Envoy Gateway, cert-manager, GeeseFS/RustFS ReadWriteMany storage, the CoreDNS
+# Passport rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
-CORE_SCENARIOS=(install)
+CORE_SCENARIOS=(install seed-cli create-config)
 EXTENDED_SCENARIOS=()
+E2E_CLI_APP=e2eapp
 
 # scenario_install: install the assembled platform and prove it is healthy.
 # Order mirrors docs/specs/2026-12-06-platform-e2e-design.md section 8.3:
-# Envoy Gateway (CRDs, controller, GatewayClass), the CoreDNS Passport rewrite
-# (before the umbrella so Controller/Builder can resolve the public Passport
-# name), then the generated umbrella chart. csi-s3 runs after the platform is
+# Envoy Gateway (CRDs, controller, GatewayClass), the complete cert-manager
+# chart, the CoreDNS Passport rewrite (before the umbrella so Controller/Builder
+# can resolve the public Passport name), then the generated umbrella chart.
+# csi-s3 runs after the platform is
 # Ready because it uses RustFS and reads storage-creds from the umbrella.
 # Idempotent for E2E_REUSE=1: helm upgrade --install and kubectl apply.
 scenario_install() {
   install_gateway_crds
   install_envoy_gateway
   install_gateway_class
+  install_cert_manager
   add_passport_dns
   generate_umbrella
   install_umbrella
@@ -104,6 +111,83 @@ scenario_install() {
   storageclass_s3_rwx_present \
     || fail "StorageClass/$RWX_STORAGE_CLASS is missing"
   log "StorageClass/$RWX_STORAGE_CLASS present"
+}
+
+# scenario_seed_cli: acquire the CLI, reach the Controller through a local
+# port-forward, seed a headless token, and create/select the shared workspace.
+scenario_seed_cli() {
+  acquire_cli
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  DRYCC_ENDPOINT=http://127.0.0.1:38080
+  export DRYCC_ENDPOINT
+  seed_admin_token
+  cli_env
+
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" whoami_output
+  if ! whoami_output=$("$cli" whoami 2>&1); then
+    printf '%s\n' "$whoami_output" >&2
+    fail "drycc whoami failed for the seeded $E2E_CLI_USER user"
+  fi
+  printf '%s\n' "$whoami_output" | grep -q "You are $E2E_CLI_USER " \
+    || fail "drycc whoami did not name the seeded $E2E_CLI_USER user"
+  log "$whoami_output"
+  create_workspace "$E2E_CLI_WORKSPACE"
+  log "CLI authenticated as $E2E_CLI_USER; workspace $DRYCC_WORKSPACE selected"
+}
+
+# scenario_create_config: create the app and its config/RWX volume through the
+# CLI. Keep the app for the build; the web=/data mount is asserted only after
+# that build creates the web ptype. Namespace/PVC checks make reruns idempotent
+# without hiding a malformed live object.
+scenario_create_config() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  if kubectl get namespace "$app" > /dev/null 2>&1; then
+    log "reuse app $app (namespace already exists)"
+  else
+    "$cli" create "$app" --no-remote \
+      || fail "drycc create $app --no-remote failed"
+  fi
+  kubectl get namespace "$app" > /dev/null 2>&1 \
+    || fail "Controller did not create namespace $app"
+
+  "$cli" config set E2E_PROBE=platform -a "$app" \
+    || fail "drycc config set failed for $app"
+  local config_output
+  if ! config_output=$("$cli" config -a "$app" 2>&1); then
+    printf '%s\n' "$config_output" >&2
+    fail "drycc config list failed for $app"
+  fi
+  printf '%s\n' "$config_output" > "$E2E_TMP/create-config-config.txt"
+  printf '%s\n' "$config_output" | grep -qx 'E2E_PROBE=platform' \
+    || fail "drycc config did not show E2E_PROBE=platform for $app"
+  log "app $app config contains E2E_PROBE=platform"
+
+  if kubectl -n "$app" get pvc data > /dev/null 2>&1; then
+    log "reuse app $app volume data (PVC already exists)"
+  else
+    "$cli" volumes add data 1G -a "$app" \
+      || fail "drycc volumes add data failed for $app"
+  fi
+  if ! wait_for 300 pvc_csi_rwx_bound "$app" data; then
+    kubectl -n "$app" describe pvc data >&2 || true
+    fail "PVC $app/data did not become Bound with ReadWriteMany on $RWX_STORAGE_CLASS within 300s"
+  fi
+  kubectl -n "$app" get pvc data -o json > "$E2E_TMP/create-config-pvc.json" \
+    || fail "could not record PVC $app/data"
+  log "PVC $app/data is Bound with ReadWriteMany on $RWX_STORAGE_CLASS"
+
+  local volume_output
+  if ! volume_output=$("$cli" volumes info data -a "$app" 2>&1); then
+    printf '%s\n' "$volume_output" >&2
+    fail "drycc volumes info data failed for $app"
+  fi
+  printf '%s\n' "$volume_output" > "$E2E_TMP/create-config-volume.txt"
+  printf '%s\n' "$volume_output" | grep -Eq '^Name:[[:space:]]*data[[:space:]]*$' \
+    || fail "drycc volumes info did not show volume data for $app"
+  printf '%s\n' "$volume_output" | grep -Eq '^Type:[[:space:]]*csi[[:space:]]*$' \
+    || fail "drycc volumes info did not show the csi type for $app/data"
+  log "app $app volume data recorded; app retained for the build and post-build mount"
 }
 
 # scenario_preflight: kind + Envoy Gateway smoke test. It creates the cluster

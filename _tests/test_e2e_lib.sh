@@ -40,13 +40,15 @@
 #     carry the kind wiring (eg gateway classes, s3-rwx storage class); the
 #     tracked values keep credential placeholders, csi-s3.yaml configures
 #     GeeseFS without credentials, and no NFS fixture files remain.
-#   - strip_observability_dependencies drops exactly the observability
-#     dependency entries; umbrella_image_list returns unique images.
+#   - strip_observability_dependencies drops exactly fluentbit/grafana/
+#     victoriametrics and retains Quickwit; umbrella_image_list returns unique images.
 #   - generate_install_values injects a runtime Passport password into a 0600
 #     $E2E_TMP/values.yaml without touching the tracked file.
-#   - generate_umbrella substitutes the OCI repository, drops the observability
-#     entries AND their .tgz files for core, keeps them for extended, and
-#     records the resolved chart versions.
+#   - generate_umbrella substitutes the OCI repository, drops the optional
+#     observability entries AND their .tgz files for core, retains Quickwit,
+#     keeps the complete set for extended, and records resolved chart versions.
+#   - install_cert_manager preloads every rendered image and installs the full
+#     chart with install.sh-compatible CRD/Gateway API settings.
 #   - add_passport_dns inserts the rewrite immediately before the kubernetes
 #     plugin line, restarts CoreDNS, and is idempotent on a second run.
 #   - install_rwx_storage reads the RustFS credentials without logging them,
@@ -61,9 +63,16 @@
 #     platform_gateway_programmed, platform_passport_creds_ok,
 #     storageclass_s3_rwx_present and registry_requires_auth accept only a
 #     healthy platform and reject each broken condition.
+#   - acquire_cli honors CLI_BIN, builds a sibling checkout, or extracts the
+#     published image and records the selected source and binary sha256.
+#   - cli.sh supplies the headless locale/profile environment and fails clearly
+#     when its binary or endpoint/token inputs are absent.
+#   - seed_admin_token exports the Controller token without printing it, and
+#     create_workspace is idempotent for reuse runs.
+#   - pvc_csi_rwx_bound requires Bound, ReadWriteMany, and s3-rwx together.
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
-#     fail before any cluster work.
+#     fail before any cluster work; seed-cli/create-config drive the CLI journey.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation, and the stubbed helpers (assert_passport_name_resolves,
@@ -951,6 +960,11 @@ platform_values_match_library() {
   grep -qx '  password: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
   sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-core.yaml" | grep -qx '  replicas: 1' || return 1
   sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-extended.yaml" | grep -qx '  replicas: 1' || return 1
+  local profile
+  for profile in core extended; do
+    sed -n '/^quickwit:$/,/^$/p' "$SCRIPT_DIR/values-$profile.yaml" | grep -qx '  imagePullPolicy: IfNotPresent' || return 1
+    [ "$(sed -n '/^quickwit:$/,/^$/p' "$SCRIPT_DIR/values-$profile.yaml" | grep -c '    enabled: false')" -eq 2 ] || return 1
+  done
 
   local values="$SCRIPT_DIR/csi-s3.yaml"
   [ -f "$values" ] || return 1
@@ -972,10 +986,10 @@ strip_observability_dependencies_drops_entries() {
   local out
   out=$(strip_observability_dependencies "$SCRIPT_DIR/../charts/workflow/Chart.yaml") || return 1
   local name
-  for name in builder imagebuilder controller gateway valkey storage database registry passport; do
+  for name in builder imagebuilder controller gateway quickwit valkey storage database registry passport; do
     printf '%s\n' "$out" | grep -qx -- "- name: $name" || return 1
   done
-  for name in fluentbit grafana quickwit victoriametrics; do
+  for name in fluentbit grafana victoriametrics; do
     if printf '%s\n' "$out" | grep -qx -- "- name: $name"; then
       return 1
     fi
@@ -1047,7 +1061,7 @@ generate_umbrella_core_keeps_only_core_charts() {
     return 1
   fi
   local name
-  for name in fluentbit grafana quickwit victoriametrics; do
+  for name in fluentbit grafana victoriametrics; do
     if grep -qx -- "- name: $name" "$chart"; then
       return 1
     fi
@@ -1055,6 +1069,8 @@ generate_umbrella_core_keeps_only_core_charts() {
       return 1
     fi
   done
+  grep -qx -- '- name: quickwit' "$chart" || return 1
+  ls "$tmp/umbrella/charts/quickwit"-*.tgz > /dev/null 2>&1 || return 1
   ls "$tmp/umbrella/charts/builder"-*.tgz > /dev/null 2>&1 || return 1
   grep -q "^helm dependency update $tmp/umbrella$" "$dir/helm.log" || return 1
   grep -qx 'builder-1.0.0.tgz' "$tmp/resolved-charts.txt"
@@ -1342,10 +1358,46 @@ install_umbrella_skips_preload_when_disabled() {
   grep -q '^helm upgrade --install drycc ' "$dir/helm.log"
 }
 
+install_cert_manager_preloads_full_chart() {
+  local dir="$TEST_TMP/cert-manager-sandbox"
+  local tmp="$TEST_TMP/cert-manager-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp"
+  cat > "$dir/helm" << EOF
+#!/usr/bin/env bash
+printf 'helm %s\n' "\$*" >> "$dir/helm.log"
+if [ "\$1" = template ]; then
+  cat <<'YAML'
+      image: quay.io/jetstack/cert-manager-controller:v1.21.3
+      image: quay.io/jetstack/cert-manager-webhook:v1.21.3
+      image: quay.io/jetstack/cert-manager-cainjector:v1.21.3
+      image: quay.io/jetstack/cert-manager-startupapicheck:v1.21.3
+YAML
+fi
+EOF
+  chmod +x "$dir/helm"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    CLUSTER=drycc-platform-e2e-test
+    install_cert_manager
+  ) > /dev/null 2>&1 || return 1
+  local chart=oci://registry.drycc.cc/charts-testing/cert-manager
+  grep -q "^helm template cert-manager $chart --namespace cert-manager --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade --install cert-manager $chart --namespace cert-manager --create-namespace --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true --wait$" "$dir/helm.log" || return 1
+  local image
+  for image in cert-manager-controller cert-manager-webhook cert-manager-cainjector cert-manager-startupapicheck; do
+    grep -qx "quay.io/jetstack/$image:v1.21.3" "$tmp/cert-manager-images.txt" || return 1
+    grep -q "^kind load image-archive .*quay.io_jetstack_${image}_v1.21.3.tar --name drycc-platform-e2e-test$" "$dir/kind.log" || return 1
+  done
+}
+
 check "install_umbrella preloads the rendered images then installs" \
   install_umbrella_preloads_then_installs
 check "install_umbrella skips the preload with E2E_PRELOAD=0" \
   install_umbrella_skips_preload_when_disabled
+check "install_cert_manager preloads and installs the full core chart" \
+  install_cert_manager_preloads_full_chart
 
 # ------------------------------------------------------ platform assertions
 
@@ -1537,14 +1589,14 @@ orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "install" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config)" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "install" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -1589,6 +1641,7 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     install_gateway_crds() { record install_gateway_crds; }
     install_envoy_gateway() { record install_envoy_gateway; }
     install_gateway_class() { record install_gateway_class; }
+    install_cert_manager() { record install_cert_manager; }
     add_passport_dns() { record add_passport_dns; }
     generate_umbrella() { record generate_umbrella; }
     install_umbrella() { record install_umbrella; }
@@ -1608,6 +1661,7 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     install_gateway_crds \
     install_envoy_gateway \
     install_gateway_class \
+    install_cert_manager \
     add_passport_dns \
     generate_umbrella \
     install_umbrella \
@@ -1632,6 +1686,451 @@ check "platform-e2e.sh rejects unknown scenarios before cluster work" \
 check "platform-e2e.sh rejects an unknown PROFILE" orchestrator_rejects_unknown_profile
 check "scenario_install proves the FUSE mount after the platform is Ready" \
   scenario_install_mounts_rwx_only_after_platform_ready
+
+# ------------------------------------------------------------- CLI acquisition
+
+acquire_cli_prefers_cli_bin_and_records_hash() {
+  local root="$TEST_TMP/cli-bin-root"
+  local tmp="$TEST_TMP/cli-bin-tmp"
+  local source="$TEST_TMP/cli-bin-source"
+  mkdir -p "$root" "$tmp"
+  printf 'fake-cli-from-CLI_BIN\n' > "$source"
+  chmod +x "$source"
+  (
+    export E2E_REPO_ROOT="$root" E2E_TMP="$tmp" CLI_BIN="$source"
+    acquire_cli > "$tmp/acquire.log"
+  ) || return 1
+  [ -x "$tmp/bin/drycc" ] || return 1
+  [ "$(cat "$tmp/bin/drycc")" = "fake-cli-from-CLI_BIN" ] || return 1
+  grep -qx "source=CLI_BIN:$source" "$tmp/cli-report.txt" || return 1
+  local expected
+  expected=$(sha256sum "$source" | awk '{print $1}')
+  grep -qx "sha256=$expected" "$tmp/cli-report.txt"
+}
+
+acquire_cli_builds_sibling_checkout() {
+  local parent="$TEST_TMP/cli-local"
+  local root="$parent/workflow"
+  local src="$parent/workflow-cli"
+  local tmp="$TEST_TMP/cli-local-tmp"
+  local fakebin="$TEST_TMP/cli-local-bin"
+  mkdir -p "$root" "$src" "$tmp" "$fakebin"
+  : > "$src/drycc.go"
+  cat > "$fakebin/go" << 'EOF'
+#!/usr/bin/env bash
+printf 'cwd=%s\nCGO_ENABLED=%s\nargs=%s\n' "$PWD" "${CGO_ENABLED:-}" "$*" >> "$GO_LOG"
+[ "$1" = "build" ] || exit 64
+shift
+output=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    output=$2
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$output" ] || exit 65
+printf 'fake-cli-from-local-build\n' > "$output"
+EOF
+  chmod +x "$fakebin/go"
+  (
+    export PATH="$fakebin:$PATH" GO_LOG="$TEST_TMP/cli-local-go.log"
+    export E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    unset CLI_BIN
+    acquire_cli > "$tmp/acquire.log"
+  ) || return 1
+  [ "$(cat "$tmp/bin/drycc")" = "fake-cli-from-local-build" ] || return 1
+  grep -qx "cwd=$src" "$TEST_TMP/cli-local-go.log" || return 1
+  grep -qx 'CGO_ENABLED=0' "$TEST_TMP/cli-local-go.log" || return 1
+  grep -qx "args=build -o $tmp/bin/drycc drycc.go" "$TEST_TMP/cli-local-go.log" || return 1
+  grep -q '^source=local:' "$tmp/cli-report.txt" || return 1
+  local expected
+  expected=$(sha256sum "$tmp/bin/drycc" | awk '{print $1}')
+  grep -qx "sha256=$expected" "$tmp/cli-report.txt"
+}
+
+acquire_cli_extracts_published_image() {
+  local root="$TEST_TMP/cli-image-root"
+  local tmp="$TEST_TMP/cli-image-tmp"
+  local fakebin="$TEST_TMP/cli-image-bin"
+  mkdir -p "$root" "$tmp" "$fakebin"
+  cat > "$fakebin/podman" << 'EOF'
+#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "$PODMAN_LOG"
+case "$1" in
+  create)
+    [ "$2" = "registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64" ] || exit 64
+    printf 'e2e-cli-container\n'
+    ;;
+  cp)
+    [ "$2" = "e2e-cli-container:/usr/local/bin/drycc" ] || exit 65
+    printf 'fake-cli-from-published-image\n' > "$3"
+    ;;
+  rm) [ "$2" = "e2e-cli-container" ] || exit 66 ;;
+  pull) ;;
+  *) exit 67 ;;
+esac
+EOF
+  chmod +x "$fakebin/podman"
+  (
+    export PATH="$fakebin:$PATH" PODMAN_LOG="$TEST_TMP/cli-image-podman.log"
+    export E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    unset CLI_BIN
+    acquire_cli > "$tmp/acquire.log"
+  ) || return 1
+  [ -x "$tmp/bin/drycc" ] || return 1
+  [ "$(cat "$tmp/bin/drycc")" = "fake-cli-from-published-image" ] || return 1
+  grep -qx 'podman create registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64' "$TEST_TMP/cli-image-podman.log" || return 1
+  grep -qx "podman cp e2e-cli-container:/usr/local/bin/drycc $tmp/bin/drycc" "$TEST_TMP/cli-image-podman.log" || return 1
+  grep -qx 'podman rm e2e-cli-container' "$TEST_TMP/cli-image-podman.log" || return 1
+  grep -qx 'source=image:registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64' "$tmp/cli-report.txt" || return 1
+  local expected
+  expected=$(sha256sum "$tmp/bin/drycc" | awk '{print $1}')
+  grep -qx "sha256=$expected" "$tmp/cli-report.txt"
+}
+
+check "acquire_cli prefers CLI_BIN and records its source and sha256" \
+  acquire_cli_prefers_cli_bin_and_records_hash
+check "acquire_cli builds a sibling checkout with CGO_ENABLED=0" \
+  acquire_cli_builds_sibling_checkout
+check "acquire_cli extracts and records the published CLI image" \
+  acquire_cli_extracts_published_image
+
+# ---------------------------------------------------------------- CLI wrapper
+
+cli_wrapper_sets_headless_environment() {
+  local tmp="$TEST_TMP/cli-wrapper-tmp"
+  mkdir -p "$tmp/bin"
+  cat > "$tmp/bin/drycc" << 'CLI_FAKE'
+#!/usr/bin/env bash
+[ "$DRYCC_TOKEN" = "unit-token" ] || exit 90
+cat > "$E2E_TMP/cli-invocation" << EOF
+args=$*
+LANG=$LANG
+LC_ALL=$LC_ALL
+DRYCC_PROFILE=$DRYCC_PROFILE
+DRYCC_ENDPOINT=$DRYCC_ENDPOINT
+DRYCC_WORKSPACE=$DRYCC_WORKSPACE
+EOF
+CLI_FAKE
+  chmod +x "$tmp/bin/drycc"
+  (
+    export E2E_TMP="$tmp" DRYCC_ENDPOINT=http://127.0.0.1:38080
+    export DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    bash "$SCRIPT_DIR/cli.sh" whoami
+  ) > /dev/null 2>&1 || return 1
+  [ "$(cat "$tmp/cli-invocation")" = "$(printf '%s\n' \
+    'args=whoami' \
+    'LANG=C' \
+    'LC_ALL=C' \
+    "DRYCC_PROFILE=$tmp/client.json" \
+    'DRYCC_ENDPOINT=http://127.0.0.1:38080' \
+    'DRYCC_WORKSPACE=e2e01')" ]
+}
+
+cli_wrapper_rejects_missing_binary_or_auth_env() {
+  local tmp="$TEST_TMP/cli-wrapper-missing"
+  local out status
+  mkdir -p "$tmp/bin"
+  out=$(
+    export E2E_TMP="$tmp" DRYCC_ENDPOINT=http://127.0.0.1:38080
+    export DRYCC_TOKEN=unit-token
+    bash "$SCRIPT_DIR/cli.sh" whoami 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'CLI binary' || return 1
+
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/drycc"
+  chmod +x "$tmp/bin/drycc"
+  out=$(
+    export E2E_TMP="$tmp" DRYCC_TOKEN=unit-token
+    unset DRYCC_ENDPOINT
+    bash "$SCRIPT_DIR/cli.sh" whoami 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'DRYCC_ENDPOINT' || return 1
+
+  out=$(
+    export E2E_TMP="$tmp" DRYCC_ENDPOINT=http://127.0.0.1:38080
+    unset DRYCC_TOKEN
+    bash "$SCRIPT_DIR/cli.sh" whoami 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'DRYCC_TOKEN'
+}
+
+check "cli.sh exports locale, profile, endpoint, token, and workspace" \
+  cli_wrapper_sets_headless_environment
+check "cli.sh fails clearly without its binary or endpoint/token" \
+  cli_wrapper_rejects_missing_binary_or_auth_env
+
+# ------------------------------------------------------- CLI token/workspace
+
+seed_admin_token_exports_token_without_printing_it() {
+  local dir="$TEST_TMP/seed-token-bin"
+  local tmp="$TEST_TMP/seed-token-tmp"
+  local token=unit-secret-token
+  mkdir -p "$dir" "$tmp"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n drycc exec deployment/drycc-controller-api -- env LD_LIBRARY_PATH=/opt/drycc/python/lib /workspace/.venv/bin/python /workspace/manage.py shell -c '*)
+    printf '%s\n' '$token'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/kubectl"
+  local out status
+  out=$(
+    export PATH="$dir:$PATH" E2E_TMP="$tmp"
+    seed_admin_token || exit 1
+    [ "$DRYCC_TOKEN" = "$token" ] || exit 1
+    bash -c '[ "$DRYCC_TOKEN" = "unit-secret-token" ]' || exit 1
+  ) 2>&1
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  case "$out" in
+    *"$token"*) return 1 ;;
+  esac
+  grep -q 'from django.contrib.auth import get_user_model' "$dir/kubectl.log" || return 1
+  grep -q 'from api.models.base import Token' "$dir/kubectl.log" || return 1
+  grep -q 'username="e2e"' "$dir/kubectl.log" || return 1
+  grep -q 'print(token.key)' "$dir/kubectl.log" || return 1
+  ! grep -q "$token" "$dir/kubectl.log"
+}
+
+create_workspace_creates_once_and_exports_selection() {
+  local root="$TEST_TMP/workspace-root"
+  local tmp="$TEST_TMP/workspace-tmp"
+  mkdir -p "$root/_tests" "$tmp"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'workspaces info e2e01') [ -f "$WORKSPACE_STATE" ] ;;
+  'workspaces create e2e01 --email e2e@example.test')
+    : > "$WORKSPACE_STATE"
+    printf 'done, created e2e01\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh"
+  (
+    export E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    export CALL_LOG="$tmp/calls" WORKSPACE_STATE="$tmp/exists"
+    create_workspace e2e01 || exit 1
+    [ "$DRYCC_WORKSPACE" = e2e01 ] || exit 1
+    create_workspace e2e01 || exit 1
+    [ "$DRYCC_WORKSPACE" = e2e01 ] || exit 1
+  ) > /dev/null 2>&1 || return 1
+  [ "$(grep -c '^cli workspaces info e2e01$' "$tmp/calls")" -eq 2 ] || return 1
+  [ "$(grep -c '^cli workspaces create e2e01 --email e2e@example.test$' "$tmp/calls")" -eq 1 ]
+}
+
+check "seed_admin_token exports but never logs the Controller token" \
+  seed_admin_token_exports_token_without_printing_it
+check "create_workspace creates an absent workspace once and exports it" \
+  create_workspace_creates_once_and_exports_selection
+
+# ------------------------------------------------------------- app PVC status
+
+pvc_csi_rwx_bound_requires_all_properties() {
+  local dir="$TEST_TMP/app-pvc-bin"
+  mkdir -p "$dir"
+  cat > "$dir/pvc.json" << 'EOF'
+{"metadata":{"name":"data","namespace":"e2eapp"},
+ "spec":{"accessModes":["ReadWriteMany"],"storageClassName":"s3-rwx",
+         "resources":{"requests":{"storage":"1G"}},"volumeName":"pvc-unit"},
+ "status":{"phase":"Bound"}}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+[ "\$*" = '-n e2eapp get pvc data -o json' ] || exit 64
+cat "$dir/pvc.json"
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH"
+    pvc_csi_rwx_bound e2eapp data || exit 1
+  ) || return 1
+
+  local property
+  for property in phase access class; do
+    python3 - "$dir/pvc.json" "$property" << 'PY'
+import json
+import sys
+
+path, prop = sys.argv[1], sys.argv[2]
+data = {
+    "metadata": {"name": "data", "namespace": "e2eapp"},
+    "spec": {"accessModes": ["ReadWriteMany"], "storageClassName": "s3-rwx",
+             "resources": {"requests": {"storage": "1G"}}, "volumeName": "pvc-unit"},
+    "status": {"phase": "Bound"},
+}
+if prop == "phase":
+    data["status"]["phase"] = "Pending"
+elif prop == "access":
+    data["spec"]["accessModes"] = ["ReadWriteOnce"]
+else:
+    data["spec"]["storageClassName"] = "standard"
+json.dump(data, open(path, "w"))
+PY
+    (
+      export PATH="$dir:$PATH"
+      if pvc_csi_rwx_bound e2eapp data; then exit 1; fi
+      exit 0
+    ) || return 1
+  done
+}
+
+check "pvc_csi_rwx_bound requires Bound, ReadWriteMany, and s3-rwx" \
+  pvc_csi_rwx_bound_requires_all_properties
+
+# ---------------------------------------------------------- CLI scenario flow
+
+make_cli_scenario_sandbox() {
+  local root=$1
+  mkdir -p "$root/_tests" "$root/e2e/bin"
+  sed '$d' "$SCRIPT_DIR/platform-e2e.sh" > "$root/_tests/platform-e2e.sh"
+  cp "$LIB" "$root/_tests/e2e_lib.sh"
+}
+
+scenario_seed_cli_acquires_seeds_and_selects_workspace() {
+  local root="$TEST_TMP/scenario-seed"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+if [ "${E2E_TMP:-missing}" != "$EXPECTED_E2E_TMP" ]; then
+  printf 'E2E_TMP was not exported to the CLI wrapper\n' >&2
+  exit 90
+fi
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  whoami) printf 'You are e2e at http://127.0.0.1:38080\n' ;;
+  'workspaces info e2e01') [ -f "$WORKSPACE_STATE" ] ;;
+  'workspaces create e2e01 --email e2e@example.test')
+    : > "$WORKSPACE_STATE"
+    printf 'done, created e2e01\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh"
+  (
+    export PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=seed-cli CLUSTER=drycc-platform-e2e-test
+    export KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" WORKSPACE_STATE="$root/workspace-exists"
+    unset E2E_TMP
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    EXPECTED_E2E_TMP="$E2E_TMP"
+    export EXPECTED_E2E_TMP
+    trap 'rm -rf "$E2E_TMP"' EXIT
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    acquire_cli() { record acquire_cli; }
+    start_port_forward() { record "start_port_forward $*"; }
+    seed_admin_token() {
+      record seed_admin_token
+      DRYCC_TOKEN=unit-token
+      export DRYCC_TOKEN
+    }
+    scenario_seed_cli
+    [ "$DRYCC_ENDPOINT" = http://127.0.0.1:38080 ] || exit 1
+    [ "$DRYCC_TOKEN" = unit-token ] || exit 1
+    [ "$DRYCC_WORKSPACE" = e2e01 ] || exit 1
+    [ "$DRYCC_PROFILE" = "$E2E_TMP/client.json" ] || exit 1
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    acquire_cli \
+    'start_port_forward drycc service/drycc-controller-api 38080 80' \
+    seed_admin_token \
+    'cli whoami' \
+    'cli workspaces info e2e01' \
+    'cli workspaces create e2e01 --email e2e@example.test')" ]
+}
+
+scenario_create_config_drives_cli_and_is_reusable() {
+  local root="$TEST_TMP/scenario-create"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/pvc.json" << 'EOF'
+{"metadata":{"name":"data","namespace":"e2eapp"},
+ "spec":{"accessModes":["ReadWriteMany"],"storageClassName":"s3-rwx",
+         "resources":{"requests":{"storage":"1G"}},"volumeName":"pvc-unit"},
+ "status":{"phase":"Bound"}}
+EOF
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CLI_LOG"
+case "$*" in
+  'create e2eapp --no-remote') : > "$SANDBOX/namespace" ;;
+  'config set E2E_PROBE=platform -a e2eapp') ;;
+  'config -a e2eapp') printf '%s\n' '---' '# Group: global' 'E2E_PROBE=platform' ;;
+  'volumes add data 1G -a e2eapp') : > "$SANDBOX/pvc" ;;
+  'volumes info data -a e2eapp') printf '%s\n' 'Name:          data    ' 'Type:          csi     ' 'Path:' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  'get namespace e2eapp') [ -f "$SANDBOX/namespace" ] ;;
+  '-n e2eapp get pvc data') [ -f "$SANDBOX/pvc" ] ;;
+  '-n e2eapp get pvc data -o json')
+    [ -f "$SANDBOX/pvc" ] || exit 1
+    cat "$SANDBOX/pvc.json"
+    ;;
+  *) exit 65 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/kubectl"
+  (
+    export PATH="$root:$PATH"
+    export E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=1 E2E_KEEP=0
+    export E2E_ONLY=create-config CLUSTER=drycc-platform-e2e-test
+    export KUBECONFIG="$root/kubeconfig"
+    export SANDBOX="$root" CLI_LOG="$root/cli-calls"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token
+    export DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    scenario_create_config
+    scenario_create_config
+  ) || return 1
+  [ "$(grep -c '^create e2eapp --no-remote$' "$root/cli-calls")" -eq 1 ] || return 1
+  [ "$(grep -c '^config set E2E_PROBE=platform -a e2eapp$' "$root/cli-calls")" -eq 2 ] || return 1
+  [ "$(grep -c '^config -a e2eapp$' "$root/cli-calls")" -eq 2 ] || return 1
+  [ "$(grep -c '^volumes add data 1G -a e2eapp$' "$root/cli-calls")" -eq 1 ] || return 1
+  ! grep -q '^volumes mount ' "$root/cli-calls" || return 1
+  [ "$(grep -c '^volumes info data -a e2eapp$' "$root/cli-calls")" -eq 2 ] || return 1
+  ! grep -q 'destroy' "$root/cli-calls" || return 1
+  grep -qx 'E2E_PROBE=platform' "$root/e2e/create-config-config.txt" || return 1
+  grep -q '^Name:[[:space:]]*data[[:space:]]*$' "$root/e2e/create-config-volume.txt" || return 1
+  grep -q '^Type:[[:space:]]*csi[[:space:]]*$' "$root/e2e/create-config-volume.txt" || return 1
+  python3 - "$root/e2e/create-config-pvc.json" << 'PY'
+import json
+import sys
+
+pvc = json.load(open(sys.argv[1]))
+assert pvc["status"]["phase"] == "Bound"
+assert "ReadWriteMany" in pvc["spec"]["accessModes"]
+assert pvc["spec"]["storageClassName"] == "s3-rwx"
+PY
+}
+
+check "scenario_seed_cli acquires the CLI, seeds auth, and selects e2e01" \
+  scenario_seed_cli_acquires_seeds_and_selects_workspace
+check "scenario_create_config drives the CLI and supports reuse" \
+  scenario_create_config_drives_cli_and_is_reusable
 
 # ------------------------------------------------------------------- summary
 

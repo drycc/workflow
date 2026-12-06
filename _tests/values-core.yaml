@@ -52,6 +52,17 @@ controller:
   mutate:
     replicas: 1
 
+# The Controller release pipeline writes application logs to Quickwit even in
+# the core profile. Disable local persistence; the chart uses platform Storage.
+quickwit:
+  imagePullPolicy: IfNotPresent
+  indexer:
+    persistence:
+      enabled: false
+  searcher:
+    persistence:
+      enabled: false
+
 valkey:
   imagePullPolicy: IfNotPresent
   # The multi-replica HAProxy configuration can close every client connection

@@ -74,11 +74,19 @@ removed; this suite replaces it inside the repository that owns integration.
   temporary installable chart (sed the repository, `helm dependency update`),
   exactly as the publish pipeline does.
 - Core installs a **minimal dependency set**: builder, imagebuilder,
-  controller, gateway, valkey, storage, database, registry, passport. The
-  generated Chart.yaml drops fluentbit, quickwit, grafana, and
-  victoriametrics; their `.tgz` files must also be removed from the generated
-  `charts/` directory, because Helm renders every chart present there; extended
-  installs the complete umbrella.
+  controller, gateway, quickwit, valkey, storage, database, registry, passport.
+  The generated Chart.yaml drops only fluentbit, grafana, and victoriametrics;
+  their `.tgz` files must also be removed from the generated `charts/`
+  directory, because Helm renders every chart present there; extended installs
+  the complete umbrella. Quickwit is core because the suite discovered that the
+  Controller release pipeline writes application logs to
+  `drycc-quickwit-indexer:7280` and fails when it is absent.
+- The complete cert-manager chart is installed outside the umbrella in both
+  profiles, with the same settings as `install.sh` (`clusterResourceNamespace`
+  `drycc`, Gateway API support, and CRDs enabled). The suite discovered that app
+  creation reconciles a cert-manager Issuer even when `certManagerEnabled=false`;
+  installing only CRDs is insufficient, and `certManagerEnabled` remains false
+  until the extended TLS scenario.
 - Envoy Gateway is installed outside the umbrella, mirroring `install_gateway`
   (Gateway API standard CRDs + EG controller in `GatewayNamespace` mode +
   `GatewayClass/eg` + `EnvoyProxy/eg` with a ClusterIP data-plane Service).
@@ -157,11 +165,11 @@ removed; this suite replaces it inside the repository that owns integration.
   keeps a development cluster.
 - Platform components in `drycc`; the app deploys to its own namespace.
 - Installed outside the umbrella: Envoy Gateway (CRDs + controller +
-  GatewayClass/EnvoyProxy), cert-manager in extended, and the `csi-s3`
-  (GeeseFS) RWX driver backed by RustFS.
+  GatewayClass/EnvoyProxy), the complete cert-manager chart in core and
+  extended, and the `csi-s3` (GeeseFS) RWX driver backed by RustFS.
 - Installed by the umbrella (core): database, valkey, storage, registry,
-  passport, controller, builder, imagebuilder, gateway.
-- Extended adds: fluentbit, quickwit, grafana, victoriametrics.
+  passport, controller, builder, imagebuilder, gateway, quickwit.
+- Extended adds: fluentbit, grafana, victoriametrics.
 
 The production `install.sh` also installs Cilium, MetalLB, Longhorn, and the
 Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
@@ -171,7 +179,7 @@ Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
 | Cilium CNI | kind's default kindnet | Cilium's BPF/kube-proxy replacement is privileged node plumbing and does not change the platform journey |
 | MetalLB | none; port-forward the Envoy Services | the `eg` GatewayClass's `EnvoyProxy` sets `envoyService.type=ClusterIP`, so every data-plane Service (including the Controller-generated per-app Gateways) is ClusterIP; kind has no node IP pool |
 | Envoy Gateway | installed identically | required for app routing |
-| cert-manager | installed in extended | TLS is an extended scenario |
+| cert-manager | installed identically in core and extended | app creation reconciles an Issuer even with `certManagerEnabled=false`; only TLS enablement is extended |
 | Longhorn (RWX `csi` volumes) | `yandex-cloud/k8s-csi-s3` (GeeseFS) + the platform's RustFS, StorageClass `s3-rwx` | dynamic RWX CSI over FUSE; works on rootless kind |
 | Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.cc` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.cc`; Mountpoint is not referenced |
 
@@ -236,12 +244,14 @@ does not expose (for example the app's HTTP response).
    components' pinned published charts/images; the workflow working tree under
    test is the umbrella Chart.yaml/values only. (Component images are covered
    by their own suites.) The e2e records the resolved chart versions.
-3. Install Envoy Gateway (CRDs, controller, GatewayClass/EnvoyProxy).
-4. Generate the installable umbrella chart from `charts/workflow` (repository
-   sed + dependency update) and `helm upgrade --install drycc ... --wait`.
-5. Add the CoreDNS rewrite for `drycc-passport.<platformDomain>` and restart
+3. Install Envoy Gateway (CRDs, controller, GatewayClass/EnvoyProxy), then the
+   complete cert-manager chart with `install.sh` parity. Preload both chart
+   image sets when the node cannot pull them.
+4. Add the CoreDNS rewrite for `drycc-passport.<platformDomain>` and restart
    CoreDNS.
-6. Wait for every Deployment/Job Ready; assert the Database, Storage,
+5. Generate the installable umbrella chart from `charts/workflow` (repository
+   sed + dependency update) and `helm upgrade --install drycc ... --wait`.
+6. Wait for every Deployment/Job Ready; assert the Database, Storage, Quickwit,
    Registry, Passport, Controller, Builder, and Gateway are healthy and the
    Passport `drycc-passport.<platformDomain>` name resolves in-cluster.
 7. Install `csi-s3` (GeeseFS) against RustFS with the `storage-creds` keys,
@@ -252,7 +262,7 @@ does not expose (for example the app's HTTP response).
 **Core profile (push/tag/cron; PR optional)**
 
 1. `install`
-   - Cluster, EG, umbrella install, all components Ready.
+   - Cluster, EG, cert-manager, umbrella install, all components Ready.
    - GatewayClass accepted and Gateway programmed.
    - Passport admin application set seeded; Registry reachable.
 2. `seed-cli`
@@ -260,24 +270,29 @@ does not expose (for example the app's HTTP response).
      Controller E2E pattern); export `DRYCC_ENDPOINT`/`DRYCC_TOKEN`.
    - `drycc whoami` succeeds; `drycc workspaces create <workspace>` owns a
      workspace and `DRYCC_WORKSPACE` selects it.
+3. `create-config`
    - `drycc create <app> --no-remote` creates the app namespace;
-     `drycc config set KEY=value` persists.
+     `drycc config set KEY=value` persists and `drycc config` displays it.
    - `drycc volumes add data 1G` (the default `csi` volume type) creates a
      `ReadWriteMany` PVC on the `s3-rwx` class in the app namespace and it
-     becomes Bound; `drycc volumes mount data web=/data` records the mount.
-3. `git-push-build`
+     becomes Bound; `drycc volumes info data` records the unmounted volume.
+4. `git-push-build`
    - Prepare the sample app with a Dockerfile based on the in-cluster base
      image, no `.drycc` (container mode, default `web` ptype), and a git
      remote pointing at the port-forwarded Builder
      (`ssh://git@127.0.0.1:<port>/<app>.git`).
    - Push; wait for the Builder Job and the Controller Release; assert the
      pushed image tag appears in the Registry.
-4. `ps-route`
+   - Once the first build and Release have created the `web` ptype, run
+     `drycc volumes mount data web=/data` and assert `drycc volumes info data`
+     shows the mount. The suite discovered that the Controller rejects this
+     mount before a build because the app has no process types.
+5. `ps-route`
    - `drycc ps` shows the web process type with a running pod, and the Pod
      has the `data` PVC mounted at `/data`.
    - Port-forward the app's Envoy data-plane Service and `curl` with the app
      Host header; assert the sample app's response.
-5. `scale-destroy-rwx`
+6. `scale-destroy-rwx`
    - `drycc scale web=2`; assert two Ready pods.
    - Write a file under `/data` in one web Pod and read it from the other;
      this proves the RWX StorageClass end to end.
@@ -285,17 +300,18 @@ does not expose (for example the app's HTTP response).
 
 **Extended profile (tag/cron)**
 
-6. `full-umbrella`
-   - Reinstall with the complete dependency set (observability components);
-     assert Quickwit/FluentBit/Grafana/VictoriaMetrics are Ready and app logs
-     reach Quickwit (or the component's documented endpoint).
-7. `upgrade`
+7. `full-umbrella`
+   - Reinstall with the complete dependency set; assert the added
+     FluentBit/Grafana/VictoriaMetrics components and the core Quickwit
+     components are Ready and app logs reach Quickwit.
+8. `upgrade`
    - Run the documented upgrade path (`helm upgrade` with the same values)
      and assert components stay Ready and the app still serves.
-8. `tls`
-   - Install cert-manager, enable `certManagerEnabled`, assert the Certificate
-     is Ready and HTTPS through Envoy works.
-9. `failure`
+9. `tls`
+   - Enable `certManagerEnabled` against the cert-manager installation shared
+     with core, configure a test issuer, assert the Certificate is Ready, and
+     prove HTTPS through Envoy.
+10. `failure`
    - `drycc create` for an invalid name fails with a clear API error; a build
      with a failing Dockerfile leaves no new Release.
 
@@ -332,9 +348,12 @@ These are my calls, open to correction:
 - Platform E2E lives in Workflow, driven by workflow-cli.
 - The umbrella is installed from the working tree (generated chart), not the
   published release.
-- Core installs a minimal component set; observability and TLS are extended.
-- EG is installed outside the umbrella; no MetalLB; port-forward the Envoy
-  data-plane Service for HTTP assertions.
+- Core installs a minimal component set, but retains Quickwit for Controller
+  release logging. FluentBit, Grafana, VictoriaMetrics, and TLS enablement are
+  extended; cert-manager itself is core because app creation needs its Issuer
+  reconciliation and full controller/webhook installation.
+- EG and cert-manager are installed outside the umbrella; no MetalLB;
+  port-forward the Envoy data-plane Service for HTTP assertions.
 - Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (GeeseFS) backed by the
   platform's RustFS, with the `s3-rwx` StorageClass. The Controller's `csi`
   volume type requests `ReadWriteMany`, so the suite proves the RWX app-volume
@@ -369,10 +388,10 @@ These are my calls, open to correction:
 
 ## 11. Risks
 
-- **Runtime and capacity:** the full stack on kind is the heaviest suite; the
-  shared `type: e2e` agent may need more CPU/memory, and the privileged
-  imagebuilder build must be supported. This is the first thing the first
-  real run must prove.
+- **Runtime and capacity:** the full stack on kind is the heaviest suite; core
+  also requires cert-manager and all Quickwit roles, so the shared `type: e2e`
+  agent may need more CPU/memory. The privileged imagebuilder build must be
+  supported. The live run must watch memory rather than dropping Quickwit.
 - **Umbrella dependency drift:** the umbrella pulls latest published
   component charts (`x.x.x` wildcard); a component release can change
   defaults the journey assumes. Record the resolved versions on every run and
@@ -400,9 +419,9 @@ These are my calls, open to correction:
 
 ## 12. Rollout
 
-1. Harness, kind, Envoy Gateway, CoreDNS rewrite, umbrella chart generation and install, and the csi-s3 RWX driver.
-2. Seed CLI, workspace, create/config/volume, and a minimal journey without a build.
-3. Git push → build → Release, `ps`, and the Envoy HTTP assertion.
+1. Harness, kind, Envoy Gateway, cert-manager, CoreDNS rewrite, umbrella chart generation and install (including Quickwit), and the csi-s3 RWX driver.
+2. Seed CLI, workspace, create/config, and the Bound RWX volume without a build or mount.
+3. Git push → build → Release, mount `data` at `web=/data`, `ps`, and the Envoy HTTP assertion.
 4. Scale/destroy, extended full umbrella, upgrade.
 5. TLS and the failure path.
 6. CI pipeline, publication gating, evidence record, and design status.
