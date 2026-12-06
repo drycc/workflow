@@ -289,20 +289,11 @@ function install_gateway() {
     --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
     --wait $options
 
-  # GatewayClass + dataplane defaults (not shipped by any EG chart).
+  # Dataplane defaults (EnvoyProxy) must be created before the GatewayClass
+  # that references them: Envoy Gateway v1.10 does not re-evaluate
+  # parametersRef when the referenced EnvoyProxy appears later, so a
+  # GatewayClass created first can stay Accepted=False until re-applied.
   kubectl apply --server-side -f - <<EOF
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
-metadata:
-  name: eg
-spec:
-  controllerName: gateway.envoyproxy.io/gatewayclass-controller
-  parametersRef:
-    group: gateway.envoyproxy.io
-    kind: EnvoyProxy
-    name: eg
-    namespace: envoy-gateway-system
----
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
@@ -323,6 +314,18 @@ spec:
   telemetry:
     metrics:
       enableRequestResponseSizesStats: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: eg
+    namespace: envoy-gateway-system
 EOF
   echo -e "\\033[32m---> Gateway install completed!\\033[0m"
 }
@@ -433,6 +436,9 @@ and no cross-channel choreography.
 Static, per repository (no cluster required):
 
 - `workflow`: `bash -n install.sh install-cli.sh uninstall.sh`;
+  assert the `install_gateway` manifest creates `EnvoyProxy/eg` before
+  `GatewayClass/eg` (Envoy Gateway v1.10 does not re-evaluate
+  `parametersRef` when the referenced EnvoyProxy appears later);
   `helm template` the EG chart with the installer's values and assert
   `GatewayNamespace` mode, `crds.enabled=false`, and the image registry;
   render `gateway-crds-helm` with the installer's values and assert the
