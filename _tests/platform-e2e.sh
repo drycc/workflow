@@ -65,7 +65,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # Passport rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
-CORE_SCENARIOS=(install seed-cli create-config)
+CORE_SCENARIOS=(install seed-cli create-config git-push-build)
 EXTENDED_SCENARIOS=()
 E2E_CLI_APP=e2eapp
 
@@ -188,6 +188,49 @@ scenario_create_config() {
   printf '%s\n' "$volume_output" | grep -Eq '^Type:[[:space:]]*csi[[:space:]]*$' \
     || fail "drycc volumes info did not show the csi type for $app/data"
   log "app $app volume data recorded; app retained for the build and post-build mount"
+}
+
+# scenario_git_push_build: drive the central user journey through the real
+# Builder SSH endpoint. The streamed log is the primary build evidence; all
+# subsequent checks pin the resulting Job, Registry tag, CLI Release and Pod to
+# the exact commit pushed here. Mount the pre-created RWX volume only after the
+# first Release has supplied the web ptype.
+scenario_git_push_build() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  push_base_image
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  configure_git_remote
+  start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
+
+  local shortsha push_log="$E2E_TMP/git-push-build.log" status=0
+  shortsha=$(git -C "$E2E_TMP/app" rev-parse --short=8 HEAD) \
+    || fail "could not resolve the sample app commit"
+  GIT_SSH_COMMAND="ssh -i $E2E_TMP/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+    timeout 900 git -C "$E2E_TMP/app" push drycc HEAD:master \
+    > "$push_log" 2>&1 || status=$?
+  stop_port_forward
+  if [ "$status" -ne 0 ]; then
+    cat "$push_log" >&2 || true
+    dump_imagebuild_pod_logs "$app" "$shortsha"
+    fail "git push/build for $app commit $shortsha failed with exit $status"
+  fi
+  tail -n 20 "$push_log"
+  log "git push for $app commit $shortsha exited 0; build log captured in $push_log"
+
+  wait_build_and_release "$app" "$shortsha"
+
+  "$cli" volumes mount data web=/data -a "$app" \
+    || fail "drycc volumes mount data web=/data failed for $app after its first Release"
+  local volume_output
+  if ! volume_output=$("$cli" volumes info data -a "$app" 2>&1); then
+    printf '%s\n' "$volume_output" >&2
+    fail "drycc volumes info data failed for $app after the web mount"
+  fi
+  printf '%s\n' "$volume_output" > "$E2E_TMP/git-push-build-volume.txt"
+  printf '%s\n' "$volume_output" | grep -Eq "web[[:space:]]*=[[:space:]]*['\"]?/data" \
+    || fail "drycc volumes info data did not show web=/data for $app"
+  log "app $app volume data is mounted at web=/data"
 }
 
 # scenario_preflight: kind + Envoy Gateway smoke test. It creates the cluster

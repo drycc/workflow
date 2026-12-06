@@ -57,8 +57,8 @@
 #     (or applies) the s3-rwx StorageClass, binds and mounts a ReadWriteMany test
 #     claim, writes and reads a marker through GeeseFS, and waits for PV cleanup.
 #   - install_umbrella generates the runtime values, preloads every rendered
-#     image plus the filer image, and runs helm upgrade --install with --wait;
-#     E2E_PRELOAD=0 skips the preload.
+#     image plus the on-demand filer/imagebuilder images, and runs helm upgrade
+#     --install with --wait; E2E_PRELOAD=0 skips the preload.
 #   - platform_workloads_ready, platform_jobs_complete,
 #     platform_gateway_programmed, platform_passport_creds_ok,
 #     storageclass_s3_rwx_present and registry_requires_auth accept only a
@@ -1332,7 +1332,9 @@ install_umbrella_preloads_then_installs() {
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_controller_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_builder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_filer_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_imagebuilder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -qx 'registry.drycc.cc/drycc/filer:canary' "$tmp/images.txt" || return 1
+  grep -qx 'registry.drycc.cc/drycc/imagebuilder:canary' "$tmp/images.txt" || return 1
   # The resolution and release records are kept for the report.
   [ -f "$tmp/dependency-list.txt" ] || return 1
   [ -f "$tmp/helm-list.txt" ]
@@ -1589,14 +1591,14 @@ orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build)" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2131,6 +2133,383 @@ check "scenario_seed_cli acquires the CLI, seeds auth, and selects e2e01" \
   scenario_seed_cli_acquires_seeds_and_selects_workspace
 check "scenario_create_config drives the CLI and supports reuse" \
   scenario_create_config_drives_cli_and_is_reusable
+
+# ---------------------------------------------------------- git push and build
+
+start_tcp_port_forward_uses_tcp_probe_without_curl() {
+  local dir="$TEST_TMP/builder-forward"
+  mkdir -p "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/calls"
+EOF
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/calls"
+exit 99
+EOF
+  chmod +x "$dir/kubectl" "$dir/curl"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e"
+    mkdir -p "$E2E_TMP"
+    log() { :; }
+    tcp_port_open() { [ "$1" = 32222 ] && [ -s "$dir/calls" ]; }
+    start_tcp_port_forward drycc service/drycc-builder 32222 2222 || exit 1
+    stop_port_forward
+  ) || return 1
+  grep -qx 'kubectl -n drycc port-forward service/drycc-builder 32222:2222' "$dir/calls" || return 1
+  ! grep -q '^curl ' "$dir/calls"
+}
+
+push_base_image_uses_registry_credentials_without_logging_password() {
+  local dir="$TEST_TMP/push-base"
+  local tmp="$TEST_TMP/push-base-tmp"
+  mkdir -p "$dir" "$tmp"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  '-n drycc get secret registry-secret -o jsonpath={.data.username}') printf 'dW5pdC11c2Vy' ;;
+  '-n drycc get secret registry-secret -o jsonpath={.data.password}') printf 'dW5pdC1wYXNz' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$dir/calls"
+if [ "\$1" = login ]; then cat > /dev/null; fi
+EOF
+  chmod +x "$dir/kubectl" "$dir/podman"
+  local out status
+  out=$(
+    export PATH="$dir:$PATH" E2E_TMP="$tmp"
+    start_port_forward() { printf 'start %s\n' "$*" >> "$dir/calls"; }
+    stop_port_forward() { printf 'stop\n' >> "$dir/calls"; }
+    log() { :; }
+    push_base_image
+  ) 2>&1
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$dir/calls" || return 1
+  grep -qx 'podman pull docker.io/library/busybox:1.37' "$dir/calls" || return 1
+  grep -qx 'podman tag docker.io/library/busybox:1.37 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  grep -qx 'podman login --tls-verify=false --username unit-user --password-stdin 127.0.0.1:5001' "$dir/calls" || return 1
+  grep -qx 'podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  [ "$(tail -n 1 "$dir/calls")" = stop ] || return 1
+  case "$out" in *unit-pass*) return 1 ;; esac
+  ! grep -q 'unit-pass' "$dir/calls"
+}
+
+configure_git_remote_registers_key_and_prepares_container_app() {
+  local root="$TEST_TMP/git-remote-root"
+  local tmp="$TEST_TMP/git-remote-tmp"
+  local fakebin="$TEST_TMP/git-remote-bin"
+  mkdir -p "$root/_tests" "$tmp" "$fakebin"
+  cp -R "$SCRIPT_DIR/sample-app" "$root/_tests/sample-app"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+[ "$*" = "keys add e2e $E2E_TMP/id_ed25519.pub" ]
+EOF
+  cat > "$fakebin/ssh-keygen" << 'EOF'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -f ]; then key=$2; shift 2; else shift; fi
+done
+[ -n "$key" ] || exit 64
+printf 'fake-private-key\n' > "$key"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE2E e2e\n' > "$key.pub"
+EOF
+  chmod +x "$root/_tests/cli.sh" "$fakebin/ssh-keygen"
+  (
+    export PATH="$fakebin:$PATH" E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    export E2E_CLI_APP=e2eapp CALL_LOG="$tmp/calls"
+    log() { :; }
+    configure_git_remote || exit 1
+    [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2eapp.git ] || exit 1
+    [ "$(git -C "$tmp/app" rev-parse --abbrev-ref HEAD)" = master ] || exit 1
+    git -C "$tmp/app" diff --exit-code HEAD -- Dockerfile index.html > /dev/null || exit 1
+  ) || return 1
+  grep -qx "cli keys add e2e $tmp/id_ed25519.pub" "$tmp/calls" || return 1
+  cmp "$SCRIPT_DIR/sample-app/Dockerfile" "$tmp/app/Dockerfile" || return 1
+  grep -q 'drycc platform e2e e2eapp' "$tmp/app/index.html"
+}
+
+imagebuild_job_helpers_match_sha_and_require_completion() {
+  local dir="$TEST_TMP/imagebuild-job"
+  mkdir -p "$dir"
+  cat > "$dir/jobs.json" << 'EOF'
+{"items":[
+ {"metadata":{"name":"imagebuild-e2eapp-abc12345-deadbeef","labels":{"heritage":"drycc"}},
+  "status":{"conditions":[{"type":"Complete","status":"True"}]}},
+ {"metadata":{"name":"imagebuild-e2eapp-fffffff-cafebabe","labels":{"heritage":"drycc"}},
+  "status":{"conditions":[{"type":"Failed","status":"True"}]}}
+]}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+[ "\$*" = '-n drycc get jobs -l heritage=drycc -o json' ] || exit 64
+cat "$dir/jobs.json"
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH"
+    [ "$(imagebuild_job_name e2eapp abc12345)" = imagebuild-e2eapp-abc12345-deadbeef ] || exit 1
+    imagebuild_job_complete e2eapp abc12345 || exit 1
+  ) || return 1
+  python3 - "$dir/jobs.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["status"]["conditions"] = []
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if imagebuild_job_complete e2eapp abc12345; then exit 1; fi
+    if imagebuild_job_complete e2eapp 0000000; then exit 1; fi
+    exit 0
+  )
+}
+
+dump_imagebuild_pod_logs_never_exposes_job_environment() {
+  local dir="$TEST_TMP/imagebuild-logs"
+  mkdir -p "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/calls"
+case "\$*" in
+  '-n drycc get pods -l job-name=imagebuild-e2eapp-abc12345-deadbeef -o name')
+    printf 'pod/imagebuild-e2eapp-abc12345-deadbeef-nql4t\n'
+    ;;
+  *'logs pod/imagebuild-e2eapp-abc12345-deadbeef-nql4t'*) printf 'nested build error\n' ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH"
+    imagebuild_job_name() { printf 'imagebuild-e2eapp-abc12345-deadbeef\n'; }
+    dump_imagebuild_pod_logs e2eapp abc12345 > /dev/null 2>&1 || exit 1
+  ) || return 1
+  ! grep -q 'describe job' "$dir/calls" || return 1
+  grep -q 'logs pod/imagebuild-e2eapp-abc12345-deadbeef-nql4t --all-containers=true --prefix=true' "$dir/calls"
+}
+
+assert_registry_tag_checks_authenticated_repository_tag() {
+  local dir="$TEST_TMP/registry-tag"
+  local tmp="$TEST_TMP/registry-tag-tmp"
+  mkdir -p "$dir" "$tmp"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  '-n drycc get secret registry-secret -o jsonpath={.data.username}') printf 'dW5pdC11c2Vy' ;;
+  '-n drycc get secret registry-secret -o jsonpath={.data.password}') printf 'dW5pdC1wYXNz' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+if [ "\${FAKE_TAG_MISSING:-0}" = 1 ]; then
+  printf '{"name":"e2eapp/e2eapp","tags":["git-other"]}\n'
+else
+  printf '{"name":"e2eapp/e2eapp","tags":["git-abc12345"]}\n'
+fi
+EOF
+  chmod +x "$dir/kubectl" "$dir/curl"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$tmp"
+    start_port_forward() { printf 'start %s\n' "$*" >> "$tmp/calls"; }
+    stop_port_forward() { printf 'stop\n' >> "$tmp/calls"; }
+    log() { :; }
+    assert_registry_tag e2eapp abc12345 || exit 1
+    export FAKE_TAG_MISSING=1
+    if assert_registry_tag e2eapp abc12345; then exit 1; fi
+    exit 0
+  ) || return 1
+  grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$tmp/calls" || return 1
+  [ "$(grep -c '^stop$' "$tmp/calls")" -eq 2 ] || return 1
+  python3 - "$tmp/git-push-build-registry.json" << 'PY'
+import json
+import sys
+payload = json.load(open(sys.argv[1]))
+assert payload["name"] == "e2eapp/e2eapp"
+assert "git-abc12345" in payload["tags"]
+PY
+}
+
+app_release_ready_requires_available_deployment_and_ready_pod_image() {
+  local dir="$TEST_TMP/app-release"
+  mkdir -p "$dir"
+  cat > "$dir/deployment.json" << 'EOF'
+{"metadata":{"name":"e2eapp-web","generation":2},
+ "spec":{"replicas":1,"template":{"spec":{"containers":[
+   {"name":"web","image":"127.0.0.1:5555/e2eapp/e2eapp:git-abc12345"}]}}},
+ "status":{"observedGeneration":2,"updatedReplicas":1,"availableReplicas":1}}
+EOF
+  cat > "$dir/pods.json" << 'EOF'
+{"items":[{"metadata":{"name":"e2eapp-web-1"},
+ "spec":{"containers":[{"name":"web","image":"127.0.0.1:5555/e2eapp/e2eapp:git-abc12345"}]},
+ "status":{"conditions":[{"type":"Ready","status":"True"}]}}]}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+  '-n e2eapp get deployment e2eapp-web -o json') cat "$dir/deployment.json" ;;
+  '-n e2eapp get pods -o json') cat "$dir/pods.json" ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH"
+    app_release_ready e2eapp abc12345 || exit 1
+  ) || return 1
+  python3 - "$dir/pods.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["spec"]["containers"][0]["image"] = "127.0.0.1:5555/e2eapp/e2eapp:git-old"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if app_release_ready e2eapp abc12345; then exit 1; fi
+    exit 0
+  )
+}
+
+wait_build_and_release_asserts_cli_and_runtime_evidence() {
+  local root="$TEST_TMP/wait-release-root"
+  local tmp="$TEST_TMP/wait-release-tmp"
+  mkdir -p "$root/_tests" "$tmp"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'builds -a e2eapp')
+    printf '%s\n' 'App: e2eapp' 'Sha: abc12345' 'Image: 127.0.0.1:5555/e2eapp/e2eapp:git-abc12345'
+    ;;
+  'releases -a e2eapp') printf '%s\n' 'succeed v2 today e2e01 deployed abc1234' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  '-n e2eapp get deployment e2eapp-web -o json')
+    printf '%s\n' '{"spec":{"template":{"spec":{"containers":[{"image":"127.0.0.1:5555/e2eapp/e2eapp:git-abc12345"}]}}}}'
+    ;;
+  '-n e2eapp get pods -o json') printf '{"items":[]}\n' ;;
+  *) printf '{}\n' ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/kubectl"
+  (
+    export PATH="$root:$PATH" E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    export CALL_LOG="$tmp/calls"
+    log() { :; }
+    wait_for() { printf 'wait %s\n' "$2" >> "$CALL_LOG"; return 0; }
+    imagebuild_job_name() { printf 'imagebuild-e2eapp-abc12345-deadbeef\n'; }
+    dump_imagebuild_pod_logs() { return 1; }
+    assert_registry_tag() { printf 'registry %s\n' "$*" >> "$CALL_LOG"; }
+    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    wait_build_and_release e2eapp abc12345 || exit 1
+  ) || return 1
+  grep -qx 'wait imagebuild_job_complete' "$tmp/calls" || return 1
+  grep -qx 'registry e2eapp abc12345' "$tmp/calls" || return 1
+  grep -qx 'forward drycc service/drycc-controller-api 38080 80' "$tmp/calls" || return 1
+  grep -qx 'cli builds -a e2eapp' "$tmp/calls" || return 1
+  grep -qx 'cli releases -a e2eapp' "$tmp/calls" || return 1
+  grep -qx 'wait app_release_ready' "$tmp/calls" || return 1
+  grep -q 'Image: 127.0.0.1:5555/e2eapp/e2eapp:git-abc12345' "$tmp/git-push-build-builds.txt" || return 1
+  grep -q 'e2e01 deployed abc1234' "$tmp/git-push-build-releases.txt" || return 1
+  [ -f "$tmp/git-push-build-job.json" ] || return 1
+  [ -f "$tmp/git-push-build-deployment.json" ] || return 1
+  [ -f "$tmp/git-push-build-pods.json" ]
+}
+
+scenario_git_push_build_pushes_then_mounts_after_release() {
+  local root="$TEST_TMP/scenario-build"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'volumes mount data web=/data -a e2eapp') printf 'Mounting volume... done\n' ;;
+  'volumes info data -a e2eapp') printf 'Path:\nweb = "/data"\n' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/git" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *'rev-parse --short=8 HEAD') printf 'abc12345\n' ;;
+  *'push drycc HEAD:master')
+    printf 'git %s\n' "$*" >> "$CALL_LOG"
+    printf 'GIT_SSH_COMMAND=%s\n' "$GIT_SSH_COMMAND" >> "$CALL_LOG"
+    printf 'remote: build complete\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/timeout" << 'EOF'
+#!/usr/bin/env bash
+[ "$1" = 900 ] || exit 64
+shift
+"$@"
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/git" "$root/timeout"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=git-push-build CLUSTER=drycc-platform-e2e-test
+    export KUBECONFIG="$root/kubeconfig" CALL_LOG="$root/calls"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    configure_git_remote() { printf 'configure_git_remote\n' >> "$CALL_LOG"; }
+    start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
+    start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
+    stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
+    wait_build_and_release() { printf 'wait_build_and_release %s\n' "$*" >> "$CALL_LOG"; }
+    scenario_git_push_build || exit 1
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    push_base_image \
+    'http_forward drycc service/drycc-controller-api 38080 80' \
+    configure_git_remote \
+    'tcp_forward drycc service/drycc-builder 32222 2222' \
+    "git -C $root/e2e/app push drycc HEAD:master" \
+    "GIT_SSH_COMMAND=ssh -i $root/e2e/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+    stop_forward \
+    'wait_build_and_release e2eapp abc12345' \
+    'cli volumes mount data web=/data -a e2eapp' \
+    'cli volumes info data -a e2eapp')" ] || return 1
+  grep -q 'remote: build complete' "$root/e2e/git-push-build.log" || return 1
+  grep -q 'web = "/data"' "$root/e2e/git-push-build-volume.txt"
+}
+
+check "start_tcp_port_forward probes the Builder without curl" \
+  start_tcp_port_forward_uses_tcp_probe_without_curl
+check "push_base_image uses the in-cluster base without exposing its password" \
+  push_base_image_uses_registry_credentials_without_logging_password
+check "configure_git_remote registers SSH and commits the container sample" \
+  configure_git_remote_registers_key_and_prepares_container_app
+check "imagebuild Job helpers match the pushed sha and require Complete" \
+  imagebuild_job_helpers_match_sha_and_require_completion
+check "imagebuild diagnostics capture Pod logs without exposing Job environment" \
+  dump_imagebuild_pod_logs_never_exposes_job_environment
+check "assert_registry_tag requires the authenticated app image tag" \
+  assert_registry_tag_checks_authenticated_repository_tag
+check "app_release_ready requires Deployment availability and a Ready tagged Pod" \
+  app_release_ready_requires_available_deployment_and_ready_pod_image
+check "wait_build_and_release records build, release, Registry, and runtime evidence" \
+  wait_build_and_release_asserts_cli_and_runtime_evidence
+check "scenario_git_push_build mounts data only after the first Release" \
+  scenario_git_push_build_pushes_then_mounts_after_release
 
 # ------------------------------------------------------------------- summary
 

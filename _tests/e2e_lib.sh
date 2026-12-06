@@ -343,6 +343,7 @@ OBSERVABILITY_CHARTS="fluentbit grafana victoriametrics"
 # list also records the on-demand filer; busybox serves the DNS and RWX probes.
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-docker.io/library/busybox:1.37}
 FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
+IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.cc/drycc/imagebuilder:canary}
 
 # The ReadWriteMany StorageClass the Controller's csi volume type requests
 # (controller.appStorageClass in the values files). The upstream csi-s3 chart
@@ -469,10 +470,11 @@ preload_umbrella_images() {
     --values "$E2E_TMP/values.yaml" > "$E2E_TMP/umbrella-rendered.yaml" \
     || fail "helm template failed for the generated umbrella chart"
   local images
-  # The filer image is not a rendered image: field; the Controller starts a
-  # filer Deployment on demand for app volumes, so it must be on the node too.
+  # On-demand workload images are not rendered container image fields: the
+  # Controller starts a filer Deployment and the Builder starts imagebuilder
+  # Jobs. Preload both so those workloads never depend on node registry egress.
   images=$(umbrella_image_list "$E2E_TMP/umbrella-rendered.yaml")
-  images=$(printf '%s\n%s\n' "$images" "$FILER_IMAGE" | sed '/^$/d' | sort -u)
+  images=$(printf '%s\n%s\n%s\n' "$images" "$FILER_IMAGE" "$IMAGEBUILDER_IMAGE" | sed '/^$/d' | sort -u)
   printf '%s\n' "$images" > "$E2E_TMP/images.txt"
   log "umbrella renders $(grep -c '^kind:' "$E2E_TMP/umbrella-rendered.yaml") objects and $(printf '%s\n' "$images" | wc -l) images"
   if [ "${E2E_PRELOAD:-1}" = "0" ]; then
@@ -1072,6 +1074,8 @@ PORT_FORWARD_PID=
 
 start_port_forward() {
   local namespace=$1 target=$2 local_port=$3 remote_port=$4
+  # The harness tracks one forward at a time; never orphan the previous one.
+  stop_port_forward
   case "$target" in
     */*) ;;
     *) target="service/$target" ;;
@@ -1093,6 +1097,310 @@ stop_port_forward() {
     wait "$PORT_FORWARD_PID" 2> /dev/null || true
     PORT_FORWARD_PID=
   fi
+}
+
+# tcp_port_open <port>: a protocol-neutral readiness check for TCP Services.
+# In particular, the Builder speaks SSH and cannot be probed with curl.
+tcp_port_open() {
+  local port=$1
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") > /dev/null 2>&1
+}
+
+# start_tcp_port_forward <namespace> <target> <local-port> <remote-port>
+# Start the same single-owned forward as start_port_forward, but wait only for
+# a TCP connection so an SSH endpoint is never mistaken for HTTP.
+start_tcp_port_forward() {
+  local namespace=$1 target=$2 local_port=$3 remote_port=$4
+  case "$target" in
+    */*) ;;
+    *) target="service/$target" ;;
+  esac
+  stop_port_forward
+  log "port-forward $target $local_port:$remote_port in $namespace (TCP probe)"
+  kubectl -n "$namespace" port-forward "$target" \
+    "$local_port:$remote_port" > "$E2E_TMP/builder-port-forward.log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  if ! wait_for 60 tcp_port_open "$local_port"; then
+    cat "$E2E_TMP/builder-port-forward.log" >&2 || true
+    fail "TCP port-forward to $target did not open 127.0.0.1:$local_port within 60s"
+  fi
+}
+
+# ------------------------------------------------------- build/release helpers
+
+# push_base_image: make the sample app's tiny BusyBox base available through
+# the same in-cluster Registry address the privileged imagebuilder uses. The
+# Registry Service is headless, so forward its Deployment on a separate port.
+push_base_image() {
+  require_cmd base64 podman
+  start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5001 5000
+  local status=0
+  (
+    local username password
+    username=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
+      -o jsonpath='{.data.username}' | base64 --decode) &&
+      password=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
+        -o jsonpath='{.data.password}' | base64 --decode) &&
+      [ -n "$username" ] && [ -n "$password" ] &&
+      podman pull "$BUSYBOX_IMAGE" &&
+      podman tag "$BUSYBOX_IMAGE" 127.0.0.1:5001/e2e/base:latest &&
+      printf '%s' "$password" | podman login --tls-verify=false \
+        --username "$username" --password-stdin 127.0.0.1:5001 &&
+      podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest
+  ) || status=$?
+  stop_port_forward
+  [ "$status" -eq 0 ] || fail "could not push $BUSYBOX_IMAGE as the in-cluster e2e/base image"
+  log "pushed the sample base image to 127.0.0.1:5555/e2e/base:latest"
+}
+
+# configure_git_remote: register a fresh SSH key through the real CLI and
+# prepare a local container-mode source repository. The remote deliberately
+# bypasses CLI hostname discovery and uses the local Builder forward.
+configure_git_remote() {
+  require_cmd ssh-keygen git
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh"
+  local app=${E2E_CLI_APP:-e2eapp} app_dir="$E2E_TMP/app"
+  rm -f "$E2E_TMP/id_ed25519" "$E2E_TMP/id_ed25519.pub"
+  ssh-keygen -t ed25519 -N "" -f "$E2E_TMP/id_ed25519" > /dev/null \
+    || fail "could not generate the E2E Builder SSH key"
+  "$cli" keys add e2e "$E2E_TMP/id_ed25519.pub" \
+    || fail "drycc keys add could not register the E2E Builder SSH key"
+
+  rm -rf "$app_dir"
+  mkdir -p "$app_dir"
+  cp -R "$E2E_REPO_ROOT/_tests/sample-app/." "$app_dir/" \
+    || fail "could not copy the sample app into $app_dir"
+  git -C "$app_dir" init -b master > /dev/null \
+    || fail "could not initialize the sample app repository"
+  git -C "$app_dir" config user.name "Drycc E2E"
+  git -C "$app_dir" config user.email "$E2E_CLI_EMAIL"
+  git -C "$app_dir" add Dockerfile index.html
+  git -C "$app_dir" commit -m "Platform E2E sample app" > /dev/null \
+    || fail "could not commit the sample app"
+  git -C "$app_dir" remote add drycc "ssh://git@127.0.0.1:32222/$app.git" \
+    || fail "could not configure the direct Builder git remote"
+  log "registered the Builder SSH key and prepared $app_dir for $app"
+}
+
+# imagebuild_job_name <app> <shortsha>: print the new build's generated Job
+# name. The Builder owns the random suffix; the harness must not guess it.
+imagebuild_job_name() {
+  local app=$1 shortsha=$2
+  kubectl -n "$PLATFORM_NAMESPACE" get jobs -l heritage=drycc -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+app, shortsha = sys.argv[1], sys.argv[2]
+prefix = "imagebuild-%s-%s-" % (app, shortsha)
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for item in items:
+    if item.get("metadata", {}).get("name", "").startswith(prefix):
+        print(item["metadata"]["name"])
+        sys.exit(0)
+sys.exit(1)
+' "$app" "$shortsha"
+}
+
+# imagebuild_job_complete <app> <shortsha>: silent bounded-wait predicate.
+imagebuild_job_complete() {
+  local app=$1 shortsha=$2
+  kubectl -n "$PLATFORM_NAMESPACE" get jobs -l heritage=drycc -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+app, shortsha = sys.argv[1], sys.argv[2]
+prefix = "imagebuild-%s-%s-" % (app, shortsha)
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for item in items:
+    if not item.get("metadata", {}).get("name", "").startswith(prefix):
+        continue
+    conditions = item.get("status", {}).get("conditions", [])
+    if any(c.get("type") == "Complete" and c.get("status") == "True" for c in conditions):
+        sys.exit(0)
+sys.exit(1)
+' "$app" "$shortsha"
+}
+
+# dump_imagebuild_pod_logs: preserve the exact nested-build error, not only
+# the Builder's generic non-zero git push result.
+dump_imagebuild_pod_logs() {
+  local app=$1 shortsha=$2 job pods pod
+  job=$(imagebuild_job_name "$app" "$shortsha" 2> /dev/null) || {
+    warn "no imagebuilder Job found for $app commit $shortsha"
+    return 0
+  }
+  # Do not describe the Job: its pod template contains registry and storage
+  # credentials. The streamed pod log carries the actionable build error.
+  pods=$(kubectl -n "$PLATFORM_NAMESPACE" get pods -l "job-name=$job" -o name 2> /dev/null) || true
+  while IFS= read -r pod; do
+    [ -n "$pod" ] || continue
+    kubectl -n "$PLATFORM_NAMESPACE" logs "$pod" --all-containers=true --prefix=true >&2 || true
+  done <<< "$pods"
+}
+
+# assert_registry_tag <app> <shortsha>: query the authenticated v2 API for the
+# actual repository/tag. Keep only non-secret tag JSON as run evidence.
+assert_registry_tag() {
+  local app=$1 shortsha=$2 status=0
+  local response="$E2E_TMP/registry-tags-response.json"
+  start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5001 5000
+  (
+    local username password
+    username=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
+      -o jsonpath='{.data.username}' | base64 --decode) &&
+      password=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
+        -o jsonpath='{.data.password}' | base64 --decode) &&
+      [ -n "$username" ] && [ -n "$password" ] &&
+      curl -fsS --max-time 30 --user "$username:$password" \
+        "http://127.0.0.1:5001/v2/$app/$app/tags/list" > "$response"
+  ) || status=$?
+  if [ "$status" -eq 0 ]; then
+    python3 - "$response" "$app" "$shortsha" << 'PY' > /dev/null || status=$?
+import json
+import sys
+
+path, app, shortsha = sys.argv[1:]
+payload = json.load(open(path))
+if payload.get("name") != "%s/%s" % (app, app):
+    sys.exit(1)
+if "git-%s" % shortsha not in payload.get("tags", []):
+    sys.exit(1)
+PY
+  fi
+  stop_port_forward
+  if [ "$status" -ne 0 ]; then
+    warn "Registry repository $app/$app did not expose tag git-$shortsha"
+    return 1
+  fi
+  cp "$response" "$E2E_TMP/git-push-build-registry.json"
+  log "Registry repository $app/$app contains tag git-$shortsha"
+}
+
+# app_release_ready <app> <shortsha>: require both the web Deployment and a
+# Ready Pod to carry the newly built image, not an older ReplicaSet's Pod.
+app_release_ready() {
+  local app=$1 shortsha=$2
+  kubectl -n "$app" get deployment "$app-web" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+shortsha = sys.argv[1]
+try:
+    deploy = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+spec = deploy.get("spec", {})
+status = deploy.get("status", {})
+desired = spec.get("replicas", 1)
+if status.get("observedGeneration", 0) < deploy.get("metadata", {}).get("generation", 0):
+    sys.exit(1)
+if status.get("updatedReplicas", 0) < desired or status.get("availableReplicas", 0) < desired:
+    sys.exit(1)
+containers = spec.get("template", {}).get("spec", {}).get("containers", [])
+if not any("git-%s" % shortsha in c.get("image", "") for c in containers):
+    sys.exit(1)
+' "$shortsha" || return 1
+  kubectl -n "$app" get pods -o json 2> /dev/null | python3 -c '
+import json
+import sys
+
+shortsha = sys.argv[1]
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for pod in items:
+    if pod.get("metadata", {}).get("deletionTimestamp"):
+        continue
+    conditions = pod.get("status", {}).get("conditions", [])
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions):
+        continue
+    for container in pod.get("spec", {}).get("containers", []):
+        if "git-%s" % shortsha in container.get("image", ""):
+            sys.exit(0)
+sys.exit(1)
+' "$shortsha"
+}
+
+# wait_build_and_release <app> <shortsha>: prove the builder Job, Registry,
+# Controller build/release records, and runtime rollout all refer to this push.
+wait_build_and_release() {
+  local app=$1 shortsha=$2
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh"
+  if ! wait_for 900 imagebuild_job_complete "$app" "$shortsha"; then
+    dump_imagebuild_pod_logs "$app" "$shortsha"
+    fail "imagebuilder Job for $app commit $shortsha did not Complete within 900s"
+  fi
+  local job
+  job=$(imagebuild_job_name "$app" "$shortsha") \
+    || fail "could not identify the completed imagebuilder Job for $app commit $shortsha"
+  kubectl -n "$PLATFORM_NAMESPACE" get job "$job" -o json \
+    > "$E2E_TMP/git-push-build-job.json" \
+    || fail "could not record imagebuilder Job $job"
+  log "imagebuilder Job $job completed for git-$shortsha"
+
+  assert_registry_tag "$app" "$shortsha" \
+    || fail "the built image was not present in the Registry"
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+
+  local builds_output releases_output
+  if ! builds_output=$("$cli" builds -a "$app" 2>&1); then
+    printf '%s\n' "$builds_output" >&2
+    fail "drycc builds failed for $app after git push"
+  fi
+  printf '%s\n' "$builds_output" > "$E2E_TMP/git-push-build-builds.txt"
+  printf '%s\n' "$builds_output" | grep -F -- \
+    "127.0.0.1:5555/$app/$app:git-$shortsha" > /dev/null \
+    || fail "drycc builds did not show image 127.0.0.1:5555/$app/$app:git-$shortsha"
+  log "CLI build image: 127.0.0.1:5555/$app/$app:git-$shortsha"
+
+  if ! releases_output=$("$cli" releases -a "$app" 2>&1); then
+    printf '%s\n' "$releases_output" >&2
+    fail "drycc releases failed for $app after git push"
+  fi
+  printf '%s\n' "$releases_output" > "$E2E_TMP/git-push-build-releases.txt"
+  # Builder uses eight SHA characters for jobs/images; Controller's release
+  # summary intentionally prints the first seven.
+  local release_sha=${shortsha:0:7}
+  printf '%s\n' "$releases_output" | grep -Eq "deployed[[:space:]]+$release_sha([[:space:]]|$)" \
+    || fail "drycc releases did not show the deployment of commit $release_sha"
+  log "CLI release deployed commit $release_sha for build git-$shortsha"
+
+  if ! wait_for 600 app_release_ready "$app" "$shortsha"; then
+    kubectl -n "$app" describe deployment "$app-web" >&2 || true
+    kubectl -n "$app" get pods -o wide >&2 || true
+    fail "Deployment/$app-web and a Ready Pod with git-$shortsha were not available within 600s"
+  fi
+  kubectl -n "$app" get deployment "$app-web" -o json \
+    > "$E2E_TMP/git-push-build-deployment.json" \
+    || fail "could not record Deployment/$app-web"
+  kubectl -n "$app" get pods -o json > "$E2E_TMP/git-push-build-pods.json" \
+    || fail "could not record the $app web Pods"
+  local deployment_image
+  deployment_image=$(python3 - "$E2E_TMP/git-push-build-deployment.json" "$shortsha" << 'PY'
+import json
+import sys
+
+path, shortsha = sys.argv[1:]
+deploy = json.load(open(path))
+for container in deploy["spec"]["template"]["spec"]["containers"]:
+    image = container.get("image", "")
+    if "git-%s" % shortsha in image:
+        print(image)
+        break
+PY
+  ) || fail "could not read the $app web Deployment image"
+  [ -n "$deployment_image" ] || fail "Deployment/$app-web has no image for git-$shortsha"
+  log "Deployment/$app-web is Ready with image $deployment_image"
 }
 
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
