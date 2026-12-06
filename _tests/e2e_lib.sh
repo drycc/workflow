@@ -11,6 +11,10 @@ if [ -z "${E2E_TMP:-}" ]; then
 fi
 mkdir -p "$E2E_TMP/bin"
 
+# Repository root derived from this file's location, so the library never
+# depends on the caller exporting REPO_ROOT (the unit tests source it too).
+E2E_REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
 log() { printf '\033[32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARN: %s\033[0m\n' "$*" >&2; }
 # die: report and stop without collecting diagnostics (used when there is no
@@ -155,6 +159,10 @@ install_envoy_gateway() {
 
 install_gateway_class() {
   log "apply EnvoyProxy/eg and GatewayClass/eg (ClusterIP data-plane Service)"
+  # Every Gateway that uses this class (the platform Gateway and the
+  # Controller-created per-app Gateways) gets its own data-plane Deployment in
+  # its namespace. Preload the data-plane image so none needs node egress.
+  kind_load_image "$EG_ENVOY_IMAGE"
   # No MetalLB in kind: the data-plane Service is ClusterIP and the suite
   # reaches it through port-forward. EnvoyProxy is applied BEFORE the
   # GatewayClass: EG v1.10 evaluates parametersRef only on GatewayClass
@@ -272,23 +280,570 @@ sys.exit(1)
 '
 }
 
+# -------------------------------------------------- platform install helpers
+
+# Test domain the umbrella is installed with. It must match
+# global.platformDomain in _tests/values-core.yaml and values-extended.yaml
+# (the unit tests assert the files stay in sync); nothing outside the cluster
+# resolves it.
+PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-example.test}
+
+# Component charts come from the publish pipeline's testing channel, exactly
+# as install.sh resolves them. DRYCC_CHARTS_URL points at a mirror when
+# registry.drycc.cc is unreachable.
+DRYCC_CHARTS_URL=${DRYCC_CHARTS_URL:-oci://registry.drycc.cc/drycc/charts-testing}
+
+# Core drops the observability charts from the generated umbrella: their
+# Chart.yaml dependency entries AND any downloaded .tgz, because Helm renders
+# every chart present in charts/ whether or not Chart.yaml lists it.
+OBSERVABILITY_CHARTS="fluentbit grafana quickwit victoriametrics"
+
+# Images the harness installs outside the umbrella charts. Recorded in the
+# run's images.txt and preloaded into kind like the umbrella images.
+NFS_SERVER_IMAGE=${NFS_SERVER_IMAGE:-docker.io/itsthenetwork/nfs-server-alpine:12}
+FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
+
+# The ReadWriteMany StorageClass the Controller's csi volume type requests
+# (controller.appStorageClass in the values files). The real CSI driver
+# (csi-driver-nfs, installed from its upstream chart in kube-system) serves it,
+# backed by the NFS server fixture.
+RWX_STORAGE_CLASS=nfs-rwx
+CSI_NFS_CHART_VERSION=${CSI_NFS_CHART_VERSION:-4.13.6}
+CSI_NFS_REPO_NAME=csi-driver-nfs
+CSI_NFS_REPO_URL=${CSI_NFS_REPO_URL:-https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts}
+CSI_NFS_RELEASE=csi-driver-nfs
+CSI_NFS_NAMESPACE=kube-system
+CSI_NFS_PROVISIONER=nfs.csi.k8s.io
+
+# Throwaway pod that proves the Passport name resolves from inside the
+# cluster. It runs the preloaded NFS server image (Alpine busybox nslookup)
+# because the umbrella is not installed yet when the rewrite is added.
+DNS_PROBE_POD=drycc-platform-e2e-dns-probe
+
+# strip_observability_dependencies <Chart.yaml>: print the manifest without
+# the observability dependency entries. Pure (stdout only) so the unit tests
+# can pin the generated core chart's dependency set.
+strip_observability_dependencies() {
+  awk -v names="$OBSERVABILITY_CHARTS" '
+    BEGIN { n = split(names, list, " "); for (i = 1; i <= n; i++) drop[list[i]] = 1 }
+    /^- name: / { dropping = ($3 in drop); if (!dropping) print; next }
+    dropping && /^[[:space:]]/ { next }
+    { dropping = 0; print }
+  ' "$1"
+}
+
+# umbrella_image_list <rendered-manifest>: unique container images referenced
+# by a helm template render, one per line, sorted.
+umbrella_image_list() {
+  grep -E '^[[:space:]]+image:[[:space:]]*[^[:space:]]' "$1" \
+    | sed -E 's/^[[:space:]]*image:[[:space:]]*//' \
+    | tr -d "\"'" \
+    | sed -E 's/[[:space:]]+$//' \
+    | sort -u
+}
+
+# generate_umbrella: build the installable chart under $E2E_TMP/umbrella from
+# the working tree, exactly as the publish pipeline does: substitute the OCI
+# chart repository, drop the observability dependencies for core, and resolve
+# the wildcard dependency versions with helm.
+generate_umbrella() {
+  local dst="$E2E_TMP/umbrella"
+  log "generate umbrella chart from charts/workflow (profile $PROFILE, charts $DRYCC_CHARTS_URL)"
+  rm -rf "$dst"
+  mkdir -p "$dst"
+  cp -R "$E2E_REPO_ROOT/charts/workflow/." "$dst/"
+  sed -i "s#{{repository}}#$DRYCC_CHARTS_URL#g" "$dst/Chart.yaml"
+  if grep -q '{{repository}}' "$dst/Chart.yaml"; then
+    fail "charts/workflow/Chart.yaml still carries the {{repository}} placeholder after substitution"
+  fi
+  if [ "$PROFILE" = "core" ]; then
+    strip_observability_dependencies "$dst/Chart.yaml" > "$dst/Chart.yaml.tmp"
+    mv "$dst/Chart.yaml.tmp" "$dst/Chart.yaml"
+  fi
+  # A charts/ directory left over from an earlier generation would make Helm
+  # render charts this profile excludes.
+  rm -rf "$dst/charts"
+  if ! helm dependency update "$dst" > "$E2E_TMP/dependency-update.log" 2>&1; then
+    cat "$E2E_TMP/dependency-update.log" >&2
+    fail "helm dependency update failed for the generated umbrella chart"
+  fi
+  local chart
+  if [ "$PROFILE" = "core" ]; then
+    for chart in $OBSERVABILITY_CHARTS; do
+      rm -f "$dst/charts/$chart"-*.tgz
+      if grep -qx -- "- name: $chart" "$dst/Chart.yaml"; then
+        fail "the generated core Chart.yaml still lists $chart"
+      fi
+    done
+  fi
+  # Record what the wildcard versions resolved to; dependency drift is a
+  # known risk, so every run reports the exact chart versions it installed.
+  helm dependency list "$dst" > "$E2E_TMP/dependency-list.txt" 2>&1 || true
+  (cd "$dst/charts" && ls -1 ./*.tgz 2> /dev/null) | sed 's#^\./##' \
+    > "$E2E_TMP/resolved-charts.txt" || true
+  log "resolved charts: $(tr '\n' ' ' < "$E2E_TMP/resolved-charts.txt")"
+}
+
+# generate_install_values: write $E2E_TMP/values.yaml from the tracked profile
+# values, replacing the empty adminPassword placeholder with a runtime
+# password. No real credential is ever committed; E2E_PASSPORT_ADMIN_PASSWORD
+# makes it explicit (and reusable) across runs.
+generate_install_values() {
+  local src="$E2E_REPO_ROOT/_tests/values-$PROFILE.yaml"
+  local admin_password=${E2E_PASSPORT_ADMIN_PASSWORD:-}
+  [ -f "$src" ] || fail "missing values file: $src"
+  if [ -z "$admin_password" ]; then
+    admin_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))') \
+      || fail "could not generate the Passport admin password"
+  fi
+  python3 - "$src" "$E2E_TMP/values.yaml" "$admin_password" << 'PY' \
+    || fail "could not inject the runtime Passport admin password into $src"
+import sys
+
+src, dst, password = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(src).read().splitlines(True)
+out, replaced = [], 0
+for line in lines:
+    if line.rstrip("\n") == '  adminPassword: ""':
+        out.append('  adminPassword: "%s"\n' % password.replace("\\", "\\\\").replace('"', '\\"'))
+        replaced += 1
+    else:
+        out.append(line)
+if replaced != 1:
+    sys.exit("expected exactly one adminPassword placeholder, found %d" % replaced)
+open(dst, "w").writelines(out)
+PY
+  chmod 600 "$E2E_TMP/values.yaml"
+  log "generated install values for profile $PROFILE"
+}
+
+# preload_umbrella_images: render the umbrella and load every image it
+# references into kind, so no pod depends on node registry egress. E2E_PRELOAD=0
+# skips the load (the node then needs registry.drycc.cc/docker.io egress).
+preload_umbrella_images() {
+  helm template drycc "$E2E_TMP/umbrella" -n "$PLATFORM_NAMESPACE" \
+    --values "$E2E_TMP/values.yaml" > "$E2E_TMP/umbrella-rendered.yaml" \
+    || fail "helm template failed for the generated umbrella chart"
+  local images
+  # The filer image is not a rendered image: field; the Controller starts a
+  # filer Deployment on demand for app volumes, so it must be on the node too.
+  images=$(umbrella_image_list "$E2E_TMP/umbrella-rendered.yaml")
+  images=$(printf '%s\n%s\n' "$images" "$FILER_IMAGE" | sed '/^$/d' | sort -u)
+  printf '%s\n' "$images" > "$E2E_TMP/images.txt"
+  log "umbrella renders $(grep -c '^kind:' "$E2E_TMP/umbrella-rendered.yaml") objects and $(printf '%s\n' "$images" | wc -l) images"
+  if [ "${E2E_PRELOAD:-1}" = "0" ]; then
+    warn "E2E_PRELOAD=0: not preloading images; the kind node needs registry egress"
+    return 0
+  fi
+  local image
+  while IFS= read -r image; do
+    [ -n "$image" ] || continue
+    kind_load_image "$image"
+  done <<< "$images"
+}
+
+# install_umbrella: install the generated chart into the fixed platform
+# namespace with the runtime values and a long --wait (Patroni and RustFS take
+# minutes to form on one node).
+install_umbrella() {
+  generate_install_values
+  preload_umbrella_images
+  # Record the wildcard dependency versions the chart resolved to: umbrella
+  # drift is a known risk, so every run reports them.
+  helm dependency list "$E2E_TMP/umbrella" > "$E2E_TMP/dependency-list.txt" 2>&1 || true
+  log "helm upgrade --install drycc $E2E_TMP/umbrella -n $PLATFORM_NAMESPACE --wait --timeout 30m"
+  local start=$SECONDS
+  helm upgrade --install drycc "$E2E_TMP/umbrella" \
+    -n "$PLATFORM_NAMESPACE" --create-namespace \
+    --values "$E2E_TMP/values.yaml" \
+    --wait --timeout 30m \
+    || fail "helm upgrade --install of the umbrella chart failed"
+  log "umbrella install took $((SECONDS - start))s"
+  helm list -n "$PLATFORM_NAMESPACE" > "$E2E_TMP/helm-list.txt" 2>&1 || true
+  cat "$E2E_TMP/helm-list.txt"
+}
+
+# ensure_rwx_storage_class: the chart's storageClass.create path must have
+# produced the class; if it did not (a chart values rename, a mirror chart),
+# apply the same StorageClass directly instead of silently losing the RWX
+# path. The provisioner is immutable, so a wrong class is deleted first.
+ensure_rwx_storage_class() {
+  if [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
+    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_NFS_PROVISIONER" ]; then
+    return 0
+  fi
+  warn "the csi-driver-nfs chart did not create StorageClass/$RWX_STORAGE_CLASS; applying it directly"
+  kubectl delete storageclass "$RWX_STORAGE_CLASS" --ignore-not-found > /dev/null
+  kubectl apply -f - << EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: $RWX_STORAGE_CLASS
+provisioner: $CSI_NFS_PROVISIONER
+parameters:
+  server: nfs-server.$PLATFORM_NAMESPACE.svc
+  share: /nfsshare
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+EOF
+  [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
+    -o jsonpath='{.provisioner}' 2> /dev/null)" = "$CSI_NFS_PROVISIONER" ] \
+    || fail "StorageClass/$RWX_STORAGE_CLASS does not use the $CSI_NFS_PROVISIONER provisioner"
+}
+
+# install_csi_nfs_driver: install the upstream csi-driver-nfs chart, preloading
+# its images first. The node DaemonSet mounts the NFS export on the kind node
+# and the controller provisions ReadWriteMany claims for the nfs-rwx class.
+install_csi_nfs_driver() {
+  log "install csi-driver-nfs $CSI_NFS_CHART_VERSION in $CSI_NFS_NAMESPACE (StorageClass/$RWX_STORAGE_CLASS)"
+  helm repo add "$CSI_NFS_REPO_NAME" "$CSI_NFS_REPO_URL" --force-update > /dev/null \
+    || fail "could not add the $CSI_NFS_REPO_NAME Helm repository"
+  helm repo update "$CSI_NFS_REPO_NAME" > /dev/null \
+    || fail "could not update the $CSI_NFS_REPO_NAME Helm repository"
+  # Render once: it lists the driver images to preload and proves the chart
+  # actually emits the StorageClass (logged, the direct apply is the fallback).
+  helm template "$CSI_NFS_RELEASE" "$CSI_NFS_REPO_NAME/csi-driver-nfs" \
+    --version "$CSI_NFS_CHART_VERSION" -n "$CSI_NFS_NAMESPACE" \
+    --values "$E2E_REPO_ROOT/_tests/csi-driver-nfs.yaml" \
+    > "$E2E_TMP/csi-driver-nfs-rendered.yaml" \
+    || fail "helm template failed for csi-driver-nfs $CSI_NFS_CHART_VERSION"
+  local images image
+  images=$(umbrella_image_list "$E2E_TMP/csi-driver-nfs-rendered.yaml")
+  printf '%s\n' "$images" > "$E2E_TMP/csi-driver-nfs-images.txt"
+  log "csi-driver-nfs images: $(printf '%s\n' "$images" | tr '\n' ' ')"
+  if [ "${E2E_PRELOAD:-1}" = "0" ]; then
+    warn "E2E_PRELOAD=0: not preloading the csi-driver-nfs images"
+  else
+    while IFS= read -r image; do
+      [ -n "$image" ] || continue
+      kind_load_image "$image"
+    done <<< "$images"
+  fi
+  helm upgrade --install "$CSI_NFS_RELEASE" "$CSI_NFS_REPO_NAME/csi-driver-nfs" \
+    --version "$CSI_NFS_CHART_VERSION" -n "$CSI_NFS_NAMESPACE" \
+    --values "$E2E_REPO_ROOT/_tests/csi-driver-nfs.yaml" \
+    --wait --timeout 300s \
+    || fail "csi-driver-nfs $CSI_NFS_CHART_VERSION install failed"
+  kubectl -n "$CSI_NFS_NAMESPACE" rollout status deployment/csi-nfs-controller --timeout=300s \
+    || fail "csi-nfs-controller did not become Ready within 300s"
+  kubectl -n "$CSI_NFS_NAMESPACE" rollout status daemonset/csi-nfs-node --timeout=300s \
+    || fail "csi-nfs-node did not become Ready within 300s"
+  ensure_rwx_storage_class
+  log "csi-driver-nfs controller and node plugin are Ready; StorageClass/$RWX_STORAGE_CLASS provisioner is $CSI_NFS_PROVISIONER"
+}
+
+# install_rwx_storage: install the NFS server fixture and csi-driver-nfs, then
+# prove a ReadWriteMany claim binds and its PV is cleaned up again. Idempotent:
+# re-running on a reused cluster re-applies the fixture and upgrades the chart.
+install_rwx_storage() {
+  log "install NFS server fixture in $PLATFORM_NAMESPACE"
+  kind_load_image "$NFS_SERVER_IMAGE"
+  kubectl create namespace "$PLATFORM_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+  kubectl apply -f "$E2E_REPO_ROOT/_tests/nfs.yaml" \
+    || fail "could not apply _tests/nfs.yaml"
+  kubectl -n "$PLATFORM_NAMESPACE" rollout status deployment/nfs-server --timeout=180s \
+    || fail "the NFS server did not become Ready within 180s"
+
+  install_csi_nfs_driver
+
+  local pvc=drycc-platform-e2e-rwx-probe pv
+  kubectl delete pvc "$pvc" -n "$PLATFORM_NAMESPACE" --ignore-not-found --wait=true \
+    > /dev/null 2>&1
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: $pvc
+  namespace: $PLATFORM_NAMESPACE
+spec:
+  accessModes:
+  - ReadWriteMany
+  storageClassName: $RWX_STORAGE_CLASS
+  resources:
+    requests:
+      storage: 1Mi
+EOF
+  wait_for 180 pvc_phase_bound "$PLATFORM_NAMESPACE" "$pvc" \
+    || fail "the ReadWriteMany test claim did not bind to $RWX_STORAGE_CLASS within 180s"
+  pv=$(kubectl -n "$PLATFORM_NAMESPACE" get pvc "$pvc" -o jsonpath='{.spec.volumeName}')
+  log "ReadWriteMany test claim bound to PV ${pv:-unknown}"
+  kubectl -n "$PLATFORM_NAMESPACE" delete pvc "$pvc" --wait=true --timeout=180s > /dev/null \
+    || fail "could not delete the ReadWriteMany test claim"
+  if [ -n "$pv" ]; then
+    wait_for 180 persistentvolume_gone "$pv" \
+      || fail "the CSI driver did not clean up PV $pv after the claim was deleted"
+    log "CSI driver cleaned up PV $pv"
+  fi
+}
+
+# add_passport_dns: rewrite drycc-passport.<platformDomain> to the in-cluster
+# Service in the CoreDNS Corefile, restart CoreDNS, and prove the name resolves
+# from a pod. The umbrella wires the Controller and Builder to the public name,
+# which has no DNS on kind; this keeps the production wiring instead of
+# overriding the service URLs.
+add_passport_dns() {
+  local fqdn="drycc-passport.$PLATFORM_DOMAIN"
+  local rewrite="rewrite name exact $fqdn drycc-passport.$PLATFORM_NAMESPACE.svc.cluster.local"
+  local state
+  log "add the CoreDNS rewrite for $fqdn"
+  kubectl -n kube-system get configmap coredns -o json > "$E2E_TMP/coredns.json" \
+    || fail "could not read the CoreDNS ConfigMap"
+  state=$(python3 - "$E2E_TMP/coredns.json" "$rewrite" << 'PY'
+import json
+import sys
+
+path, rewrite = sys.argv[1], sys.argv[2]
+with open(path) as handle:
+    config = json.load(handle)
+corefile = config["data"]["Corefile"]
+lines = corefile.splitlines()
+if any(line.strip() == rewrite for line in lines):
+    print("present")
+    sys.exit(0)
+out, inserted = [], False
+for line in lines:
+    if not inserted and line.split() and line.split()[0] == "kubernetes":
+        indent = line[: len(line) - len(line.lstrip())]
+        out.append(indent + rewrite)
+        inserted = True
+    out.append(line)
+if not inserted:
+    sys.exit("Corefile has no kubernetes plugin line")
+config["data"]["Corefile"] = "\n".join(out) + "\n"
+config.pop("status", None)
+config.get("metadata", {}).pop("managedFields", None)
+with open(path, "w") as handle:
+    json.dump(config, handle)
+print("changed")
+PY
+  ) || fail "could not insert the CoreDNS rewrite (no kubernetes plugin line?)"
+  if [ "$state" = "changed" ]; then
+    kubectl apply -f "$E2E_TMP/coredns.json" > /dev/null \
+      || fail "could not apply the CoreDNS ConfigMap rewrite"
+    kubectl -n kube-system rollout restart deployment/coredns > /dev/null \
+      || fail "could not restart CoreDNS"
+    log "CoreDNS rewrite added; restarting CoreDNS"
+  else
+    log "CoreDNS rewrite already present"
+  fi
+  kubectl -n kube-system rollout status deployment/coredns --timeout=180s \
+    || fail "CoreDNS did not roll out after the rewrite"
+  # The rewrite target is the Passport Service the umbrella creates; before the
+  # umbrella install there is nothing to resolve, so the probe runs from
+  # scenario_install once the Service exists.
+  if kubectl -n "$PLATFORM_NAMESPACE" get service drycc-passport > /dev/null 2>&1; then
+    assert_passport_name_resolves
+  else
+    log "drycc-passport Service does not exist yet; $fqdn is asserted after the umbrella install"
+  fi
+}
+
+# probe_pod_phase: phase of the DNS probe pod ("" when it does not exist).
+probe_pod_phase() {
+  kubectl -n "$PLATFORM_NAMESPACE" get pod "$DNS_PROBE_POD" \
+    -o jsonpath='{.status.phase}' 2> /dev/null
+}
+
+# probe_pod_finished: the probe either resolved (Succeeded) or failed.
+probe_pod_finished() {
+  local phase
+  phase=$(probe_pod_phase)
+  [ "$phase" = "Succeeded" ] || [ "$phase" = "Failed" ]
+}
+
+# assert_passport_name_resolves: run nslookup for the Passport name in a
+# throwaway pod. Busybox nslookup exits non-zero when the name does not
+# resolve, so the pod phase is the assertion.
+assert_passport_name_resolves() {
+  local fqdn="drycc-passport.$PLATFORM_DOMAIN"
+  log "assert $fqdn resolves from a pod"
+  kubectl -n "$PLATFORM_NAMESPACE" delete pod "$DNS_PROBE_POD" \
+    --ignore-not-found --wait=true > /dev/null 2>&1
+  kubectl -n "$PLATFORM_NAMESPACE" run "$DNS_PROBE_POD" \
+    --image="$NFS_SERVER_IMAGE" --restart=Never --command -- nslookup "$fqdn" > /dev/null \
+    || fail "could not create the DNS probe pod"
+  if ! wait_for 120 probe_pod_finished; then
+    kubectl -n "$PLATFORM_NAMESPACE" describe pod "$DNS_PROBE_POD" >&2 || true
+    fail "$fqdn did not resolve from a pod within 120s"
+  fi
+  if [ "$(probe_pod_phase)" != "Succeeded" ]; then
+    kubectl -n "$PLATFORM_NAMESPACE" logs "$DNS_PROBE_POD" >&2 || true
+    kubectl -n "$PLATFORM_NAMESPACE" delete pod "$DNS_PROBE_POD" \
+      --ignore-not-found --wait=true > /dev/null 2>&1
+    fail "$fqdn did not resolve from a pod"
+  fi
+  kubectl -n "$PLATFORM_NAMESPACE" logs "$DNS_PROBE_POD" | tail -n 3
+  kubectl -n "$PLATFORM_NAMESPACE" delete pod "$DNS_PROBE_POD" \
+    --ignore-not-found --wait=true > /dev/null 2>&1
+  log "$fqdn resolves from a pod"
+}
+
+# assert_passport_name_resolves_in_controller: the Controller pod resolves the
+# Passport name with its own resolver (libc via getent, the same path the
+# Controller's HTTP client takes). The venv python needs an explicit
+# LD_LIBRARY_PATH, so getent is the dependency-free probe.
+assert_passport_name_resolves_in_controller() {
+  local fqdn="drycc-passport.$PLATFORM_DOMAIN" address
+  address=$(kubectl -n "$PLATFORM_NAMESPACE" exec deployment/drycc-controller-api -- \
+    getent hosts "$fqdn" 2> /dev/null | awk 'NR == 1 { print $1 }')
+  [ -n "$address" ] || fail "$fqdn did not resolve from the Controller pod"
+  log "$fqdn resolves to $address inside the Controller"
+}
+
+# ----------------------------------------------- platform status assertions
+
+# platform_workloads_ready: every Deployment/StatefulSet in the platform
+# namespace has all desired replicas available/ready. Silent poll step.
+platform_workloads_ready() {
+  kubectl -n "$PLATFORM_NAMESPACE" get deployment,statefulset -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+if not items:
+    sys.exit(1)
+for item in items:
+    kind = item.get("kind")
+    spec = item.get("spec", {})
+    status = item.get("status", {})
+    desired = spec.get("replicas", 1)
+    if kind == "Deployment":
+        if status.get("availableReplicas", 0) < desired:
+            sys.exit(1)
+        if status.get("updatedReplicas", 0) < desired:
+            sys.exit(1)
+    elif kind == "StatefulSet":
+        if status.get("readyReplicas", 0) < desired:
+            sys.exit(1)
+        if status.get("currentRevision") != status.get("updateRevision"):
+            sys.exit(1)
+'
+}
+
+# platform_jobs_complete: the Controller and Passport upgrade Jobs (one per
+# release revision) are Complete. CronJob-spawned Jobs are ignored: one may be
+# mid-flight on an hour boundary.
+platform_jobs_complete() {
+  kubectl -n "$PLATFORM_NAMESPACE" get job -o json 2> /dev/null | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+upgrade = [i for i in items if i["metadata"]["name"] == "drycc-controller-job-upgrade"
+           or i["metadata"]["name"].startswith("drycc-passport-job-upgrade-")]
+if len(upgrade) < 2:
+    sys.exit(1)
+for item in upgrade:
+    conditions = item.get("status", {}).get("conditions", [])
+    if not any(c.get("type") == "Complete" and c.get("status") == "True" for c in conditions):
+        sys.exit(1)
+'
+}
+
+# platform_gateway_programmed: Gateway/drycc-gateway is Accepted and Programmed.
+platform_gateway_programmed() {
+  local accepted programmed
+  accepted=$(kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway \
+    -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null)
+  programmed=$(kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway \
+    -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2> /dev/null)
+  [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
+}
+
+# platform_passport_creds_ok: passport-creds carries the Builder OAuth client
+# (key, secret, and the controller:hook scope the Builder needs).
+platform_passport_creds_ok() {
+  kubectl -n "$PLATFORM_NAMESPACE" get secret passport-creds -o json 2> /dev/null | python3 -c '
+import base64
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin).get("data", {})
+except ValueError:
+    sys.exit(1)
+for key in ("drycc-passport-builder-key", "drycc-passport-builder-secret",
+            "drycc-passport-builder-scopes"):
+    if not data.get(key):
+        sys.exit(1)
+scopes = base64.b64decode(data["drycc-passport-builder-scopes"]).decode()
+if "controller:hook" not in scopes.split():
+    sys.exit(1)
+'
+}
+
+# storageclass_nfs_rwx_present: the harness's ReadWriteMany class exists.
+storageclass_nfs_rwx_present() {
+  [ "$(kubectl get storageclass "$RWX_STORAGE_CLASS" \
+    -o jsonpath='{.metadata.name}' 2> /dev/null)" = "$RWX_STORAGE_CLASS" ]
+}
+
+# pvc_phase_bound <namespace> <name>: poll step for PVC binding.
+pvc_phase_bound() {
+  [ "$(kubectl -n "$1" get pvc "$2" -o jsonpath='{.status.phase}' 2> /dev/null)" = "Bound" ]
+}
+
+# persistentvolume_gone <name>: poll step for provisioner cleanup.
+persistentvolume_gone() {
+  ! kubectl get persistentvolume "$1" > /dev/null 2>&1
+}
+
+# registry_requires_auth: an unauthenticated GET /v2/ answers 401 through a
+# local port-forward (the Registry Service is headless, so forward the
+# Deployment).
+registry_requires_auth() {
+  local code
+  start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5000 5000 \
+    || return 1
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:5000/v2/) \
+    || code=
+  stop_port_forward
+  [ "$code" = "401" ]
+}
+
+# wait_platform_ready: bounded wait for every workload and for the
+# Controller/Passport upgrade Jobs.
+wait_platform_ready() {
+  local timeout=${PLATFORM_READY_TIMEOUT:-900}
+  log "wait up to ${timeout}s for every Deployment/StatefulSet in $PLATFORM_NAMESPACE"
+  if ! wait_for "$timeout" platform_workloads_ready; then
+    kubectl -n "$PLATFORM_NAMESPACE" get deployment,statefulset,job -o wide >&2 || true
+    fail "platform workloads were not Ready within ${timeout}s"
+  fi
+  log "every Deployment and StatefulSet in $PLATFORM_NAMESPACE is Ready"
+  wait_for 300 platform_jobs_complete \
+    || fail "the Controller/Passport upgrade Jobs did not complete within 300s"
+  log "the Controller and Passport upgrade Jobs completed"
+}
+
 # --------------------------------------------------------- routing helpers
 
-# Generic background port-forward, used from Task 2 on to reach the ClusterIP
-# data-plane Service (no MetalLB in kind). PORT_FORWARD_PID is stopped by
-# cleanup.
+# start_port_forward <namespace> <target> <local-port> <remote-port>
+# target is a resource reference ("service/drycc-gateway",
+# "deployment/drycc-registry"); a bare name keeps the historical service
+# lookup. Used from Task 2 on to reach ClusterIP Services (no MetalLB in kind).
 PORT_FORWARD_PID=
 
-# start_port_forward <namespace> <service> <local-port> <remote-port>
 start_port_forward() {
-  local namespace=$1 service=$2 local_port=$3 remote_port=$4
+  local namespace=$1 target=$2 local_port=$3 remote_port=$4
+  case "$target" in
+    */*) ;;
+    *) target="service/$target" ;;
+  esac
   require_cmd curl
-  log "port-forward service/$service $local_port:$remote_port in $namespace"
-  kubectl -n "$namespace" port-forward "service/$service" \
+  log "port-forward $target $local_port:$remote_port in $namespace"
+  kubectl -n "$namespace" port-forward "$target" \
     "$local_port:$remote_port" > "$E2E_TMP/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   wait_for 60 curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$local_port/" \
-    || fail "port-forward to service/$service did not answer on 127.0.0.1:$local_port within 60s"
+    || fail "port-forward to $target did not answer on 127.0.0.1:$local_port within 60s"
 }
 
 # stop_port_forward: kill and reap the current forward (if any) and clear the
@@ -319,6 +874,25 @@ check_podman_prerequisites() {
   fi
 }
 
+# check_keyring_quota: a rootless kind host runs every container of every
+# cluster under one uid, and each container joins a session keyring counted
+# against the per-user quota (kernel.keys.maxkeys, 200 by default). The
+# platform runs ~40 containers; an exhausted quota fails containers at init
+# with "unable to join session keyring: ... disk quota exceeded". Warn before
+# a long install instead of letting the stack crash-loop.
+check_keyring_quota() {
+  local maxkeys used
+  [ -r /proc/sys/kernel/keys/maxkeys ] || return 0
+  maxkeys=$(cat /proc/sys/kernel/keys/maxkeys 2> /dev/null) || return 0
+  used=$(wc -l < /proc/keys 2> /dev/null) || return 0
+  [ -n "$maxkeys" ] && [ -n "$used" ] || return 0
+  if [ "$((maxkeys - used))" -lt 100 ]; then
+    warn "kernel keyring quota is tight: $used/$maxkeys keys in use for this user; the platform needs ~40 container session keyrings. Raise kernel.keys.maxkeys/maxbytes on the host or containers fail with 'unable to join session keyring'."
+  else
+    log "kernel keyring quota: $used/$maxkeys keys in use"
+  fi
+}
+
 setup_kind() {
   require_cmd podman kind kubectl helm curl python3
   # This harness always runs kind on podman, even on hosts that have the
@@ -339,6 +913,7 @@ setup_kind() {
     *) fail "helm v3 or v4 required, found ${helm_actual:-unknown}" ;;
   esac
   check_podman_prerequisites
+  check_keyring_quota
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
@@ -395,11 +970,21 @@ dump_diagnostics() {
       > "$dir/eg-logs.txt" 2>&1
     kubectl -n "$PLATFORM_NAMESPACE" get pods,deploy,svc,endpoints -o wide \
       > "$dir/platform-resources.txt" 2>&1
+    kubectl -n "$PLATFORM_NAMESPACE" get statefulset,job -o wide \
+      > "$dir/platform-workloads.txt" 2>&1
+    kubectl -n "$PLATFORM_NAMESPACE" describe pods > "$dir/platform-pods.yaml" 2>&1
+    local component
+    for component in controller-api controller-celery passport-api passport-celery builder; do
+      kubectl -n "$PLATFORM_NAMESPACE" logs "deployment/drycc-$component" --tail=80 \
+        > "$dir/$component.log" 2>&1
+    done
     if command -v helm > /dev/null 2>&1; then
       helm list -A > "$dir/helm-releases.txt" 2>&1
+      helm status drycc -n "$PLATFORM_NAMESPACE" > "$dir/helm-status.txt" 2>&1
     fi
     tail -n 20 "$dir/eg-pods.txt" >&2
     tail -n 20 "$dir/platform-resources.txt" >&2
+    tail -n 20 "$dir/platform-workloads.txt" >&2
     tail -n 20 "$dir/events.txt" >&2
   fi
 }

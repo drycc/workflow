@@ -1,0 +1,113 @@
+# Values for the extended platform profile: the full umbrella, including the
+# observability components, on the same single kind node as the core profile.
+# Task 7 (full-umbrella/upgrade) exercises it; the core scenarios only use
+# values-core.yaml.
+#
+# The core component values are kept identical to values-core.yaml so the two
+# profiles differ only in the observability charts. Keep global.platformDomain
+# in sync with PLATFORM_DOMAIN in _tests/e2e_lib.sh.
+global:
+  platformDomain: example.test
+  email: e2e@example.test
+  certManagerEnabled: false
+
+builder:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+
+imagebuilder:
+  imagePullPolicy: IfNotPresent
+  containerRegistries: |
+    unqualified-search-registries = ["registry.drycc.cc"]
+    short-name-mode = "permissive"
+    [[registry]]
+    location = "127.0.0.1:5555"
+    insecure = true
+
+gateway:
+  gatewayClass: eg
+
+controller:
+  imagePullPolicy: IfNotPresent
+  filerImage: registry.drycc.cc/drycc/filer:canary
+  filerImagePullPolicy: IfNotPresent
+  appGatewayClass: eg
+  appStorageClass: nfs-rwx
+  replicas: 1
+  webhookReplicas: 1
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
+  metric:
+    replicas: 1
+  mutate:
+    replicas: 1
+
+valkey:
+  imagePullPolicy: IfNotPresent
+  # URL-safe password: the umbrella default contains a space and breaks the
+  # valkey config and every DRYCC_VALKEY_URL (see values-core.yaml).
+  password: e2e-valkey-password
+  replicas: 3
+  persistence:
+    enabled: false
+
+storage:
+  imagePullPolicy: IfNotPresent
+  replicas: 4
+  zones: 1
+  drivesPerNode: 1
+  persistence:
+    enabled: false
+
+database:
+  imagePullPolicy: IfNotPresent
+  replicas: 3
+  resources:
+    limits:
+      memory: 2512Mi
+  persistence:
+    enabled: false
+
+registry:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+
+passport:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+  adminUsername: admin
+  # Placeholder only; generate_install_values replaces it at install time.
+  adminPassword: ""
+
+# Observability components: the chart defaults with persistence disabled and
+# single replicas so the whole stack fits one kind node.
+fluentbit:
+  imagePullPolicy: IfNotPresent
+  flush: 5
+
+quickwit:
+  imagePullPolicy: IfNotPresent
+  persistence:
+    enabled: false
+
+grafana:
+  imagePullPolicy: IfNotPresent
+  persistence:
+    enabled: false
+
+victoriametrics:
+  imagePullPolicy: IfNotPresent
+  vmagent:
+    replicas: 1
+    persistence:
+      enabled: false
+  vminsert:
+    replicas: 1
+  vmselect:
+    replicas: 1
+  vmstorage:
+    replicas: 1
+    persistence:
+      enabled: false

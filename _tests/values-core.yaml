@@ -1,0 +1,100 @@
+# Values for the core platform profile: the minimal component set installed on
+# a single kind node. It mirrors install_drycc from install.sh with the kind
+# substitutions documented in docs/specs/2026-12-06-platform-e2e-design.md:
+# an NFS-backed ReadWriteMany StorageClass instead of Longhorn, Envoy Gateway
+# outside the umbrella with a ClusterIP data plane instead of MetalLB, and
+# persistence disabled for the stateful components.
+#
+# global.platformDomain must match PLATFORM_DOMAIN in _tests/e2e_lib.sh (the
+# CoreDNS rewrite the harness installs uses that name); the unit tests assert
+# the two stay in sync.
+global:
+  platformDomain: example.test
+  email: e2e@example.test
+  certManagerEnabled: false
+
+builder:
+  # Preloaded into kind by the harness, so pods never need registry egress.
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+
+imagebuilder:
+  imagePullPolicy: IfNotPresent
+  # imagebuilder.containerRegistries (camelCase) is the key the chart reads;
+  # install.sh's snake_case container_registries is silently ignored. Builds
+  # pull the in-cluster Registry through the node hostPort 5555 over HTTP.
+  containerRegistries: |
+    unqualified-search-registries = ["registry.drycc.cc"]
+    short-name-mode = "permissive"
+    [[registry]]
+    location = "127.0.0.1:5555"
+    insecure = true
+
+gateway:
+  # The Envoy Gateway GatewayClass the harness creates (GatewayNamespace mode).
+  gatewayClass: eg
+
+controller:
+  imagePullPolicy: IfNotPresent
+  # The filer image is not a rendered manifest field: the Controller starts a
+  # filer Deployment on demand for app volumes.
+  filerImage: registry.drycc.cc/drycc/filer:canary
+  filerImagePullPolicy: IfNotPresent
+  appGatewayClass: eg
+  # The harness's NFS-backed ReadWriteMany StorageClass (no Longhorn on kind).
+  appStorageClass: nfs-rwx
+  replicas: 1
+  webhookReplicas: 1
+  api:
+    replicas: 1
+  celery:
+    replicas: 1
+  metric:
+    replicas: 1
+  mutate:
+    replicas: 1
+
+valkey:
+  imagePullPolicy: IfNotPresent
+  # The umbrella default password ("valkey password") contains a space; the
+  # valkey chart writes it unquoted into the server config and every
+  # DRYCC_VALKEY_URL, so the server and the Builder fail to start. Use a
+  # URL-safe password instead of relying on the broken default.
+  password: e2e-valkey-password
+  # One primary plus two replicas; the chart runs Sentinel alongside them.
+  replicas: 3
+  persistence:
+    enabled: false
+
+storage:
+  imagePullPolicy: IfNotPresent
+  # One RustFS pool of four drives; the pool outlives a single pod loss.
+  replicas: 4
+  zones: 1
+  drivesPerNode: 1
+  persistence:
+    enabled: false
+
+database:
+  imagePullPolicy: IfNotPresent
+  # One primary plus two Patroni replicas: the Controller and Passport resolve
+  # DRYCC_DATABASE_REPLICA_URL to drycc-database-replica, which has no
+  # endpoints when the database runs a single replica.
+  replicas: 3
+  resources:
+    limits:
+      memory: 2512Mi
+  persistence:
+    enabled: false
+
+registry:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+
+passport:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+  adminUsername: admin
+  # Placeholder only. generate_install_values replaces this exact line with a
+  # runtime password in $E2E_TMP/values.yaml; never commit a real password.
+  adminPassword: ""

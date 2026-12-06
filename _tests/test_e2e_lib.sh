@@ -26,25 +26,50 @@
 #     CRD is missing.
 #   - install_envoy_gateway preloads the controller image and installs the
 #     chart in GatewayNamespace mode with the chart CRDs disabled.
-#   - install_gateway_class applies EnvoyProxy BEFORE GatewayClass (EG v1.10
-#     only evaluates parametersRef on GatewayClass events), with a ClusterIP
-#     data-plane Service, the pinned data-plane image, and GatewayClass/eg
-#     referencing EnvoyProxy/eg.
+#   - install_gateway_class preloads the data-plane image, applies EnvoyProxy
+#     BEFORE GatewayClass (EG v1.10 only evaluates parametersRef on
+#     GatewayClass events), with a ClusterIP data-plane Service, the pinned
+#     data-plane image, and GatewayClass/eg referencing EnvoyProxy/eg.
 #   - apply_preflight_gateway/remove_preflight_gateway use the fixed drycc
 #     namespace and a throwaway Gateway named drycc-platform-e2e-preflight;
 #     apply preloads the Envoy data-plane image before creating the Gateway.
 #   - gatewayclass_accepted and preflight_gateway_accepted_programmed accept
 #     only Accepted/Programmed=True, and preflight_envoy_dataplane_ready
 #     requires a labeled Deployment/Service with a ready endpoint.
+#   - values-core.yaml/values-extended.yaml agree with PLATFORM_DOMAIN and
+#     carry the kind wiring (eg gateway classes, nfs-rwx storage class); the
+#     tracked values keep the empty adminPassword placeholder.
+#   - strip_observability_dependencies drops exactly the observability
+#     dependency entries; umbrella_image_list returns unique images.
+#   - generate_install_values injects a runtime Passport password into a 0600
+#     $E2E_TMP/values.yaml without touching the tracked file.
+#   - generate_umbrella substitutes the OCI repository, drops the observability
+#     entries AND their .tgz files for core, keeps them for extended, and
+#     records the resolved chart versions.
+#   - add_passport_dns inserts the rewrite immediately before the kubernetes
+#     plugin line, restarts CoreDNS, and is idempotent on a second run.
+#   - install_rwx_storage applies the NFS fixture, installs csi-driver-nfs from
+#     its upstream chart with the pinned version after preloading its images,
+#     waits for the controller and node plugin, verifies (or applies) the
+#     nfs-rwx StorageClass, binds a ReadWriteMany test claim, and waits for the
+#     PV to be cleaned up.
+#   - install_umbrella generates the runtime values, preloads every rendered
+#     image plus the filer image, and runs helm upgrade --install with --wait;
+#     E2E_PRELOAD=0 skips the preload.
+#   - platform_workloads_ready, platform_jobs_complete,
+#     platform_gateway_programmed, platform_passport_creds_ok,
+#     storageclass_nfs_rwx_present and registry_requires_auth accept only a
+#     healthy platform and reject each broken condition.
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
 #     fail before any cluster work.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
-# subshells for isolation; the sourced library (cleanup/setup_kind) reads
-# them. Suppress the resulting unused-variable and subshell-modification
-# notices file-wide rather than annotating every assignment.
-# shellcheck disable=SC2030,SC2031,SC2034
+# subshells for isolation, and the stubbed helpers (assert_passport_name_resolves,
+# start_port_forward) are called indirectly by the sourced library. Suppress the
+# resulting unused-variable and never-invoked notices file-wide rather than
+# annotating every assignment.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2329
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -726,6 +751,10 @@ install_gateway_class_orders_envoyproxy_first_with_clusterip() {
   grep -q '^    kind: EnvoyProxy$' "$manifest" || return 1
   # No MetalLB dependency: the data-plane Service is never LoadBalancer.
   grep -q 'type: LoadBalancer' "$manifest" && return 1
+  # The data-plane image is preloaded: every Gateway on this class, including
+  # the Controller-created per-app Gateways, spawns one.
+  grep -q '^podman image exists docker.io/envoyproxy/envoy:distroless-v1.40.2$' "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_envoyproxy_envoy_distroless-v1.40.2.tar --name drycc-platform-e2e-test$" "$dir/kind.log" || return 1
   return 0
 }
 
@@ -829,20 +858,663 @@ status_helpers_accept_only_true() {
 check "Gateway status helpers accept only Accepted/Programmed=True" \
   status_helpers_accept_only_true
 
+# ------------------------------------------------- platform install helpers
+
+# make_platform_sandbox <dir>: restricted PATH with fake helm/kubectl/podman/
+# kind that record invocations. helm dependency update creates the .tgz files
+# a real update would download (including the observability charts, so the
+# core generation has something to delete). helm template prints one image.
+make_platform_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  : > "$dir/helm.log"; : > "$dir/kubectl.log"
+  : > "$dir/podman.log"; : > "$dir/kind.log"
+  local tool
+  for tool in awk bash cat chmod cp date grep head ls mkdir mv python3 rm sed sleep sort tr wc; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/helm" << EOF
+#!/usr/bin/env bash
+printf 'helm %s\n' "\$*" >> "$dir/helm.log"
+case "\$1" in
+  repo) exit 0 ;;
+  dependency)
+    case "\$2" in
+      update)
+        mkdir -p "\$3/charts"
+        for name in builder imagebuilder controller fluentbit gateway quickwit valkey storage grafana database registry passport victoriametrics; do
+          : > "\$3/charts/\$name-1.0.0.tgz"
+        done
+        ;;
+      list) printf 'NAME\tVERSION\tREPOSITORY\tSTATUS\n' ;;
+    esac
+    ;;
+  template)
+    case "\$*" in
+      *csi-driver-nfs/csi-driver-nfs*)
+        cat <<'YAML'
+            image: "registry.k8s.io/sig-storage/nfsplugin:v4.13.6"
+            image: "registry.k8s.io/sig-storage/csi-provisioner:v6.3.0"
+YAML
+        ;;
+      *)
+        cat <<'YAML'
+spec:
+  containers:
+  - name: platform
+    image: registry.drycc.cc/drycc/controller:canary
+---
+      image: "registry.drycc.cc/drycc/builder:canary"
+YAML
+        ;;
+    esac
+    ;;
+  list) printf 'NAMESPACE\tNAME\tREVISION\n' ;;
+esac
+exit 0
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+exit 0
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+exit 0
+EOF
+  cat > "$dir/kind" << EOF
+#!/usr/bin/env bash
+printf 'kind %s\n' "\$*" >> "$dir/kind.log"
+exit 0
+EOF
+  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
+}
+
+platform_values_match_library() {
+  grep -qx "  platformDomain: $PLATFORM_DOMAIN" "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx "  platformDomain: $PLATFORM_DOMAIN" "$SCRIPT_DIR/values-extended.yaml" || return 1
+  grep -qx '  gatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  appGatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  appStorageClass: nfs-rwx' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml"
+}
+
+strip_observability_dependencies_drops_entries() {
+  local out
+  out=$(strip_observability_dependencies "$SCRIPT_DIR/../charts/workflow/Chart.yaml") || return 1
+  local name
+  for name in builder imagebuilder controller gateway valkey storage database registry passport; do
+    printf '%s\n' "$out" | grep -qx -- "- name: $name" || return 1
+  done
+  for name in fluentbit grafana quickwit victoriametrics; do
+    if printf '%s\n' "$out" | grep -qx -- "- name: $name"; then
+      return 1
+    fi
+  done
+  printf '%s\n' "$out" | grep -qx 'name: workflow' || return 1
+  printf '%s\n' "$out" | grep -qx 'version: v1.0.0'
+}
+
+umbrella_image_list_is_unique() {
+  local file="$TEST_TMP/images-render.yaml"
+  cat > "$file" << 'EOF'
+spec:
+  containers:
+  - name: a
+    image: registry.drycc.cc/drycc/builder:canary
+  - name: b
+    image: "registry.drycc.cc/drycc/controller:canary"
+---
+      image: registry.drycc.cc/drycc/builder:canary
+EOF
+  local out
+  out=$(umbrella_image_list "$file") || return 1
+  [ "$out" = "$(printf '%s\n' \
+    registry.drycc.cc/drycc/builder:canary \
+    registry.drycc.cc/drycc/controller:canary)" ]
+}
+
+generate_install_values_injects_runtime_password() {
+  local dir="$TEST_TMP/gen-values"
+  mkdir -p "$dir"
+  (
+    export E2E_TMP="$dir"
+    export PROFILE=core
+    export E2E_PASSPORT_ADMIN_PASSWORD='e2e-runtime-Passw0rd'
+    generate_install_values
+  ) > /dev/null 2>&1 || return 1
+  [ -f "$dir/values.yaml" ] || return 1
+  [ "$(stat -c %a "$dir/values.yaml")" = "600" ] || return 1
+  grep -qx '  adminPassword: "e2e-runtime-Passw0rd"' "$dir/values.yaml" || return 1
+  [ "$(grep -c '^passport:$' "$dir/values.yaml")" -eq 1 ] || return 1
+  # The tracked file keeps only the empty placeholder.
+  grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
+  if grep -q 'e2e-runtime-Passw0rd' "$SCRIPT_DIR/values-core.yaml"; then
+    return 1
+  fi
+  # Every other core value survives the copy.
+  grep -qx '  platformDomain: '"$PLATFORM_DOMAIN" "$dir/values.yaml"
+}
+
+generate_umbrella_core_keeps_only_core_charts() {
+  local dir="$TEST_TMP/gen-umbrella-sandbox"
+  local tmp="$TEST_TMP/gen-umbrella-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    PROFILE=core
+    generate_umbrella
+  ) > /dev/null 2>&1 || return 1
+  local chart="$tmp/umbrella/Chart.yaml"
+  [ -f "$chart" ] || return 1
+  grep -q 'repository: oci://registry.drycc.cc/drycc/charts-testing' "$chart" || return 1
+  if grep -q '{{repository}}' "$chart"; then
+    return 1
+  fi
+  local name
+  for name in fluentbit grafana quickwit victoriametrics; do
+    if grep -qx -- "- name: $name" "$chart"; then
+      return 1
+    fi
+    if ls "$tmp/umbrella/charts/$name"-*.tgz > /dev/null 2>&1; then
+      return 1
+    fi
+  done
+  ls "$tmp/umbrella/charts/builder"-*.tgz > /dev/null 2>&1 || return 1
+  grep -q "^helm dependency update $tmp/umbrella$" "$dir/helm.log" || return 1
+  grep -qx 'builder-1.0.0.tgz' "$tmp/resolved-charts.txt"
+}
+
+generate_umbrella_extended_keeps_observability() {
+  local dir="$TEST_TMP/gen-umbrella-ext-sandbox"
+  local tmp="$TEST_TMP/gen-umbrella-ext-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    PROFILE=extended
+    generate_umbrella
+  ) > /dev/null 2>&1 || return 1
+  local name
+  for name in fluentbit grafana quickwit victoriametrics; do
+    grep -qx -- "- name: $name" "$tmp/umbrella/Chart.yaml" || return 1
+    ls "$tmp/umbrella/charts/$name"-*.tgz > /dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+check "values files match the library domain and kind wiring" \
+  platform_values_match_library
+check "strip_observability_dependencies drops only observability entries" \
+  strip_observability_dependencies_drops_entries
+check "umbrella_image_list returns unique images" umbrella_image_list_is_unique
+check "generate_install_values injects a runtime password into a 0600 file" \
+  generate_install_values_injects_runtime_password
+check "generate_umbrella keeps only the core charts for PROFILE=core" \
+  generate_umbrella_core_keeps_only_core_charts
+check "generate_umbrella keeps the observability charts for PROFILE=extended" \
+  generate_umbrella_extended_keeps_observability
+
+# ------------------------------------------------------------ CoreDNS rewrite
+
+COREDNS_FIXTURE='{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"coredns","namespace":"kube-system"},"data":{"Corefile":".:53 {\n    errors\n    health {\n       lameduck 5s\n    }\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n       pods insecure\n       fallthrough in-addr.arpa ip6.arpa\n       ttl 30\n    }\n    forward . /etc/resolv.conf\n}\n"}}'
+
+# make_dns_sandbox <dir>: kubectl serves the Corefile from <dir>/coredns.json
+# and stores whatever `kubectl apply -f <file>` received, so a second run sees
+# the mutated ConfigMap and must not apply again.
+make_dns_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n kube-system get configmap coredns -o json')
+    cat "$dir/coredns-json"
+    ;;
+  *'apply -f '*)
+    cp "\${@: -1}" "$dir/applied-coredns-json"
+    cp "\${@: -1}" "$dir/coredns-json"
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+add_passport_dns_inserts_rewrite_idempotently() {
+  local dir="$TEST_TMP/dns-sandbox"
+  local tmp="$TEST_TMP/dns-tmp"
+  make_dns_sandbox "$dir"
+  mkdir -p "$tmp"
+  printf '%s' "$COREDNS_FIXTURE" > "$dir/coredns-json"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    PLATFORM_DOMAIN=example.test
+    assert_passport_name_resolves() { :; }
+    add_passport_dns
+  ) > /dev/null 2>&1 || return 1
+  python3 - "$dir/applied-coredns-json" << 'PY' || return 1
+import json
+import sys
+
+corefile = json.load(open(sys.argv[1]))["data"]["Corefile"]
+lines = [line.strip() for line in corefile.splitlines()]
+rewrite = "rewrite name exact drycc-passport.example.test drycc-passport.drycc.svc.cluster.local"
+position = lines.index(rewrite)
+if not lines[position + 1].startswith("kubernetes "):
+    sys.exit("rewrite is not immediately before the kubernetes line")
+PY
+  grep -q '^kubectl -n kube-system rollout restart deployment/coredns$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n kube-system rollout status deployment/coredns --timeout=180s$' "$dir/kubectl.log" || return 1
+  local applies_before
+  applies_before=$(grep -c 'apply -f' "$dir/kubectl.log")
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    PLATFORM_DOMAIN=example.test
+    assert_passport_name_resolves() { :; }
+    add_passport_dns
+  ) > /dev/null 2>&1 || return 1
+  # The rewrite was already present: no second apply, no second restart.
+  [ "$(grep -c 'apply -f' "$dir/kubectl.log")" -eq "$applies_before" ] || return 1
+  [ "$(grep -c 'rollout restart' "$dir/kubectl.log")" -eq 1 ] || return 1
+  # Exactly one rewrite directive in the Corefile.
+  python3 - "$dir/coredns-json" << 'PY'
+import json
+import sys
+
+corefile = json.load(open(sys.argv[1]))["data"]["Corefile"]
+if corefile.count("rewrite name exact drycc-passport.example.test") != 1:
+    sys.exit("rewrite duplicated")
+PY
+}
+
+check "add_passport_dns inserts one rewrite before kubernetes and is idempotent" \
+  add_passport_dns_inserts_rewrite_idempotently
+
+# ------------------------------------------------------------- RWX storage
+
+# make_rwx_sandbox <dir>: kubectl answers the csi-driver-nfs/StorageClass/PVC
+# interactions and captures the probe PVC created from stdin.
+make_rwx_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  'create namespace drycc --dry-run=client -o yaml')
+    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: drycc\n'
+    ;;
+  'apply -f -') cat > "$dir/pvc.yaml" ;;
+  'get storageclass nfs-rwx -o jsonpath={.provisioner}') printf 'nfs.csi.k8s.io' ;;
+  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.status.phase}') printf 'Bound' ;;
+  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.spec.volumeName}') printf 'pvc-e2e-uid' ;;
+  'get persistentvolume pvc-e2e-uid') exit 1 ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+install_rwx_storage_installs_csi_driver_and_binds_claim() {
+  local dir="$TEST_TMP/rwx-sandbox"
+  local tmp="$TEST_TMP/rwx-tmp"
+  make_rwx_sandbox "$dir"
+  mkdir -p "$tmp"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    CLUSTER=drycc-platform-e2e-test
+    install_rwx_storage
+  ) > /dev/null 2>&1 || return 1
+  # Only the NFS server fixture is applied; the old raw provisioner manifests
+  # are gone.
+  grep -q "^kubectl apply -f $SCRIPT_DIR/nfs.yaml$" "$dir/kubectl.log" || return 1
+  if grep -q 'nfs-client' "$dir/kubectl.log"; then
+    return 1
+  fi
+  # csi-driver-nfs comes from its upstream chart at the pinned version.
+  grep -q '^helm repo add csi-driver-nfs https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts --force-update$' "$dir/helm.log" || return 1
+  grep -q '^helm repo update csi-driver-nfs$' "$dir/helm.log" || return 1
+  grep -q '^helm template csi-driver-nfs csi-driver-nfs/csi-driver-nfs --version 4.13.6 -n kube-system --values '"$SCRIPT_DIR"'/csi-driver-nfs.yaml$' "$dir/helm.log" || return 1
+  grep -q '^helm upgrade --install csi-driver-nfs csi-driver-nfs/csi-driver-nfs --version 4.13.6 -n kube-system --values '"$SCRIPT_DIR"'/csi-driver-nfs.yaml --wait --timeout 300s$' "$dir/helm.log" || return 1
+  grep -q '^kubectl -n kube-system rollout status deployment/csi-nfs-controller --timeout=300s$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n kube-system rollout status daemonset/csi-nfs-node --timeout=300s$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl get storageclass nfs-rwx -o jsonpath={.provisioner}$' "$dir/kubectl.log" || return 1
+  # The chart images plus the NFS server image were preloaded.
+  grep -q '^kind load image-archive .*nfsplugin_v4.13.6.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*csi-provisioner_v6.3.0.tar --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*nfs-server-alpine.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  # The test claim requested ReadWriteMany from nfs-rwx, then was deleted and
+  # the PV cleanup checked.
+  grep -q '^  - ReadWriteMany$' "$dir/pvc.yaml" || return 1
+  grep -q '^  storageClassName: nfs-rwx$' "$dir/pvc.yaml" || return 1
+  grep -q '^kubectl -n drycc delete pvc drycc-platform-e2e-rwx-probe --wait=true --timeout=180s$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl get persistentvolume pvc-e2e-uid$' "$dir/kubectl.log"
+}
+
+# The chart's storageClass.create path is verified, not assumed: when the class
+# is missing, install_rwx_storage applies the same StorageClass directly.
+make_rwx_fallback_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  'create namespace drycc --dry-run=client -o yaml')
+    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: drycc\n'
+    ;;
+  'apply -f -')
+    cat > "$dir/stdin.yaml"
+    if grep -q 'provisioner: nfs.csi.k8s.io' "$dir/stdin.yaml"; then
+      cp "$dir/stdin.yaml" "$dir/storageclass.yaml"
+      : > "$dir/storageclass-state"
+    else
+      cp "$dir/stdin.yaml" "$dir/pvc.yaml"
+    fi
+    ;;
+  'get storageclass nfs-rwx -o jsonpath={.provisioner}')
+    if [ -f "$dir/storageclass-state" ]; then printf 'nfs.csi.k8s.io'; fi
+    ;;
+  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.status.phase}') printf 'Bound' ;;
+  '-n drycc get pvc drycc-platform-e2e-rwx-probe -o jsonpath={.spec.volumeName}') printf 'pvc-e2e-uid' ;;
+  'get persistentvolume pvc-e2e-uid') exit 1 ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+install_rwx_storage_falls_back_to_a_direct_storageclass() {
+  local dir="$TEST_TMP/rwx-fallback-sandbox"
+  local tmp="$TEST_TMP/rwx-fallback-tmp"
+  make_rwx_fallback_sandbox "$dir"
+  mkdir -p "$tmp"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    CLUSTER=drycc-platform-e2e-test
+    install_rwx_storage
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl delete storageclass nfs-rwx --ignore-not-found$' "$dir/kubectl.log" || return 1
+  grep -q '^kind: StorageClass$' "$dir/storageclass.yaml" || return 1
+  grep -q '^provisioner: nfs.csi.k8s.io$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  server: nfs-server.drycc.svc$' "$dir/storageclass.yaml" || return 1
+  grep -q '^  share: /nfsshare$' "$dir/storageclass.yaml" || return 1
+  # The probe claim still bound through the fallback class.
+  grep -q '^  storageClassName: nfs-rwx$' "$dir/pvc.yaml"
+}
+
+check "install_rwx_storage installs csi-driver-nfs and binds/cleans a RWX claim" \
+  install_rwx_storage_installs_csi_driver_and_binds_claim
+check "install_rwx_storage applies a StorageClass when the chart does not" \
+  install_rwx_storage_falls_back_to_a_direct_storageclass
+
+# ---------------------------------------------------------- umbrella install
+
+install_umbrella_preloads_then_installs() {
+  local dir="$TEST_TMP/umbrella-sandbox"
+  local tmp="$TEST_TMP/umbrella-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp/umbrella"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    export PROFILE=core
+    export E2E_PASSPORT_ADMIN_PASSWORD='e2e-runtime-Passw0rd'
+    CLUSTER=drycc-platform-e2e-test
+    install_umbrella
+  ) > /dev/null 2>&1 || return 1
+  # helm template (preload list) runs before the install.
+  local template_line upgrade_line
+  template_line=$(grep -n '^helm template ' "$dir/helm.log" | head -n 1 | cut -d: -f1)
+  upgrade_line=$(grep -n '^helm upgrade --install drycc ' "$dir/helm.log" | head -n 1 | cut -d: -f1)
+  [ -n "$template_line" ] && [ -n "$upgrade_line" ] || return 1
+  [ "$template_line" -lt "$upgrade_line" ] || return 1
+  grep -q "^helm upgrade --install drycc $tmp/umbrella -n drycc --create-namespace --values $tmp/values.yaml --wait --timeout 30m$" "$dir/helm.log" || return 1
+  # Every rendered image plus the on-demand filer image loaded into kind.
+  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_controller_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_builder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_filer_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -qx 'registry.drycc.cc/drycc/filer:canary' "$tmp/images.txt" || return 1
+  # The resolution and release records are kept for the report.
+  [ -f "$tmp/dependency-list.txt" ] || return 1
+  [ -f "$tmp/helm-list.txt" ]
+}
+
+install_umbrella_skips_preload_when_disabled() {
+  local dir="$TEST_TMP/umbrella-nopreload-sandbox"
+  local tmp="$TEST_TMP/umbrella-nopreload-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp/umbrella"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    export PROFILE=core
+    export E2E_PRELOAD=0
+    export E2E_PASSPORT_ADMIN_PASSWORD='e2e-runtime-Passw0rd'
+    CLUSTER=drycc-platform-e2e-test
+    install_umbrella
+  ) > /dev/null 2>&1 || return 1
+  # The image list is still recorded; nothing is loaded.
+  [ -s "$tmp/images.txt" ] || return 1
+  [ ! -s "$dir/kind.log" ] || return 1
+  grep -q '^helm upgrade --install drycc ' "$dir/helm.log"
+}
+
+check "install_umbrella preloads the rendered images then installs" \
+  install_umbrella_preloads_then_installs
+check "install_umbrella skips the preload with E2E_PRELOAD=0" \
+  install_umbrella_skips_preload_when_disabled
+
+# ------------------------------------------------------ platform assertions
+
+# make_status_platform_sandbox <dir>: kubectl serves the recorded platform
+# fixtures, so each assertion proves both the healthy and the broken case.
+make_status_platform_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n drycc get deployment,statefulset -o json') cat "$dir/workloads.json" ;;
+  '-n drycc get job -o json') cat "$dir/jobs.json" ;;
+  '-n drycc get gateway drycc-gateway -o jsonpath='*'Accepted'*)
+    printf '%s' "\${FAKE_GATEWAY_ACCEPTED:-True}" ;;
+  '-n drycc get gateway drycc-gateway -o jsonpath='*'Programmed'*)
+    printf '%s' "\${FAKE_GATEWAY_PROGRAMMED:-True}" ;;
+  '-n drycc get secret passport-creds -o json') cat "$dir/passport-creds.json" ;;
+  'get storageclass nfs-rwx -o jsonpath={.metadata.name}')
+    printf '%s' "\${FAKE_STORAGECLASS:-nfs-rwx}" ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+  cat > "$dir/workloads.json" << 'EOF'
+{"items":[
+ {"kind":"Deployment","metadata":{"name":"drycc-controller-api"},
+  "spec":{"replicas":1},"status":{"availableReplicas":1,"updatedReplicas":1}},
+ {"kind":"StatefulSet","metadata":{"name":"drycc-database"},
+  "spec":{"replicas":3},
+  "status":{"readyReplicas":3,"currentRevision":"rev-1","updateRevision":"rev-1"}}
+]}
+EOF
+  cat > "$dir/jobs.json" << 'EOF'
+{"items":[
+ {"metadata":{"name":"drycc-controller-job-upgrade"},
+  "status":{"conditions":[{"type":"Complete","status":"True"}]}},
+ {"metadata":{"name":"drycc-passport-job-upgrade-1"},
+  "status":{"conditions":[{"type":"Complete","status":"True"}]}},
+ {"metadata":{"name":"drycc-controller-cronjob-hourly-29000000"},
+  "status":{"conditions":[{"type":"Complete","status":"False"}]}}
+]}
+EOF
+  cat > "$dir/passport-creds.json" << 'EOF'
+{"data":{
+ "drycc-passport-builder-key":"azE=",
+ "drycc-passport-builder-secret":"czE=",
+ "drycc-passport-builder-scopes":"Y29udHJvbGxlcjpob29r"}}
+EOF
+}
+
+platform_assertions_accept_healthy_platform() {
+  local dir="$TEST_TMP/status-platform"
+  make_status_platform_sandbox "$dir"
+  (
+    export PATH="$dir"
+    platform_workloads_ready || exit 1
+    platform_jobs_complete || exit 1
+    platform_gateway_programmed || exit 1
+    platform_passport_creds_ok || exit 1
+    storageclass_nfs_rwx_present || exit 1
+    PLATFORM_READY_TIMEOUT=5 wait_platform_ready > /dev/null 2>&1 || exit 1
+  )
+}
+
+platform_assertions_reject_broken_platform() {
+  local dir="$TEST_TMP/status-platform-broken"
+  make_status_platform_sandbox "$dir"
+  # A Deployment with a missing replica.
+  python3 - "$dir/workloads.json" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["status"]["availableReplicas"] = 0
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if platform_workloads_ready; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_status_platform_sandbox "$dir"
+  # A StatefulSet still rolling.
+  python3 - "$dir/workloads.json" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][1]["status"]["readyReplicas"] = 1
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if platform_workloads_ready; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_status_platform_sandbox "$dir"
+  # The Passport upgrade Job is missing.
+  python3 - "$dir/jobs.json" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"] = [item for item in data["items"]
+                 if not item["metadata"]["name"].startswith("drycc-passport-job-upgrade")]
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if platform_jobs_complete; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_status_platform_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_GATEWAY_ACCEPTED=True
+    export FAKE_GATEWAY_PROGRAMMED=False
+    if platform_gateway_programmed; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_status_platform_sandbox "$dir"
+  # Scopes without controller:hook.
+  python3 - "$dir/passport-creds.json" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+data = json.load(open(path))
+data["data"]["drycc-passport-builder-scopes"] = "b3Blbmlk"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if platform_passport_creds_ok; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_status_platform_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_STORAGECLASS=standard
+    if storageclass_nfs_rwx_present; then exit 1; fi
+    exit 0
+  )
+}
+
+check "platform assertions accept a healthy platform" \
+  platform_assertions_accept_healthy_platform
+check "platform assertions reject each broken condition" \
+  platform_assertions_reject_broken_platform
+
+# registry_requires_auth uses a port-forward the test cannot open; the forward
+# is stubbed and curl answers with a fixed status.
+registry_requires_auth_accepts_only_401() {
+  local dir="$TEST_TMP/registry-auth"
+  mkdir -p "$dir"
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
+printf '%s' "\${FAKE_HTTP_CODE:-401}"
+EOF
+  chmod +x "$dir/curl"
+  (
+    export PATH="$dir:$PATH"
+    start_port_forward() { return 0; }
+    stop_port_forward() { :; }
+    registry_requires_auth || exit 1
+    export FAKE_HTTP_CODE=200
+    if registry_requires_auth; then exit 1; fi
+    exit 0
+  )
+}
+
+check "registry_requires_auth accepts only an unauthenticated 401" \
+  registry_requires_auth_accepts_only_401
+
 # ------------------------------------------------------- orchestrator registry
 
 orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "preflight" ]
+  [ "$out" = "install" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "preflight" ]
+  [ "$out" = "install" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {

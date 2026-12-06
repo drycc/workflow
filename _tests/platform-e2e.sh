@@ -14,6 +14,11 @@
 #   E2E_REUSE=1            reuse a fixed kind cluster for development
 #   E2E_KEEP=1             keep the cluster and artifacts after the run
 #   E2E_ONLY=<names>       run the named scenarios (comma-separated)
+#   E2E_PRELOAD=0          skip preloading the umbrella images into kind
+#   DRYCC_CHARTS_URL       OCI registry for the component charts
+#                          (default: oci://registry.drycc.cc/drycc/charts-testing)
+#   E2E_PASSPORT_ADMIN_PASSWORD
+#                          Passport admin password (default: generated per run)
 #   EG_CHARTS_URL          OCI registry for Envoy Gateway charts
 #                          (default: oci://docker.io/envoyproxy)
 #   ENVOY_GATEWAY_VERSION  Envoy Gateway release (default: v1.10.0)
@@ -51,12 +56,54 @@ fi
 export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
-# Scenario registry. `preflight` proves the harness itself: kind cluster,
-# Envoy Gateway install, GatewayClass/eg Accepted, and a throwaway Gateway
-# Programmed in the fixed drycc namespace. The platform install and journey
-# scenarios are added by later tasks; they extend these lists.
-CORE_SCENARIOS=(preflight)
+# Scenario registry. `install` proves the assembled platform: kind cluster,
+# Envoy Gateway, the NFS-backed ReadWriteMany storage, the CoreDNS Passport
+# rewrite, and the generated umbrella chart. `preflight` is the smaller
+# harness-only smoke test; it is no longer part of the default core flow but
+# stays runnable with --only preflight for debugging.
+CORE_SCENARIOS=(install)
 EXTENDED_SCENARIOS=()
+
+# scenario_install: install the assembled platform and prove it is healthy.
+# Order mirrors docs/specs/2026-12-06-platform-e2e-design.md section 8.3:
+# Envoy Gateway (CRDs, controller, GatewayClass), the RWX storage class, the
+# CoreDNS Passport rewrite (before the umbrella so Controller/Builder can
+# resolve the public Passport name), then the generated umbrella chart.
+# Idempotent for E2E_REUSE=1: helm upgrade --install and kubectl apply.
+scenario_install() {
+  install_gateway_crds
+  install_envoy_gateway
+  install_gateway_class
+  install_rwx_storage
+  add_passport_dns
+  generate_umbrella
+  install_umbrella
+  wait_platform_ready
+
+  wait_for 300 gatewayclass_accepted \
+    || fail "GatewayClass/eg did not reach Accepted=True within 300s"
+  log "GatewayClass/eg Accepted=True"
+
+  wait_for 300 platform_gateway_programmed \
+    || fail "Gateway/drycc-gateway did not reach Accepted=True and Programmed=True within 300s"
+  log "Gateway/drycc-gateway Accepted=True Programmed=True"
+
+  wait_for 120 platform_passport_creds_ok \
+    || fail "secret/passport-creds is missing the Builder OAuth client with the controller:hook scope"
+  log "secret/passport-creds carries the Builder key, secret and controller:hook scope"
+
+  registry_requires_auth \
+    || fail "the Registry did not answer 401 for an unauthenticated GET /v2/"
+  log "Registry answers 401 for an unauthenticated /v2/"
+
+  # The Passport name resolution needs the Passport Service the umbrella just
+  # created (the rewrite itself was installed before the umbrella).
+  assert_passport_name_resolves
+  assert_passport_name_resolves_in_controller
+  storageclass_nfs_rwx_present \
+    || fail "StorageClass/$RWX_STORAGE_CLASS is missing"
+  log "StorageClass/$RWX_STORAGE_CLASS present"
+}
 
 # scenario_preflight: kind + Envoy Gateway smoke test. It creates the cluster
 # (prepare_environment), installs the EG CRDs/controller/GatewayClass in the
@@ -99,12 +146,13 @@ selected_scenarios() {
 run_scenario() {
   local name=$1
   local function_name="scenario_${name//-/_}"
+  local start=$SECONDS
   if ! declare -F "$function_name" > /dev/null; then
     fail "unknown scenario: $name"
   fi
   log "scenario $name"
   "$function_name"
-  log "PASS $name"
+  log "PASS $name ($((SECONDS - start))s)"
 }
 
 main() {
