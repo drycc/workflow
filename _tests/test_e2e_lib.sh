@@ -1615,14 +1615,14 @@ orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx)" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2755,6 +2755,146 @@ check "Envoy Service discovery uses the app Gateway owner label" \
   envoy_service_for_app_uses_owner_label_and_rejects_ambiguity
 check "scenario_ps_route proves ps, mount, domain, Gateway, and HTTP response" \
   scenario_ps_route_drives_cli_and_http_assertion
+
+# ------------------------------------------------------ scale, RWX, and destroy
+
+make_scale_destroy_sandbox() {
+  local root=$1
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/deployment.json" << 'EOF'
+{"metadata":{"name":"e2eapp-web","generation":3},"spec":{"replicas":2},
+ "status":{"observedGeneration":3,"updatedReplicas":2,"availableReplicas":2,"readyReplicas":2}}
+EOF
+  cat > "$root/pods.json" << 'EOF'
+{"items":[
+ {"metadata":{"name":"e2eapp-web-1","labels":{"app":"e2eapp","type":"web"}},
+  "spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}],
+  "containers":[{"name":"e2eapp-web","volumeMounts":[{"name":"data","mountPath":"/data"}]}]},
+  "status":{"conditions":[{"type":"Ready","status":"True"}]}},
+ {"metadata":{"name":"e2eapp-web-2","labels":{"app":"e2eapp","type":"web"}},
+  "spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}],
+  "containers":[{"name":"e2eapp-web","volumeMounts":[{"name":"data","mountPath":"/data"}]}]},
+  "status":{"conditions":[{"type":"Ready","status":"True"}]}}
+]}
+EOF
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'scale web=2 -a e2eapp') : > "$SANDBOX/scaled"; printf 'Scaling process types... done\n' ;;
+  'destroy -a e2eapp --confirm e2eapp') : > "$SANDBOX/destroyed"; printf 'Destroying e2eapp... done\n' ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+case "$*" in
+  '-n e2eapp get deployment e2eapp-web -o json')
+    [ -f "$SANDBOX/scaled" ] || exit 1
+    cat "$SANDBOX/deployment.json"
+    ;;
+  '-n e2eapp get pods -l app=e2eapp,type=web -o json')
+    [ -f "$SANDBOX/scaled" ] || exit 1
+    cat "$SANDBOX/pods.json"
+    ;;
+  '-n e2eapp get httproute e2eapp') [ ! -f "$SANDBOX/destroyed" ] ;;
+  '-n e2eapp get gateway e2eapp') [ ! -f "$SANDBOX/destroyed" ] ;;
+  'get namespace e2eapp') [ ! -f "$SANDBOX/destroyed" ] ;;
+  '-n e2eapp exec e2eapp-web-1 -- sh -c '*) : > "$SANDBOX/written" ;;
+  '-n e2eapp exec e2eapp-web-2 -- cat /data/drycc-platform-e2e-rwx-cross-pod')
+    [ -f "$SANDBOX/written" ] || exit 1
+    printf 'drycc-platform-e2e-rwx-cross-pod\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/kubectl"
+}
+
+app_web_replicas_ready_requires_two_ready_mounted_pods() {
+  local root="$TEST_TMP/scale-ready"
+  make_scale_destroy_sandbox "$root"
+  export SANDBOX="$root" KUBECTL_LOG="$root/kubectl-calls"
+  : > "$root/scaled"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=scale-destroy-rwx CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    app_web_replicas_ready e2eapp 2 || exit 1
+  ) || return 1
+
+  python3 - "$root/pods.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"] = data["items"][:1]
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=scale-destroy-rwx CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    if app_web_replicas_ready e2eapp 2; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_scale_destroy_sandbox "$root"
+  export SANDBOX="$root" KUBECTL_LOG="$root/kubectl-calls"
+  : > "$root/scaled"
+  python3 - "$root/pods.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][1]["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] = "/elsewhere"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=scale-destroy-rwx CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    if app_web_replicas_ready e2eapp 2; then exit 1; fi
+    exit 0
+  )
+}
+
+scenario_scale_destroy_rwx_proves_cross_pod_io_and_cleanup() {
+  local root="$TEST_TMP/scenario-scale-destroy"
+  make_scale_destroy_sandbox "$root"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=scale-destroy-rwx CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" KUBECTL_LOG="$root/kubectl-calls" SANDBOX="$root"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
+    scenario_scale_destroy_rwx || exit 1
+  ) || return 1
+  grep -qx 'cli scale web=2 -a e2eapp' "$root/calls" || return 1
+  grep -qx 'cli destroy -a e2eapp --confirm e2eapp' "$root/calls" || return 1
+  local write_line read_line
+  write_line=$(grep -n 'exec e2eapp-web-1 -- sh -c' "$root/kubectl-calls" | cut -d: -f1)
+  read_line=$(grep -n 'exec e2eapp-web-2 -- cat /data/drycc-platform-e2e-rwx-cross-pod' "$root/kubectl-calls" | cut -d: -f1)
+  [ -n "$write_line" ] && [ -n "$read_line" ] || return 1
+  [ "$write_line" -lt "$read_line" ] || return 1
+  grep -qx 'writer=e2eapp-web-1' "$root/e2e/scale-destroy-rwx-rwx.txt" || return 1
+  grep -qx 'reader=e2eapp-web-2' "$root/e2e/scale-destroy-rwx-rwx.txt" || return 1
+  grep -qx 'marker=drycc-platform-e2e-rwx-cross-pod' "$root/e2e/scale-destroy-rwx-rwx.txt" || return 1
+  [ -f "$root/destroyed" ]
+}
+
+check "app_web_replicas_ready requires exactly two Ready Pods with /data mounts" \
+  app_web_replicas_ready_requires_two_ready_mounted_pods
+check "scenario_scale_destroy_rwx writes across Pods and removes app routing" \
+  scenario_scale_destroy_rwx_proves_cross_pod_io_and_cleanup
 
 # ------------------------------------------------------------------- summary
 

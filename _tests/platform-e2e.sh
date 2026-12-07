@@ -65,7 +65,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # Passport rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
-CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route)
+CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route scale-destroy-rwx)
 EXTENDED_SCENARIOS=()
 E2E_CLI_APP=e2eapp
 
@@ -324,6 +324,177 @@ scenario_ps_route() {
   grep -Fq "$marker" "$E2E_TMP/ps-route-http.html" \
     || fail "the recorded HTTP response did not contain $marker"
   log "HTTP 127.0.0.1:18080/ with Host $domain returned: $marker"
+  stop_port_forward
+}
+
+# app_web_replicas_ready <app> <expected>: the web Deployment has completed its
+# scale and exactly <expected> current Ready web Pods all mount PVC/data at
+# /data. Requiring the mount on both Pods prevents a container-local directory
+# from masquerading as a successful cross-Pod RWX check.
+app_web_replicas_ready() {
+  local app=$1 expected=$2
+  kubectl -n "$app" get deployment "$app-web" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+expected = int(sys.argv[1])
+try:
+    deploy = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+spec = deploy.get("spec", {})
+status = deploy.get("status", {})
+if spec.get("replicas", 0) != expected:
+    sys.exit(1)
+if status.get("observedGeneration", 0) < deploy.get("metadata", {}).get("generation", 0):
+    sys.exit(1)
+for field in ("updatedReplicas", "availableReplicas", "readyReplicas"):
+    if status.get(field, 0) != expected:
+        sys.exit(1)
+' "$expected" || return 1
+  kubectl -n "$app" get pods -l "app=$app,type=web" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+expected = int(sys.argv[1])
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+ready = []
+for pod in items:
+    metadata = pod.get("metadata", {})
+    if metadata.get("deletionTimestamp"):
+        continue
+    labels = metadata.get("labels", {})
+    if labels.get("app") != sys.argv[2] or labels.get("type") != "web":
+        continue
+    conditions = pod.get("status", {}).get("conditions", [])
+    if not any(c.get("type") == "Ready" and c.get("status") == "True"
+               for c in conditions):
+        continue
+    spec = pod.get("spec", {})
+    claims = {
+        volume.get("name"): volume.get("persistentVolumeClaim", {}).get("claimName")
+        for volume in spec.get("volumes", [])
+    }
+    if claims.get("data") != "data":
+        sys.exit(1)
+    mounted = any(
+        mount.get("name") == "data" and mount.get("mountPath") == "/data"
+        for container in spec.get("containers", [])
+        for mount in container.get("volumeMounts", [])
+    )
+    if not mounted:
+        sys.exit(1)
+    ready.append(metadata.get("name"))
+if len(ready) != expected or any(not name for name in ready):
+    sys.exit(1)
+' "$expected" "$app"
+}
+
+# app_destroyed <app>: wait until the namespace and the app-owned default
+# HTTPRoute/Gateway are all absent. The explicit route checks make deletion
+# evidence independent of the Controller API returning success.
+app_destroyed() {
+  local app=$1
+  if kubectl get namespace "$app" > /dev/null 2>&1; then
+    return 1
+  fi
+  if kubectl -n "$app" get httproute "$app" > /dev/null 2>&1; then
+    return 1
+  fi
+  if kubectl -n "$app" get gateway "$app" > /dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+# scenario_scale_destroy_rwx: scale the real web Deployment, exchange a marker
+# between two mounted Pods, then destroy the app and prove namespace/route
+# cleanup. The marker and path are fixed, non-secret test data.
+scenario_scale_destroy_rwx() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+
+  local scale_output
+  if ! scale_output=$("$cli" scale web=2 -a "$app" 2>&1); then
+    printf '%s\n' "$scale_output" >&2
+    fail "drycc scale web=2 failed for $app"
+  fi
+  printf '%s\n' "$scale_output" > "$E2E_TMP/scale-destroy-rwx-scale.txt"
+  wait_for 600 app_web_replicas_ready "$app" 2 \
+    || fail "Deployment/$app-web did not reach two Ready mounted Pods within 600s"
+  kubectl -n "$app" get pods -l "app=$app,type=web" -o json \
+    > "$E2E_TMP/scale-destroy-rwx-pods.json" \
+    || fail "could not record the two scaled $app web Pods"
+
+  local pod_names
+  pod_names=$(python3 - "$E2E_TMP/scale-destroy-rwx-pods.json" << 'PY'
+import json
+import sys
+
+items = json.load(open(sys.argv[1])).get("items", [])
+ready = []
+for pod in items:
+    metadata = pod.get("metadata", {})
+    if metadata.get("deletionTimestamp"):
+        continue
+    conditions = pod.get("status", {}).get("conditions", [])
+    if any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions):
+        ready.append(metadata.get("name", ""))
+if len(ready) != 2 or any(not name for name in ready):
+    sys.exit(1)
+print("\n".join(ready))
+PY
+  ) || fail "could not identify exactly two Ready $app web Pods"
+  local -a pods=()
+  mapfile -t pods <<< "$pod_names"
+  [ "${#pods[@]}" -eq 2 ] || fail "expected two web Pod names, found ${#pods[@]}"
+  [ "${pods[0]}" != "${pods[1]}" ] || fail "the RWX proof requires two distinct web Pods"
+  log "scale web=2 produced Ready mounted Pods ${pods[0]} and ${pods[1]}"
+
+  local marker=drycc-platform-e2e-rwx-cross-pod
+  local marker_path=/data/drycc-platform-e2e-rwx-cross-pod actual
+  kubectl -n "$app" exec "${pods[0]}" -- \
+    sh -c "printf '%s\\n' '$marker' > '$marker_path'" \
+    || fail "could not write the RWX marker in ${pods[0]}"
+  if ! actual=$(kubectl -n "$app" exec "${pods[1]}" -- cat "$marker_path"); then
+    fail "could not read the RWX marker written by ${pods[0]} from ${pods[1]}"
+  fi
+  [ "$actual" = "$marker" ] \
+    || fail "cross-Pod RWX read returned an unexpected marker"
+  printf 'writer=%s\nreader=%s\nmarker=%s\n' \
+    "${pods[0]}" "${pods[1]}" "$actual" > "$E2E_TMP/scale-destroy-rwx-rwx.txt"
+  log "RWX marker $actual written by ${pods[0]} and read from ${pods[1]}"
+
+  kubectl -n "$app" get httproute "$app" > /dev/null 2>&1 \
+    || fail "HTTPRoute/$app was absent before destroy"
+  kubectl -n "$app" get gateway "$app" > /dev/null 2>&1 \
+    || fail "Gateway/$app was absent before destroy"
+  local destroy_output
+  if ! destroy_output=$("$cli" destroy -a "$app" --confirm "$app" 2>&1); then
+    printf '%s\n' "$destroy_output" >&2
+    fail "drycc destroy failed for $app"
+  fi
+  printf '%s\n' "$destroy_output" > "$E2E_TMP/scale-destroy-rwx-destroy.txt"
+  wait_for 300 app_destroyed "$app" \
+    || fail "namespace $app and its HTTPRoute/Gateway were not removed within 300s"
+  if kubectl get namespace "$app" > /dev/null 2>&1; then
+    fail "namespace $app still exists after destroy"
+  fi
+  if kubectl -n "$app" get httproute "$app" > /dev/null 2>&1; then
+    fail "HTTPRoute/$app still exists after destroy"
+  fi
+  if kubectl -n "$app" get gateway "$app" > /dev/null 2>&1; then
+    fail "Gateway/$app still exists after destroy"
+  fi
+  printf 'namespace=%s absent\nhttproute=%s absent\ngateway=%s absent\n' \
+    "$app" "$app" "$app" > "$E2E_TMP/scale-destroy-rwx-absent.txt"
+  log "drycc destroy removed namespace $app, HTTPRoute/$app, and Gateway/$app"
   stop_port_forward
 }
 
