@@ -1,7 +1,21 @@
 # Workflow Platform E2E Design
 
 **Date:** 2026-12-06
-**Status:** Not implemented
+**Status:** Implemented
+
+## Verification evidence
+
+- Core profile (six scenarios): PASS locally in ~790 s and on Woodpecker
+  (workflow pipeline 885), gating umbrella publication.
+- Extended profile (ten scenarios: the six core plus full-umbrella, upgrade,
+  tls, failure): PASS locally in 1207 s on 2026-12-07.
+- Runner: rootless podman + kind, privileged imagebuilder and csi-s3/GeeseFS
+  RWX, containerd HTTP mirror for `127.0.0.1:5555`, CoreDNS rewrite for
+  `drycc-passport.<platformDomain>`.
+- Component fixes this suite required before the journey could pass:
+  Controller `9d4a0675` (build-hook loopback regression) and `f4268b28`
+  (upgrade-Job recreation); the umbrella values sync (`d877b182`) and the
+  install.sh Envoy data-plane fixes.
 
 ## 1. Purpose
 
