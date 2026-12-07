@@ -337,6 +337,9 @@ printf 'kind %s\n' "\$*" >> "$kind_log"
 if [ "\$1" = "version" ]; then
   printf 'kind %s go1.26.3 linux/amd64\n' "\${FAKE_KIND_VERSION:-v0.32.0}"
 fi
+if [ "\$1" = "create" ]; then
+  printf 'containers_conf=%s\n' "\${CONTAINERS_CONF:-}" >> "$kind_log"
+fi
 if [ "\$1" = "get" ] && [ "\$2" = "clusters" ]; then
   printf '%s\n' "\${FAKE_KIND_CLUSTERS:-}"
 fi
@@ -432,7 +435,14 @@ setup_kind_config_writes_registry_mirror() {
   grep -q '^    NoNewKeyring = true$' "$config" || return 1
   # The patch file is what kind is actually given.
   grep -q '^kind create cluster --name drycc-platform-e2e-mirror --config '"$config"' ' \
-    "$TEST_TMP/setup-mirror-kind.log"
+    "$TEST_TMP/setup-mirror-kind.log" || return 1
+  # The full stack exceeds Podman's default 2048-PID node limit. kind does not
+  # expose a pids-limit flag, so supply its documented containers.conf override
+  # only for this disposable node's create call, never edit the host config.
+  local containers_conf="$E2E_TMP/containers.conf"
+  grep -qx "containers_conf=$containers_conf" "$TEST_TMP/setup-mirror-kind.log" || return 1
+  grep -qx '^\[containers\]$' "$containers_conf" || return 1
+  grep -qx '^pids_limit = 65536$' "$containers_conf"
 }
 
 setup_kind_reuse_waits_ready() {
@@ -1622,7 +1632,7 @@ orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx full-umbrella upgrade)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -1669,7 +1679,7 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     install_gateway_class() { record install_gateway_class; }
     install_cert_manager() { record install_cert_manager; }
     add_passport_dns() { record add_passport_dns; }
-    generate_umbrella() { record generate_umbrella; }
+    generate_umbrella() { record "generate_umbrella ${E2E_UMBRELLA_DEPENDENCY_PROFILE:-$PROFILE}"; }
     install_umbrella() { record install_umbrella; }
     wait_platform_ready() { record wait_platform_ready; }
     install_rwx_storage() { record install_rwx_storage; }
@@ -1689,7 +1699,7 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     install_gateway_class \
     install_cert_manager \
     add_passport_dns \
-    generate_umbrella \
+    'generate_umbrella core' \
     install_umbrella \
     wait_platform_ready \
     install_rwx_storage \
@@ -2895,6 +2905,206 @@ check "app_web_replicas_ready requires exactly two Ready Pods with /data mounts"
   app_web_replicas_ready_requires_two_ready_mounted_pods
 check "scenario_scale_destroy_rwx writes across Pods and removes app routing" \
   scenario_scale_destroy_rwx_proves_cross_pod_io_and_cleanup
+
+# ------------------------------------------------ extended umbrella and upgrade
+
+generate_full_umbrella_retains_every_dependency_and_records_versions() {
+  local dir="$TEST_TMP/gen-full-sandbox"
+  local tmp="$TEST_TMP/gen-full-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp"
+  (
+    export PATH="$dir" E2E_TMP="$tmp" PROFILE=core
+    generate_full_umbrella
+  ) > /dev/null 2>&1 || return 1
+  local name
+  for name in builder imagebuilder controller fluentbit gateway quickwit valkey storage grafana database registry passport victoriametrics; do
+    grep -qx -- "- name: $name" "$tmp/umbrella/Chart.yaml" || return 1
+    ls "$tmp/umbrella/charts/$name"-*.tgz > /dev/null 2>&1 || return 1
+  done
+  grep -qx 'fluentbit-1.0.0.tgz' "$tmp/full-umbrella-resolved-charts.txt" || return 1
+  grep -qx 'grafana-1.0.0.tgz' "$tmp/full-umbrella-resolved-charts.txt" || return 1
+  grep -qx 'victoriametrics-1.0.0.tgz' "$tmp/full-umbrella-resolved-charts.txt" || return 1
+  [ -f "$tmp/full-umbrella-dependency-list.txt" ]
+}
+
+upgrade_umbrella_reuses_the_generated_chart_and_runtime_values() {
+  local dir="$TEST_TMP/umbrella-upgrade-sandbox"
+  local tmp="$TEST_TMP/umbrella-upgrade-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp/umbrella"
+  : > "$tmp/umbrella/Chart.yaml"
+  printf 'global:\n  certManagerEnabled: false\npassport:\n  adminPassword: "unit-runtime-password"\n' \
+    > "$tmp/values.yaml"
+  chmod 600 "$tmp/values.yaml"
+  (
+    export PATH="$dir" E2E_TMP="$tmp" PROFILE=extended
+    upgrade_umbrella
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm upgrade drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --wait --timeout 30m$" "$dir/helm.log" || return 1
+  ! grep -q '^helm upgrade --install drycc ' "$dir/helm.log" || return 1
+  ! grep -q '^helm template drycc ' "$dir/helm.log" || return 1
+  [ ! -e "$tmp/images.txt" ] || return 1
+  grep -qx '  adminPassword: "unit-runtime-password"' "$tmp/values.yaml" || return 1
+  [ "$(stat -c %a "$tmp/values.yaml")" = 600 ] || return 1
+  [ -f "$tmp/upgrade-helm-list.txt" ]
+}
+
+make_observability_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/workloads.json" << 'EOF'
+{"items":[
+ {"kind":"StatefulSet","metadata":{"name":"drycc-grafana","generation":1},
+  "spec":{"replicas":1},"status":{"readyReplicas":1,"currentRevision":"rev-1","updateRevision":"rev-1"}},
+ {"kind":"DaemonSet","metadata":{"name":"drycc-fluentbit"},
+  "status":{"desiredNumberScheduled":1,"updatedNumberScheduled":1,"numberReady":1,"numberAvailable":1}},
+ {"kind":"StatefulSet","metadata":{"name":"drycc-victoriametrics-vmagent"},
+  "spec":{"replicas":1},"status":{"readyReplicas":1,"currentRevision":"rev-1","updateRevision":"rev-1"}},
+ {"kind":"Deployment","metadata":{"name":"drycc-victoriametrics-vminsert","generation":1},
+  "spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"availableReplicas":1}},
+ {"kind":"Deployment","metadata":{"name":"drycc-victoriametrics-vmselect","generation":1},
+  "spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"availableReplicas":1}},
+ {"kind":"StatefulSet","metadata":{"name":"drycc-victoriametrics-vmstorage"},
+  "spec":{"replicas":1},"status":{"readyReplicas":1,"currentRevision":"rev-1","updateRevision":"rev-1"}},
+ {"kind":"DaemonSet","metadata":{"name":"drycc-node-exporter"},
+  "status":{"desiredNumberScheduled":1,"updatedNumberScheduled":1,"numberReady":1,"numberAvailable":1}}
+]}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+[ "\$*" = '-n drycc get deployment,statefulset,daemonset -o json' ] || exit 64
+cat "$dir/workloads.json"
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+observability_components_ready_requires_named_and_healthy_workloads() {
+  local dir="$TEST_TMP/observability-ready"
+  make_observability_sandbox "$dir"
+  (
+    export PATH="$dir"
+    observability_components_ready
+  ) || return 1
+
+  python3 - "$dir/workloads.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"] = [item for item in data["items"]
+                 if item["metadata"]["name"] != "drycc-grafana"]
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if observability_components_ready; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_observability_sandbox "$dir"
+  python3 - "$dir/workloads.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+for item in data["items"]:
+    if item["metadata"]["name"] == "drycc-fluentbit":
+        item["status"]["numberReady"] = 0
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if observability_components_ready; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_observability_sandbox "$dir"
+  python3 - "$dir/workloads.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+for item in data["items"]:
+    if item["metadata"]["name"] == "drycc-victoriametrics-vminsert":
+        item["status"]["availableReplicas"] = 0
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if observability_components_ready; then exit 1; fi
+    exit 0
+  )
+}
+
+scenario_full_umbrella_upgrades_and_waits_for_observability() {
+  local root="$TEST_TMP/scenario-full-umbrella"
+  make_cli_scenario_sandbox "$root"
+  (
+    export E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=full-umbrella CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$root/calls"; }
+    generate_full_umbrella() { record generate_full_umbrella; }
+    preload_umbrella_images() { record preload_umbrella_images; }
+    upgrade_umbrella() { record upgrade_umbrella; }
+    wait_platform_ready() { record wait_platform_ready; }
+    wait_for() { shift; "$@"; }
+    observability_components_ready() { record observability_components_ready; }
+    scenario_full_umbrella
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    generate_full_umbrella preload_umbrella_images upgrade_umbrella \
+    wait_platform_ready observability_components_ready)" ]
+}
+
+scenario_upgrade_preserves_readiness_and_cli_access_without_an_app() {
+  local root="$TEST_TMP/scenario-upgrade"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  whoami) printf 'You are e2e at http://127.0.0.1:38080\n' ;;
+  'apps list') printf 'ID WORKSPACE CREATED UPDATED\n' ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh"
+  (
+    export E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=upgrade CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" DRYCC_ENDPOINT=http://127.0.0.1:38080
+    export DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    upgrade_umbrella() { printf 'upgrade_umbrella\n' >> "$CALL_LOG"; }
+    wait_platform_ready() { printf 'wait_platform_ready\n' >> "$CALL_LOG"; }
+    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    scenario_upgrade
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    upgrade_umbrella wait_platform_ready \
+    'forward drycc service/drycc-controller-api 38080 80' \
+    'cli whoami' 'cli apps list')" ] || return 1
+  grep -q 'You are e2e ' "$root/e2e/upgrade-whoami.txt" || return 1
+  grep -q 'ID WORKSPACE' "$root/e2e/upgrade-apps.txt"
+}
+
+check "generate_full_umbrella keeps every chart and records resolved versions" \
+  generate_full_umbrella_retains_every_dependency_and_records_versions
+check "upgrade_umbrella reuses the same chart and runtime values" \
+  upgrade_umbrella_reuses_the_generated_chart_and_runtime_values
+check "observability readiness requires every named component to be healthy" \
+  observability_components_ready_requires_named_and_healthy_workloads
+check "scenario_full_umbrella preloads, upgrades, and asserts observability" \
+  scenario_full_umbrella_upgrades_and_waits_for_observability
+check "scenario_upgrade checks readiness and CLI access without requiring an app" \
+  scenario_upgrade_preserves_readiness_and_cli_access_without_an_app
 
 # ------------------------------------------------------------------- summary
 

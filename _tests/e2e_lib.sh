@@ -407,8 +407,9 @@ umbrella_image_list() {
 # chart repository, drop the observability dependencies for core, and resolve
 # the wildcard dependency versions with helm.
 generate_umbrella() {
+  local profile=${E2E_UMBRELLA_DEPENDENCY_PROFILE:-$PROFILE}
   local dst="$E2E_TMP/umbrella"
-  log "generate umbrella chart from charts/workflow (profile $PROFILE, charts $DRYCC_CHARTS_URL)"
+  log "generate umbrella chart from charts/workflow (dependency profile $profile, charts $DRYCC_CHARTS_URL)"
   rm -rf "$dst"
   mkdir -p "$dst"
   cp -R "$E2E_REPO_ROOT/charts/workflow/." "$dst/"
@@ -416,7 +417,7 @@ generate_umbrella() {
   if grep -q '{{repository}}' "$dst/Chart.yaml"; then
     fail "charts/workflow/Chart.yaml still carries the {{repository}} placeholder after substitution"
   fi
-  if [ "$PROFILE" = "core" ]; then
+  if [ "$profile" = "core" ]; then
     strip_observability_dependencies "$dst/Chart.yaml" > "$dst/Chart.yaml.tmp"
     mv "$dst/Chart.yaml.tmp" "$dst/Chart.yaml"
   fi
@@ -428,7 +429,7 @@ generate_umbrella() {
     fail "helm dependency update failed for the generated umbrella chart"
   fi
   local chart
-  if [ "$PROFILE" = "core" ]; then
+  if [ "$profile" = "core" ]; then
     for chart in $OBSERVABILITY_CHARTS; do
       rm -f "$dst/charts/$chart"-*.tgz
       if grep -qx -- "- name: $chart" "$dst/Chart.yaml"; then
@@ -442,6 +443,27 @@ generate_umbrella() {
   (cd "$dst/charts" && ls -1 ./*.tgz 2> /dev/null) | sed 's#^\./##' \
     > "$E2E_TMP/resolved-charts.txt" || true
   log "resolved charts: $(tr '\n' ' ' < "$E2E_TMP/resolved-charts.txt")"
+}
+
+# generate_full_umbrella: explicitly regenerate the complete dependency set for
+# the extended full-umbrella scenario. The initial install in PROFILE=extended
+# deliberately uses the core dependency set, so this helper must not rely on the
+# scenario profile to decide whether observability is stripped.
+generate_full_umbrella() {
+  E2E_UMBRELLA_DEPENDENCY_PROFILE=extended generate_umbrella
+  local chart
+  local charts="builder imagebuilder controller fluentbit gateway quickwit valkey storage grafana database registry passport victoriametrics"
+  for chart in $charts; do
+    grep -qx -- "- name: $chart" "$E2E_TMP/umbrella/Chart.yaml" \
+      || fail "the generated full umbrella does not list dependency $chart"
+    ls "$E2E_TMP/umbrella/charts/$chart"-*.tgz > /dev/null 2>&1 \
+      || fail "the generated full umbrella has no downloaded chart for $chart"
+  done
+  cp "$E2E_TMP/dependency-list.txt" "$E2E_TMP/full-umbrella-dependency-list.txt" \
+    || fail "could not record the full umbrella dependency versions"
+  cp "$E2E_TMP/resolved-charts.txt" "$E2E_TMP/full-umbrella-resolved-charts.txt" \
+    || fail "could not record the full umbrella chart archives"
+  log "full umbrella contains the complete dependency set, including $OBSERVABILITY_CHARTS"
 }
 
 # generate_install_values: write $E2E_TMP/values.yaml from the tracked profile
@@ -522,6 +544,27 @@ install_umbrella() {
   log "umbrella install took $((SECONDS - start))s"
   helm list -n "$PLATFORM_NAMESPACE" > "$E2E_TMP/helm-list.txt" 2>&1 || true
   cat "$E2E_TMP/helm-list.txt"
+}
+
+# upgrade_umbrella: run the documented in-place upgrade against the chart and
+# runtime values already generated for this run. In particular, do not regenerate
+# values here: an empty adminPassword placeholder must not produce a new password
+# between the full-umbrella and upgrade scenarios.
+upgrade_umbrella() {
+  [ -f "$E2E_TMP/umbrella/Chart.yaml" ] \
+    || fail "the generated umbrella chart is missing; generate it before upgrading"
+  [ -f "$E2E_TMP/values.yaml" ] \
+    || fail "the runtime umbrella values are missing; install before upgrading"
+  log "helm upgrade drycc $E2E_TMP/umbrella -n $PLATFORM_NAMESPACE with the existing runtime values"
+  local start=$SECONDS
+  helm upgrade drycc "$E2E_TMP/umbrella" \
+    -n "$PLATFORM_NAMESPACE" \
+    --values "$E2E_TMP/values.yaml" \
+    --wait --timeout 30m \
+    || fail "helm upgrade of the umbrella chart failed"
+  log "umbrella upgrade took $((SECONDS - start))s"
+  helm list -n "$PLATFORM_NAMESPACE" > "$E2E_TMP/upgrade-helm-list.txt" 2>&1 || true
+  cat "$E2E_TMP/upgrade-helm-list.txt"
 }
 
 # ensure_rwx_storage_class: the chart's storageClass.create path must have
@@ -839,6 +882,60 @@ for item in items:
             sys.exit(1)
         if status.get("currentRevision") != status.get("updateRevision"):
             sys.exit(1)
+'
+}
+
+# observability_components_ready: the full umbrella must actually add and
+# converge Grafana, FluentBit, and VictoriaMetrics. Check the required object
+# names as well as their readiness so wait_platform_ready cannot pass merely
+# because an observability chart was omitted. The mixed query also covers the
+# FluentBit/node-exporter DaemonSets, which platform_workloads_ready does not.
+observability_components_ready() {
+  kubectl -n "$PLATFORM_NAMESPACE" get deployment,statefulset,daemonset -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+required = {
+    ("StatefulSet", "drycc-grafana"),
+    ("DaemonSet", "drycc-fluentbit"),
+    ("StatefulSet", "drycc-victoriametrics-vmagent"),
+    ("Deployment", "drycc-victoriametrics-vminsert"),
+    ("Deployment", "drycc-victoriametrics-vmselect"),
+    ("StatefulSet", "drycc-victoriametrics-vmstorage"),
+}
+seen = set()
+for item in items:
+    kind = item.get("kind")
+    name = item.get("metadata", {}).get("name", "")
+    spec = item.get("spec", {})
+    status = item.get("status", {})
+    seen.add((kind, name))
+    if kind == "Deployment":
+        desired = spec.get("replicas", 1)
+        if status.get("observedGeneration", 0) < item.get("metadata", {}).get("generation", 0):
+            sys.exit(1)
+        if status.get("updatedReplicas", 0) < desired or status.get("availableReplicas", 0) < desired:
+            sys.exit(1)
+    elif kind == "StatefulSet":
+        desired = spec.get("replicas", 1)
+        if status.get("readyReplicas", 0) < desired:
+            sys.exit(1)
+        if status.get("currentRevision") != status.get("updateRevision"):
+            sys.exit(1)
+    elif kind == "DaemonSet":
+        desired = status.get("desiredNumberScheduled", 0)
+        if desired < 1:
+            sys.exit(1)
+        for field in ("updatedNumberScheduled", "numberReady", "numberAvailable"):
+            if status.get(field, 0) != desired:
+                sys.exit(1)
+if not required.issubset(seen):
+    sys.exit(1)
 '
 }
 
@@ -1691,7 +1788,17 @@ containerdConfigPatches:
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
     NoNewKeyring = true
 EOF
-  kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
+  # Podman defaults each kind node to 2048 PIDs. The complete platform exceeds
+  # that limit and runc then fails with "resource temporarily unavailable".
+  # kind has no pids-limit flag, so use its documented containers.conf mechanism
+  # for this create call only; never modify the user's host-level configuration.
+  local containers_conf="$E2E_TMP/containers.conf"
+  cat > "$containers_conf" << 'EOF'
+[containers]
+pids_limit = 65536
+EOF
+  CONTAINERS_CONF="$containers_conf" \
+    kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
 }
