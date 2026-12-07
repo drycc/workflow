@@ -66,7 +66,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
 CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route scale-destroy-rwx)
-EXTENDED_SCENARIOS=(full-umbrella upgrade)
+EXTENDED_SCENARIOS=(full-umbrella upgrade tls failure)
 E2E_CLI_APP=e2eapp
 
 # scenario_install: install the assembled platform and prove it is healthy.
@@ -535,6 +535,125 @@ scenario_upgrade() {
   fi
   printf '%s\n' "$apps_output" > "$E2E_TMP/upgrade-apps.txt"
   log "helm upgrade preserved platform readiness, whoami, and apps list"
+}
+
+# scenario_tls: reuse core's complete cert-manager installation. enable_tls runs
+# the chart upgrade first (creating its Certificate/ACME Issuer), then substitutes
+# a same-name selfSigned Issuer because kind cannot satisfy public ACME HTTP01.
+scenario_tls() {
+  enable_tls
+  wait_for 300 certificate_ready \
+    || fail "Certificate/drycc-auto-tls did not reach Ready=True within 300s"
+  log "Certificate/drycc-auto-tls Ready=True"
+  wait_for 60 tls_secret_present \
+    || fail "Secret/drycc-auto-tls did not contain tls.crt and tls.key within 60s"
+  log "Secret/drycc-auto-tls contains both TLS PEM fields"
+  wait_for 300 platform_gateway_programmed \
+    || fail "Gateway/drycc-gateway was not Accepted/Programmed after enabling TLS within 300s"
+  wait_for 300 gateway_https_listener_programmed \
+    || fail "Gateway/drycc-gateway listener https-443 was not Programmed within 300s"
+  kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway -o json \
+    > "$E2E_TMP/tls-gateway.json" \
+    || fail "could not record Gateway/drycc-gateway after enabling TLS"
+  log "Gateway/drycc-gateway listener https-443 is Programmed with drycc-auto-tls"
+}
+
+# scenario_failure: prove user-facing API validation and the failing-build path.
+# Current Controller versions create an initial v1 Release with the app. Capture
+# the Release list before the push and require it to be unchanged afterwards, so
+# the assertion covers both that behavior and older versions with no Releases.
+scenario_failure() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app=e2ebad
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+
+  local invalid_output invalid_status=0
+  invalid_output=$("$cli" create Invalid_App --no-remote 2>&1) || invalid_status=$?
+  printf '%s\n' "$invalid_output" > "$E2E_TMP/failure-invalid-create.txt"
+  [ "$invalid_status" -ne 0 ] \
+    || fail "drycc create Invalid_App unexpectedly succeeded"
+  printf '%s\n' "$invalid_output" | grep -Eq '(^|[^0-9])4[0-9]{2}([^0-9]|$)' \
+    || fail "invalid app creation did not report its 4xx API status"
+  printf '%s\n' "$invalid_output" | grep -Eiq 'app name|invalid.*name' \
+    || fail "invalid app creation did not explain the app-name validation error"
+  log "invalid app name failed with a clear 4xx API validation error"
+
+  "$cli" create "$app" --no-remote \
+    || fail "drycc create $app --no-remote failed"
+  kubectl get namespace "$app" > /dev/null 2>&1 \
+    || fail "Controller did not create namespace $app"
+  local releases_before
+  if ! releases_before=$("$cli" releases -a "$app" 2>&1); then
+    printf '%s\n' "$releases_before" >&2
+    fail "drycc releases failed for $app before the intentional build failure"
+  fi
+  printf '%s\n' "$releases_before" > "$E2E_TMP/failure-releases-before.txt"
+  push_base_image
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  E2E_CLI_APP="$app" configure_git_remote
+  cat > "$E2E_TMP/app/Dockerfile" << 'EOF'
+FROM 127.0.0.1:5555/e2e/base:latest
+RUN exit 1
+EOF
+  git -C "$E2E_TMP/app" add Dockerfile \
+    || fail "could not stage the intentionally failing Dockerfile"
+  git -C "$E2E_TMP/app" commit -m "Intentionally fail the platform E2E build" > /dev/null \
+    || fail "could not commit the intentionally failing Dockerfile"
+  local shortsha
+  shortsha=$(git -C "$E2E_TMP/app" rev-parse --short=8 HEAD) \
+    || fail "could not resolve the failing sample app commit"
+  start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
+
+  local push_log="$E2E_TMP/failure-git-push.log" push_status=0
+  GIT_SSH_COMMAND="ssh -i $E2E_TMP/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+    timeout 900 git -C "$E2E_TMP/app" push drycc HEAD:master \
+    > "$push_log" 2>&1 || push_status=$?
+  stop_port_forward
+  [ "$push_status" -ne 0 ] \
+    || fail "git push for intentionally broken $app commit $shortsha unexpectedly succeeded"
+  grep -q 'error: failed to push some refs' "$push_log" \
+    || fail "the failing $app push did not report a git error"
+  log "failing Dockerfile push for $app commit $shortsha exited $push_status"
+
+  if ! wait_for 900 imagebuild_job_failed "$app" "$shortsha"; then
+    dump_imagebuild_pod_logs "$app" "$shortsha"
+    fail "imagebuilder Job for $app commit $shortsha did not reach Failed=True within 900s"
+  fi
+  local job failed
+  job=$(imagebuild_job_name "$app" "$shortsha") \
+    || fail "could not identify the failed imagebuilder Job for $app commit $shortsha"
+  failed=$(kubectl -n "$PLATFORM_NAMESPACE" get job "$job" \
+    -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}') \
+    || fail "could not read the failed imagebuilder Job condition"
+  [ "$failed" = "True" ] || fail "imagebuilder Job $job did not have Failed=True"
+  printf 'job=%s failed=%s\n' "$job" "$failed" > "$E2E_TMP/failure-job.txt"
+  dump_imagebuild_pod_logs "$app" "$shortsha"
+  log "imagebuilder Job $job is Failed=True for the intentional RUN exit 1"
+
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  local releases_output
+  if ! releases_output=$("$cli" releases -a "$app" 2>&1); then
+    printf '%s\n' "$releases_output" >&2
+    fail "drycc releases failed for $app after the intentional build failure"
+  fi
+  printf '%s\n' "$releases_output" > "$E2E_TMP/failure-releases.txt"
+  if [ "$releases_output" != "$releases_before" ]; then
+    printf 'Release list before the failed push:\n%s\nRelease list afterwards:\n%s\n' \
+      "$releases_before" "$releases_output" >&2
+    fail "the failing build created or changed a Release for $app"
+  fi
+  log "the failed build created no new Release and left the existing Release list unchanged for $app"
+
+  local destroy_output
+  if ! destroy_output=$("$cli" destroy -a "$app" --confirm "$app" 2>&1); then
+    printf '%s\n' "$destroy_output" >&2
+    fail "drycc destroy failed for throwaway app $app"
+  fi
+  printf '%s\n' "$destroy_output" > "$E2E_TMP/failure-destroy.txt"
+  wait_for 300 app_destroyed "$app" \
+    || fail "throwaway app $app was not destroyed within 300s"
+  stop_port_forward
+  log "destroyed throwaway app $app after the failed-build assertions"
 }
 
 # scenario_preflight: kind + Envoy Gateway smoke test. It creates the cluster

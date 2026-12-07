@@ -1632,7 +1632,7 @@ orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx full-umbrella upgrade)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx full-umbrella upgrade tls failure)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2246,6 +2246,7 @@ printf 'cli %s\n' "$*" >> "$CALL_LOG"
 EOF
   cat > "$fakebin/ssh-keygen" << 'EOF'
 #!/usr/bin/env bash
+printf 'generated-key\n' >> "$CALL_LOG"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -f ]; then key=$2; shift 2; else shift; fi
 done
@@ -2262,8 +2263,11 @@ EOF
     [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2eapp.git ] || exit 1
     [ "$(git -C "$tmp/app" rev-parse --abbrev-ref HEAD)" = master ] || exit 1
     git -C "$tmp/app" diff --exit-code HEAD -- Dockerfile index.html > /dev/null || exit 1
+    E2E_CLI_APP=e2ebad configure_git_remote || exit 1
+    [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2ebad.git ] || exit 1
   ) || return 1
-  grep -qx "cli keys add e2e $tmp/id_ed25519.pub" "$tmp/calls" || return 1
+  [ "$(grep -c '^generated-key$' "$tmp/calls")" -eq 1 ] || return 1
+  [ "$(grep -c "^cli keys add e2e $tmp/id_ed25519.pub$" "$tmp/calls")" -eq 1 ] || return 1
   cmp "$SCRIPT_DIR/sample-app/Dockerfile" "$tmp/app/Dockerfile" || return 1
   grep -q 'drycc platform e2e e2eapp' "$tmp/app/index.html"
 }
@@ -3105,6 +3109,257 @@ check "scenario_full_umbrella preloads, upgrades, and asserts observability" \
   scenario_full_umbrella_upgrades_and_waits_for_observability
 check "scenario_upgrade checks readiness and CLI access without requiring an app" \
   scenario_upgrade_preserves_readiness_and_cli_access_without_an_app
+
+# --------------------------------------------------------------- extended TLS
+
+make_tls_sandbox() {
+  local dir=$1
+  make_platform_sandbox "$dir"
+  cat > "$dir/gateway.json" << 'EOF'
+{"metadata":{"name":"drycc-gateway"},
+ "status":{"listeners":[{"name":"https-443","conditions":[
+  {"type":"Accepted","status":"True"},{"type":"Programmed","status":"True"}]}]}}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n drycc get certificate drycc-auto-tls -o jsonpath='*'Ready'*)
+    printf '%s' "\${FAKE_CERTIFICATE_READY:-True}" ;;
+  '-n drycc get secret drycc-auto-tls -o jsonpath={.data.tls\.crt}')
+    printf '%s' "\${FAKE_TLS_CRT-dGVzdC1jcnQ=}" ;;
+  '-n drycc get secret drycc-auto-tls -o jsonpath={.data.tls\.key}')
+    printf '%s' "\${FAKE_TLS_KEY-dGVzdC1rZXk=}" ;;
+  '-n drycc get gateway drycc-gateway -o json') cat "$dir/gateway.json" ;;
+  'apply -f -') cat > "$dir/issuer.yaml" ;;
+esac
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+enable_tls_preserves_credentials_and_uses_the_chart_issuer_wiring() {
+  local dir="$TEST_TMP/tls-enable"
+  local tmp="$TEST_TMP/tls-enable-tmp"
+  make_tls_sandbox "$dir"
+  mkdir -p "$tmp/umbrella"
+  : > "$tmp/umbrella/Chart.yaml"
+  printf 'global:\n  certManagerEnabled: false\npassport:\n  adminPassword: "unit-runtime-password"\n' \
+    > "$tmp/values.yaml"
+  chmod 600 "$tmp/values.yaml"
+  (
+    export PATH="$dir" E2E_TMP="$tmp" PROFILE=extended
+    enable_tls
+  ) > /dev/null 2>&1 || return 1
+  grep -qx '  certManagerEnabled: true' "$tmp/values.yaml" || return 1
+  ! grep -q 'certManagerEnabled: false' "$tmp/values.yaml" || return 1
+  grep -qx '  adminPassword: "unit-runtime-password"' "$tmp/values.yaml" || return 1
+  [ "$(stat -c %a "$tmp/values.yaml")" = 600 ] || return 1
+  grep -q "^helm upgrade drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --wait --timeout 30m$" "$dir/helm.log" || return 1
+  grep -qx 'kubectl -n drycc delete issuer drycc-issuer --ignore-not-found' "$dir/kubectl.log" || return 1
+  grep -qx 'kubectl -n drycc delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found' "$dir/kubectl.log" || return 1
+  grep -qx 'kind: Issuer' "$dir/issuer.yaml" || return 1
+  grep -qx '  name: drycc-issuer' "$dir/issuer.yaml" || return 1
+  grep -qx '  selfSigned: {}' "$dir/issuer.yaml"
+}
+
+tls_assertions_require_certificate_secret_and_programmed_https() {
+  local dir="$TEST_TMP/tls-status"
+  make_tls_sandbox "$dir"
+  (
+    export PATH="$dir"
+    certificate_ready || exit 1
+    tls_secret_present || exit 1
+    gateway_https_listener_programmed || exit 1
+  ) || return 1
+  (
+    export PATH="$dir" FAKE_CERTIFICATE_READY=False
+    if certificate_ready; then exit 1; fi
+    exit 0
+  ) || return 1
+  (
+    export PATH="$dir" FAKE_TLS_CRT=
+    if tls_secret_present; then exit 1; fi
+    exit 0
+  ) || return 1
+  python3 - "$dir/gateway.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["status"]["listeners"][0]["conditions"][1]["status"] = "False"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if gateway_https_listener_programmed; then exit 1; fi
+    exit 0
+  )
+}
+
+scenario_tls_waits_for_certificate_secret_and_https_listener() {
+  local root="$TEST_TMP/scenario-tls"
+  make_cli_scenario_sandbox "$root"
+  (
+    export E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=tls CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$root/calls"; }
+    enable_tls() { record enable_tls; }
+    wait_for() { shift; "$@"; }
+    certificate_ready() { record certificate_ready; }
+    tls_secret_present() { record tls_secret_present; }
+    platform_gateway_programmed() { record platform_gateway_programmed; }
+    gateway_https_listener_programmed() { record gateway_https_listener_programmed; }
+    kubectl() { :; }
+    scenario_tls
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    enable_tls certificate_ready tls_secret_present platform_gateway_programmed \
+    gateway_https_listener_programmed)" ]
+}
+
+# ----------------------------------------------------------- extended failures
+
+imagebuild_job_failed_requires_a_terminal_failed_condition() {
+  local dir="$TEST_TMP/imagebuild-failed"
+  mkdir -p "$dir"
+  cat > "$dir/jobs.json" << 'EOF'
+{"items":[
+ {"metadata":{"name":"imagebuild-e2ebad-abc12345-deadbeef"},
+  "status":{"conditions":[{"type":"Failed","status":"True"}],"failed":1}},
+ {"metadata":{"name":"imagebuild-e2ebad-ffffffff-cafebabe"},
+  "status":{"conditions":[{"type":"Complete","status":"True"}]}}
+]}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+[ "\$*" = '-n drycc get jobs -l heritage=drycc -o json' ] || exit 64
+cat "$dir/jobs.json"
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH"
+    imagebuild_job_failed e2ebad abc12345 || exit 1
+    if imagebuild_job_failed e2ebad ffffffff; then exit 1; fi
+    if imagebuild_job_failed e2ebad 00000000; then exit 1; fi
+    exit 0
+  ) || return 1
+  python3 - "$dir/jobs.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["status"]["conditions"] = []
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if imagebuild_job_failed e2ebad abc12345; then exit 1; fi
+    exit 0
+  )
+}
+
+scenario_failure_rejects_bad_names_and_cleans_up_failed_build_app() {
+  local root="$TEST_TMP/scenario-failure"
+  make_cli_scenario_sandbox "$root"
+  cp -R "$SCRIPT_DIR/sample-app" "$root/_tests/sample-app"
+  local real_git
+  real_git=$(command -v git)
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'create Invalid_App --no-remote')
+    printf 'Error: unknown error (400): App name must start with an alphabetic character\n' >&2
+    exit 1
+    ;;
+  'create e2ebad --no-remote') : > "$SANDBOX/namespace" ;;
+  'keys add e2e '*) ;;
+  'releases -a e2ebad')
+    printf '%s\n' 'STATE VERSION CREATED SUMMARY' 'created v1 2026-12-07T13:13:42+08:00 e2e01 created initial release'
+    ;;
+  'destroy -a e2ebad --confirm e2ebad') : > "$SANDBOX/destroyed" ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/git" << EOF
+#!/usr/bin/env bash
+if [ "\${3:-}" = push ]; then
+  printf 'git %s\n' "\$*" >> "\$CALL_LOG"
+  shortsha=\$("$real_git" -C "\$2" rev-parse --short=8 HEAD) || exit 65
+  printf '{"items":[{"metadata":{"name":"imagebuild-e2ebad-%s-deadbeef"},"status":{"conditions":[{"type":"Failed","status":"True"}],"failed":1}}]}\n' \
+    "\$shortsha" > "$root/jobs.json"
+  printf 'remote: build pod exited with code 1, stopping build\n' >&2
+  printf 'error: failed to push some refs to ssh://git@127.0.0.1:32222/e2ebad.git\n' >&2
+  exit 1
+fi
+exec "$real_git" "\$@"
+EOF
+  cat > "$root/timeout" << 'EOF'
+#!/usr/bin/env bash
+[ "$1" = 900 ] || exit 64
+shift
+"$@"
+EOF
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+case "$*" in
+  'get namespace e2ebad') [ -f "$SANDBOX/namespace" ] ;;
+  '-n drycc get jobs -l heritage=drycc -o json') cat "$SANDBOX/jobs.json" ;;
+  '-n drycc get job imagebuild-e2ebad-'*' -o jsonpath='*)
+    printf 'True'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/git" "$root/timeout" "$root/kubectl"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=failure CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" KUBECTL_LOG="$root/kubectl-calls" SANDBOX="$root"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
+    start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
+    stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
+    dump_imagebuild_pod_logs() { printf 'dump_logs %s\n' "$*" >> "$CALL_LOG"; }
+    app_destroyed() { [ -f "$root/destroyed" ]; }
+    wait_for() { shift; "$@"; }
+    scenario_failure
+  ) || return 1
+  grep -qx 'cli create Invalid_App --no-remote' "$root/calls" || return 1
+  grep -qx 'cli create e2ebad --no-remote' "$root/calls" || return 1
+  grep -qx 'push_base_image' "$root/calls" || return 1
+  [ "$(grep -c '^cli releases -a e2ebad$' "$root/calls")" -eq 2 ] || return 1
+  grep -qx 'cli destroy -a e2ebad --confirm e2ebad' "$root/calls" || return 1
+  grep -q '400' "$root/e2e/failure-invalid-create.txt" || return 1
+  grep -q 'App name' "$root/e2e/failure-invalid-create.txt" || return 1
+  grep -qx 'RUN exit 1' "$root/e2e/app/Dockerfile" || return 1
+  grep -q 'error: failed to push some refs' "$root/e2e/failure-git-push.log" || return 1
+  grep -q 'build pod exited with code 1' "$root/e2e/failure-git-push.log" || return 1
+  grep -Eq '^job=imagebuild-e2ebad-[0-9a-f]{8}-deadbeef failed=True$' "$root/e2e/failure-job.txt" || return 1
+  cmp -s "$root/e2e/failure-releases-before.txt" "$root/e2e/failure-releases.txt" || return 1
+  grep -Eq '^created[[:space:]]+v1[[:space:]]' "$root/e2e/failure-releases-before.txt" || return 1
+  [ -f "$root/destroyed" ]
+}
+
+check "enable_tls preserves values and uses the chart issuer before test substitution" \
+  enable_tls_preserves_credentials_and_uses_the_chart_issuer_wiring
+check "TLS assertions require Certificate, Secret, and Programmed HTTPS listener" \
+  tls_assertions_require_certificate_secret_and_programmed_https
+check "scenario_tls waits for the complete certificate and HTTPS contract" \
+  scenario_tls_waits_for_certificate_secret_and_https_listener
+check "imagebuild_job_failed requires a terminal Failed condition" \
+  imagebuild_job_failed_requires_a_terminal_failed_condition
+check "scenario_failure covers API validation, build failure, no Release, and cleanup" \
+  scenario_failure_rejects_bad_names_and_cleans_up_failed_build_app
 
 # ------------------------------------------------------------------- summary
 

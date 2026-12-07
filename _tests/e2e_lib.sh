@@ -567,6 +567,54 @@ upgrade_umbrella() {
   cat "$E2E_TMP/upgrade-helm-list.txt"
 }
 
+# use_test_issuer: kind has no public ingress, so the chart's ACME HTTP01 Issuer
+# cannot complete. Preserve the chart-owned Certificate and its issuerRef, but
+# replace Issuer/drycc-issuer with a same-name selfSigned Issuer for this test.
+# Any ACME CertificateRequest/Order is removed so issuance restarts cleanly.
+use_test_issuer() {
+  log "replace ACME Issuer/drycc-issuer with a test-only selfSigned Issuer"
+  kubectl -n "$PLATFORM_NAMESPACE" delete issuer drycc-issuer --ignore-not-found \
+    || fail "could not remove the chart's ACME Issuer/drycc-issuer"
+  kubectl -n "$PLATFORM_NAMESPACE" delete certificaterequest,order \
+    -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found \
+    || fail "could not remove stale ACME requests for Certificate/drycc-auto-tls"
+  kubectl apply -f - << EOF
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: drycc-issuer
+  namespace: $PLATFORM_NAMESPACE
+spec:
+  selfSigned: {}
+EOF
+}
+
+# enable_tls: preserve the run's generated credentials, change only the global
+# TLS toggle, and let the gateway chart render its own Certificate and Issuer.
+# The test issuer is substituted only after Helm has created that chart wiring.
+enable_tls() {
+  local values="$E2E_TMP/values.yaml"
+  [ -f "$values" ] || fail "runtime values are missing; install before enabling TLS"
+  python3 - "$values" << 'PY' || fail "could not enable global.certManagerEnabled in $values"
+import sys
+
+path = sys.argv[1]
+lines = open(path).read().splitlines(True)
+out, replaced = [], 0
+for line in lines:
+    if line.rstrip("\n") == "  certManagerEnabled: false":
+        out.append("  certManagerEnabled: true\n")
+        replaced += 1
+    else:
+        out.append(line)
+if replaced != 1:
+    sys.exit("expected exactly one certManagerEnabled: false entry, found %d" % replaced)
+open(path, "w").writelines(out)
+PY
+  upgrade_umbrella
+  use_test_issuer
+}
+
 # ensure_rwx_storage_class: the chart's storageClass.create path must have
 # produced the class; if it did not (a chart values rename, a mirror chart),
 # apply the same StorageClass directly instead of silently losing the RWX
@@ -970,6 +1018,48 @@ platform_gateway_programmed() {
   programmed=$(kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway \
     -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2> /dev/null)
   [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
+}
+
+# certificate_ready: the chart-owned Certificate has issued successfully.
+certificate_ready() {
+  [ "$(kubectl -n "$PLATFORM_NAMESPACE" get certificate drycc-auto-tls \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
+}
+
+# tls_secret_present: both PEM fields must resolve before Envoy can program the
+# HTTPS listener. Only the presence of base64 values is checked, never logged.
+tls_secret_present() {
+  local crt key
+  crt=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-auto-tls \
+    -o jsonpath='{.data.tls\.crt}' 2> /dev/null) || return 1
+  key=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-auto-tls \
+    -o jsonpath='{.data.tls\.key}' 2> /dev/null) || return 1
+  [ -n "$crt" ] && [ -n "$key" ]
+}
+
+# gateway_https_listener_programmed: require the chart's https-443 listener to
+# be Programmed (and Accepted when that per-listener condition is exposed).
+gateway_https_listener_programmed() {
+  kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    gateway = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for listener in gateway.get("status", {}).get("listeners", []):
+    if listener.get("name") != "https-443":
+        continue
+    conditions = {c.get("type"): c.get("status") for c in listener.get("conditions", [])}
+    if conditions.get("Programmed") != "True":
+        sys.exit(1)
+    if "Accepted" in conditions and conditions["Accepted"] != "True":
+        sys.exit(1)
+    sys.exit(0)
+sys.exit(1)
+'
 }
 
 # platform_passport_creds_ok: passport-creds carries the Builder OAuth client
@@ -1462,11 +1552,17 @@ configure_git_remote() {
   require_cmd ssh-keygen git
   local cli="$E2E_REPO_ROOT/_tests/cli.sh"
   local app=${E2E_CLI_APP:-e2eapp} app_dir="$E2E_TMP/app"
-  rm -f "$E2E_TMP/id_ed25519" "$E2E_TMP/id_ed25519.pub"
-  ssh-keygen -t ed25519 -N "" -f "$E2E_TMP/id_ed25519" > /dev/null \
-    || fail "could not generate the E2E Builder SSH key"
-  "$cli" keys add e2e "$E2E_TMP/id_ed25519.pub" \
-    || fail "drycc keys add could not register the E2E Builder SSH key"
+  if [ -s "$E2E_TMP/id_ed25519" ] && [ -s "$E2E_TMP/id_ed25519.pub" ]; then
+    # The earlier build scenario already registered this exact key. Reuse it for
+    # the failure app; creating the same Controller Key again would be a 400.
+    log "reuse the registered E2E Builder SSH key for $app"
+  else
+    rm -f "$E2E_TMP/id_ed25519" "$E2E_TMP/id_ed25519.pub"
+    ssh-keygen -t ed25519 -N "" -f "$E2E_TMP/id_ed25519" > /dev/null \
+      || fail "could not generate the E2E Builder SSH key"
+    "$cli" keys add e2e "$E2E_TMP/id_ed25519.pub" \
+      || fail "drycc keys add could not register the E2E Builder SSH key"
+  fi
 
   rm -rf "$app_dir"
   mkdir -p "$app_dir"
@@ -1526,6 +1622,32 @@ for item in items:
         continue
     conditions = item.get("status", {}).get("conditions", [])
     if any(c.get("type") == "Complete" and c.get("status") == "True" for c in conditions):
+        sys.exit(0)
+sys.exit(1)
+' "$app" "$shortsha"
+}
+
+# imagebuild_job_failed <app> <shortsha>: silent bounded-wait predicate for the
+# intentional Dockerfile failure. A Pod failure alone is insufficient: require
+# the matching Job's terminal Failed=True condition (its backoffLimit is zero).
+imagebuild_job_failed() {
+  local app=$1 shortsha=$2
+  kubectl -n "$PLATFORM_NAMESPACE" get jobs -l heritage=drycc -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+app, shortsha = sys.argv[1], sys.argv[2]
+prefix = "imagebuild-%s-%s-" % (app, shortsha)
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for item in items:
+    if not item.get("metadata", {}).get("name", "").startswith(prefix):
+        continue
+    conditions = item.get("status", {}).get("conditions", [])
+    if any(c.get("type") == "Failed" and c.get("status") == "True" for c in conditions):
         sys.exit(0)
 sys.exit(1)
 ' "$app" "$shortsha"
