@@ -193,7 +193,22 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: 500m, memory: 512Mi}
+        # App ResourceQuotas require limits on every container. The EG
+        # shutdown-manager sidecar has requests but no defaults for limits.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                  - name: shutdown-manager
+                    resources:
+                      limits: {cpu: 100m, memory: 64Mi}
+      # In GatewayNamespace mode EG otherwise names the Service after the
+      # Gateway, which is also the app id and the Controller backend Service.
       envoyService:
+        name: drycc-envoy
         type: ClusterIP
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -1064,7 +1079,176 @@ if spec.get("storageClassName") != sys.argv[1]:
 ' "$RWX_STORAGE_CLASS" 2> /dev/null
 }
 
+# app_web_pod_data_ready <app>: at least one current web Pod is Ready and has
+# the data PVC mounted at /data. The CLI mount request is asynchronous, so this
+# is a bounded-wait predicate rather than an immediate post-request assertion.
+app_web_pod_data_ready() {
+  local app=$1
+  kubectl -n "$app" get pods -l "app=$app,type=web" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for pod in items:
+    if pod.get("metadata", {}).get("deletionTimestamp"):
+        continue
+    conditions = pod.get("status", {}).get("conditions", [])
+    if not any(c.get("type") == "Ready" and c.get("status") == "True"
+               for c in conditions):
+        continue
+    spec = pod.get("spec", {})
+    claims = {
+        volume.get("name"): volume.get("persistentVolumeClaim", {}).get("claimName")
+        for volume in spec.get("volumes", [])
+    }
+    if claims.get("data") != "data":
+        continue
+    for container in spec.get("containers", []):
+        for mount in container.get("volumeMounts", []):
+            if mount.get("name") == "data" and mount.get("mountPath") == "/data":
+                sys.exit(0)
+sys.exit(1)
+'
+}
+
+# app_domain_route_ready <app> <hostname>: the Controller puts hostnames on the
+# HTTP ListenerSet and attaches HTTPRoute/<app> to the domain's section. Require
+# both halves before sending traffic through Envoy.
+app_domain_route_ready() {
+  local app=$1 hostname=$2 section=${2//./-}
+  kubectl -n "$app" get listenerset "$app-http-80" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+hostname = sys.argv[1]
+try:
+    listener_set = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for listener in listener_set.get("spec", {}).get("listeners", []):
+    if listener.get("hostname") == hostname:
+        sys.exit(0)
+sys.exit(1)
+' "$hostname" || return 1
+  kubectl -n "$app" get httproute "$app" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+listener_set, section = sys.argv[1], sys.argv[2]
+try:
+    route = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for parent in route.get("spec", {}).get("parentRefs", []):
+    if (parent.get("kind") == "ListenerSet"
+            and parent.get("name") == listener_set
+            and parent.get("sectionName") == section):
+        sys.exit(0)
+sys.exit(1)
+' "$app-http-80" "$section"
+}
+
+# app_gateway_accepted_programmed <app>: silent bounded-wait predicate for the
+# Controller-created per-app Gateway.
+app_gateway_accepted_programmed() {
+  local app=$1 accepted programmed
+  accepted=$(kubectl -n "$app" get gateway "$app" \
+    -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null)
+  programmed=$(kubectl -n "$app" get gateway "$app" \
+    -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2> /dev/null)
+  [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
+}
+
+# app_envoy_dataplane_ready <app>: exactly one owned ClusterIP Service and one
+# Available Deployment, with a ready endpoint and an HTTP Service port 80.
+app_envoy_dataplane_ready() {
+  local app=$1
+  local selector="gateway.envoyproxy.io/owning-gateway-name=$app"
+  kubectl -n "$app" get service -l "$selector" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+if len(items) != 1:
+    sys.exit(1)
+spec = items[0].get("spec", {})
+if spec.get("type", "ClusterIP") != "ClusterIP":
+    sys.exit(1)
+if not any(port.get("port") == 80 for port in spec.get("ports", [])):
+    sys.exit(1)
+' || return 1
+  kubectl -n "$app" get deployment -l "$selector" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+if len(items) != 1:
+    sys.exit(1)
+deploy = items[0]
+spec = deploy.get("spec", {})
+status = deploy.get("status", {})
+desired = spec.get("replicas", 1)
+if status.get("observedGeneration", 0) < deploy.get("metadata", {}).get("generation", 0):
+    sys.exit(1)
+if status.get("availableReplicas", 0) < desired:
+    sys.exit(1)
+if status.get("updatedReplicas", 0) < desired:
+    sys.exit(1)
+' || return 1
+  kubectl -n "$app" get endpoints -l "$selector" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for endpoint in items:
+    for subset in endpoint.get("subsets", []):
+        if subset.get("addresses"):
+            sys.exit(0)
+sys.exit(1)
+'
+}
+
 # --------------------------------------------------------- routing helpers
+
+# envoy_service_for_app <app>: print the one Envoy data-plane Service owned by
+# Gateway/<app>. Never guess the generated name or silently select a duplicate.
+envoy_service_for_app() {
+  local app=$1
+  local selector="gateway.envoyproxy.io/owning-gateway-name=$app"
+  local names
+  if ! names=$(kubectl -n "$app" get service -l "$selector" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+    2> "$E2E_TMP/envoy-service.err"); then
+    fail "kubectl get service failed: $(cat "$E2E_TMP/envoy-service.err")"
+  fi
+  case "$names" in
+    '')
+      fail "no Envoy data-plane Service matches $selector in namespace $app"
+      ;;
+    *$'\n'*)
+      fail "multiple Envoy data-plane Services match $selector in namespace $app: $(printf '%s' "$names" | tr '\n' ' ')"
+      ;;
+  esac
+  printf '%s\n' "$names"
+}
 
 # start_port_forward <namespace> <target> <local-port> <remote-port>
 # target is a resource reference ("service/drycc-gateway",
@@ -1097,6 +1281,27 @@ stop_port_forward() {
     wait "$PORT_FORWARD_PID" 2> /dev/null || true
     PORT_FORWARD_PID=
   fi
+}
+
+# port_forward_envoy <app> [local-port]: discover and forward the app Gateway's
+# ClusterIP data-plane Service. The common forward owns/reaps the previous PID.
+port_forward_envoy() {
+  local app=$1 local_port=${2:-18080} svc
+  svc=$(envoy_service_for_app "$app") \
+    || fail "could not identify the Envoy data-plane Service for $app"
+  start_port_forward "$app" "service/$svc" "$local_port" 80
+}
+
+# app_http_marker_responding <hostname> <marker>: one silent poll step for the
+# sample application's static response through the forwarded Envoy Service.
+app_http_marker_responding() {
+  local hostname=$1 marker=$2 body
+  body=$(curl -fsS --max-time 5 -H "Host: $hostname" \
+    http://127.0.0.1:18080/ 2> /dev/null) || return 1
+  case "$body" in
+    *"$marker"*) return 0 ;;
+  esac
+  return 1
 }
 
 # tcp_port_open <port>: a protocol-neutral readiness check for TCP Services.

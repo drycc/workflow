@@ -711,7 +711,22 @@ spec:
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: 500m, memory: 512Mi}
+        # App ResourceQuotas require limits on every container. The EG
+        # shutdown-manager sidecar has requests but no defaults for limits.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                  - name: shutdown-manager
+                    resources:
+                      limits: {cpu: 100m, memory: 64Mi}
+      # In GatewayNamespace mode EG otherwise names the Service after the
+      # Gateway, which is also the app id and the Controller backend Service.
       envoyService:
+        name: drycc-envoy
         type: LoadBalancer
   telemetry:
     metrics:

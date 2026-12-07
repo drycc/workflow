@@ -65,7 +65,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # Passport rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
-CORE_SCENARIOS=(install seed-cli create-config git-push-build)
+CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route)
 EXTENDED_SCENARIOS=()
 E2E_CLI_APP=e2eapp
 
@@ -237,6 +237,94 @@ scenario_git_push_build() {
   wait_for 120 volume_data_web_mounted \
     || fail "drycc volumes info data did not show web=/data for $app within 120s"
   log "app $app volume data is mounted at web=/data"
+}
+
+# scenario_ps_route: prove the CLI sees a running web process with its RWX
+# mount, attach the explicit app domain, and drive an HTTP request through the
+# per-app Envoy data plane. The Controller creates no default app domain.
+scenario_ps_route() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  local domain="$app.$PLATFORM_DOMAIN" marker="drycc platform e2e $app"
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+
+  local ps_output
+  if ! ps_output=$("$cli" ps -a "$app" 2>&1); then
+    printf '%s\n' "$ps_output" >&2
+    fail "drycc ps failed for $app"
+  fi
+  printf '%s\n' "$ps_output" > "$E2E_TMP/ps-route-ps.txt"
+  printf '%s\n' "$ps_output" | awk '
+    NR == 1 { next }
+    $3 == "up" && $4 == "web" {
+      split($5, ready, "/")
+      if (ready[1] ~ /^[1-9][0-9]*$/ && ready[1] == ready[2]) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' || fail "drycc ps did not show a fully Ready running web pod for $app"
+  log "drycc ps shows a running web process with a Ready pod"
+
+  wait_for 300 app_web_pod_data_ready "$app" \
+    || fail "no Ready $app web Pod mounted PVC/data at /data within 300s"
+  kubectl -n "$app" get pods -l "app=$app,type=web" -o json \
+    > "$E2E_TMP/ps-route-pods.json" \
+    || fail "could not record the mounted $app web Pods"
+  log "a Ready $app web Pod has PVC/data mounted at /data"
+
+  # The current CLI requires an explicit ptype for domains add; web is the
+  # process served by the Controller's default Service and HTTPRoute.
+  local domain_output domain_status=0
+  domain_output=$("$cli" domains add "$domain" -a "$app" --ptype web 2>&1) \
+    || domain_status=$?
+  printf '%s\n' "$domain_output" > "$E2E_TMP/ps-route-domain.txt"
+  if [ "$domain_status" -ne 0 ]; then
+    # Reuse runs may already own the domain; an existing correct attachment is
+    # idempotent, but any other CLI error remains a failure with its output.
+    if ! app_domain_route_ready "$app" "$domain"; then
+      printf '%s\n' "$domain_output" >&2
+      fail "drycc domains add $domain failed for $app"
+    fi
+    log "reuse existing domain attachment $domain"
+  fi
+  wait_for 300 app_domain_route_ready "$app" "$domain" \
+    || fail "ListenerSet/HTTPRoute for $app did not attach $domain within 300s"
+  kubectl -n "$app" get listenerset "$app-http-80" -o json \
+    > "$E2E_TMP/ps-route-listenerset.json" \
+    || fail "could not record ListenerSet/$app-http-80"
+  kubectl -n "$app" get httproute "$app" -o json \
+    > "$E2E_TMP/ps-route-httproute.json" \
+    || fail "could not record HTTPRoute/$app"
+  log "ListenerSet/$app-http-80 and HTTPRoute/$app carry $domain"
+
+  wait_for 300 app_gateway_accepted_programmed "$app" \
+    || fail "Gateway/$app did not reach Accepted=True and Programmed=True within 300s"
+  kubectl -n "$app" get gateway "$app" -o json \
+    > "$E2E_TMP/ps-route-gateway.json" \
+    || fail "could not record Gateway/$app"
+  wait_for 300 app_envoy_dataplane_ready "$app" \
+    || fail "the ClusterIP Envoy data plane for Gateway/$app was not Ready within 300s"
+  local svc service_type
+  svc=$(envoy_service_for_app "$app") \
+    || fail "could not identify the Envoy Service for Gateway/$app"
+  kubectl -n "$app" get service "$svc" -o json \
+    > "$E2E_TMP/ps-route-envoy-service.json" \
+    || fail "could not record Service/$svc"
+  service_type=$(kubectl -n "$app" get service "$svc" -o jsonpath='{.spec.type}') \
+    || fail "could not read Service/$svc type"
+  [ "$service_type" = "ClusterIP" ] \
+    || fail "Envoy Service/$svc has type ${service_type:-unknown}, expected ClusterIP"
+  log "Gateway/$app is Accepted/Programmed; Service/$svc is Ready ClusterIP"
+
+  port_forward_envoy "$app" 18080
+  wait_for 120 app_http_marker_responding "$domain" "$marker" \
+    || fail "GET / through Service/$svc with Host $domain did not return the sample marker within 120s"
+  curl -fsS --max-time 10 -H "Host: $domain" http://127.0.0.1:18080/ \
+    > "$E2E_TMP/ps-route-http.html" \
+    || fail "could not record the HTTP response from Service/$svc"
+  grep -Fq "$marker" "$E2E_TMP/ps-route-http.html" \
+    || fail "the recorded HTTP response did not contain $marker"
+  log "HTTP 127.0.0.1:18080/ with Host $domain returned: $marker"
+  stop_port_forward
 }
 
 # scenario_preflight: kind + Envoy Gateway smoke test. It creates the cluster

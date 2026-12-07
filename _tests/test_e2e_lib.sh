@@ -759,7 +759,13 @@ install_gateway_class_orders_envoyproxy_first_with_clusterip() {
   [ "$proxy_line" -lt "$class_line" ] || return 1
   grep -q '^  name: eg$' "$manifest" || return 1
   grep -q '^      envoyService:$' "$manifest" || return 1
+  grep -q '^        name: drycc-envoy$' "$manifest" || return 1
   grep -q '^        type: ClusterIP$' "$manifest" || return 1
+  # App ResourceQuotas require limits for every container, including EG's
+  # shutdown-manager sidecar; patch only that container and retain envoy's.
+  grep -q '^        patch:$' "$manifest" || return 1
+  grep -q -- '- name: shutdown-manager' "$manifest" || return 1
+  grep -q 'limits: {cpu: 100m, memory: 64Mi}' "$manifest" || return 1
   grep -q '^          image: docker.io/envoyproxy/envoy:distroless-v1.40.2$' "$manifest" || return 1
   grep -q '^  controllerName: gateway.envoyproxy.io/gatewayclass-controller$' "$manifest" || return 1
   grep -q '^    kind: EnvoyProxy$' "$manifest" || return 1
@@ -770,6 +776,22 @@ install_gateway_class_orders_envoyproxy_first_with_clusterip() {
   grep -q '^podman image exists docker.io/envoyproxy/envoy:distroless-v1.40.2$' "$dir/podman.log" || return 1
   grep -q "^kind load image-archive $E2E_TMP/docker.io_envoyproxy_envoy_distroless-v1.40.2.tar --name drycc-platform-e2e-test$" "$dir/kind.log" || return 1
   return 0
+}
+
+production_installer_names_envoy_and_limits_shutdown_manager() {
+  local manifest="$TEST_TMP/production-envoyproxy.yaml"
+  awk '
+    /^kind: EnvoyProxy$/ { copying = 1 }
+    /^kind: GatewayClass$/ { copying = 0 }
+    copying { print }
+  ' "$SCRIPT_DIR/../install.sh" > "$manifest"
+  # GatewayNamespace mode otherwise names the data-plane Service after the app,
+  # colliding with the Controller's backend Service/<app>. A fixed name is
+  # unique per app namespace and shared by the one platform Gateway in drycc.
+  grep -q '^      envoyService:$' "$manifest" || return 1
+  grep -q '^        name: drycc-envoy$' "$manifest" || return 1
+  grep -q -- '- name: shutdown-manager' "$manifest" || return 1
+  grep -q 'limits: {cpu: 100m, memory: 64Mi}' "$manifest"
 }
 
 apply_preflight_gateway_uses_fixed_namespace() {
@@ -811,6 +833,8 @@ check "install_envoy_gateway preloads and installs in GatewayNamespace mode" \
   install_envoy_gateway_uses_gateway_namespace_mode
 check "install_gateway_class applies EnvoyProxy first with a ClusterIP Service" \
   install_gateway_class_orders_envoyproxy_first_with_clusterip
+check "production installer avoids app Service collisions and quota failures" \
+  production_installer_names_envoy_and_limits_shutdown_manager
 check "apply_preflight_gateway uses the fixed drycc namespace" \
   apply_preflight_gateway_uses_fixed_namespace
 check "remove_preflight_gateway deletes only the run's throwaway Gateway" \
@@ -1591,14 +1615,14 @@ orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route)" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2518,6 +2542,219 @@ check "wait_build_and_release records build, release, Registry, and runtime evid
   wait_build_and_release_asserts_cli_and_runtime_evidence
 check "scenario_git_push_build mounts data only after the first Release" \
   scenario_git_push_build_pushes_then_mounts_after_release
+
+# ------------------------------------------------------------- ps and routing
+
+make_app_routing_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  cat > "$dir/pods.json" << 'EOF'
+{"items":[{"metadata":{"name":"e2eapp-web-1","labels":{"app":"e2eapp","type":"web"}},
+ "spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}],
+ "containers":[{"name":"e2eapp-web","volumeMounts":[{"name":"data","mountPath":"/data"}]}]},
+ "status":{"conditions":[{"type":"Ready","status":"True"}]}}]}
+EOF
+  cat > "$dir/listenerset.json" << 'EOF'
+{"metadata":{"name":"e2eapp-http-80"},
+ "spec":{"listeners":[{"name":"e2eapp-example-test","hostname":"e2eapp.example.test","port":80,"protocol":"HTTP"}]}}
+EOF
+  cat > "$dir/httproute.json" << 'EOF'
+{"metadata":{"name":"e2eapp"},
+ "spec":{"parentRefs":[{"group":"gateway.networking.k8s.io","kind":"ListenerSet",
+ "name":"e2eapp-http-80","sectionName":"e2eapp-example-test"}],
+ "rules":[{"backendRefs":[{"kind":"Service","name":"e2eapp","port":80,"weight":100}]}]}}
+EOF
+  cat > "$dir/services.json" << 'EOF'
+{"items":[{"metadata":{"name":"envoy-e2eapp"},
+ "spec":{"type":"ClusterIP","ports":[{"name":"http-80","port":80,"targetPort":10080}]}}]}
+EOF
+  cat > "$dir/deployments.json" << 'EOF'
+{"items":[{"metadata":{"name":"envoy-e2eapp"},"spec":{"replicas":1},
+ "status":{"observedGeneration":1,"availableReplicas":1,"updatedReplicas":1}}]}
+EOF
+  cat > "$dir/endpoints.json" << 'EOF'
+{"items":[{"metadata":{"name":"envoy-e2eapp"},
+ "subsets":[{"addresses":[{"ip":"10.244.0.10"}],"ports":[{"port":10080}]}]}]}
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n e2eapp get pods -l app=e2eapp,type=web -o json') cat "$dir/pods.json" ;;
+  '-n e2eapp get listenerset e2eapp-http-80 -o json') cat "$dir/listenerset.json" ;;
+  '-n e2eapp get httproute e2eapp -o json') cat "$dir/httproute.json" ;;
+  '-n e2eapp get gateway e2eapp -o jsonpath='*'Accepted'*) printf '%s' "\${FAKE_GATEWAY_ACCEPTED:-True}" ;;
+  '-n e2eapp get gateway e2eapp -o jsonpath='*'Programmed'*) printf '%s' "\${FAKE_GATEWAY_PROGRAMMED:-True}" ;;
+  '-n e2eapp get service -l gateway.envoyproxy.io/owning-gateway-name=e2eapp -o json') cat "$dir/services.json" ;;
+  '-n e2eapp get deployment -l gateway.envoyproxy.io/owning-gateway-name=e2eapp -o json') cat "$dir/deployments.json" ;;
+  '-n e2eapp get endpoints -l gateway.envoyproxy.io/owning-gateway-name=e2eapp -o json') cat "$dir/endpoints.json" ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+app_routing_predicates_require_live_attachment_and_mount() {
+  local dir="$TEST_TMP/app-routing-predicates"
+  make_app_routing_sandbox "$dir"
+  (
+    export PATH="$dir:$PATH"
+    app_web_pod_data_ready e2eapp || exit 1
+    app_domain_route_ready e2eapp e2eapp.example.test || exit 1
+    app_gateway_accepted_programmed e2eapp || exit 1
+    app_envoy_dataplane_ready e2eapp || exit 1
+  ) || return 1
+
+  python3 - "$dir/pods.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] = "/elsewhere"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if app_web_pod_data_ready e2eapp; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_app_routing_sandbox "$dir"
+  python3 - "$dir/listenerset.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["spec"]["listeners"][0]["hostname"] = "other.example.test"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if app_domain_route_ready e2eapp e2eapp.example.test; then exit 1; fi
+    exit 0
+  ) || return 1
+
+  make_app_routing_sandbox "$dir"
+  python3 - "$dir/services.json" << 'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"][0]["spec"]["type"] = "LoadBalancer"
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir:$PATH"
+    if app_envoy_dataplane_ready e2eapp; then exit 1; fi
+    export FAKE_GATEWAY_PROGRAMMED=False
+    if app_gateway_accepted_programmed e2eapp; then exit 1; fi
+    exit 0
+  )
+}
+
+envoy_service_for_app_uses_owner_label_and_rejects_ambiguity() {
+  local dir="$TEST_TMP/app-envoy-service"
+  mkdir -p "$dir"
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n e2eapp get service -l gateway.envoyproxy.io/owning-gateway-name=e2eapp -o jsonpath='*)
+    printf '%s' "\${FAKE_SERVICES:-envoy-e2eapp}" ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e"
+    mkdir -p "$E2E_TMP"
+    log() { :; }
+    [ "$(envoy_service_for_app e2eapp)" = envoy-e2eapp ] || exit 1
+    start_port_forward() { printf 'forward %s\n' "$*" >> "$dir/forward.log"; }
+    port_forward_envoy e2eapp 18080 || exit 1
+  ) || return 1
+  grep -qx 'forward e2eapp service/envoy-e2eapp 18080 80' "$dir/forward.log" || return 1
+  local out status
+  out=$(
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e"
+    export FAKE_SERVICES=$'envoy-one\nenvoy-two'
+    envoy_service_for_app e2eapp 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'multiple Envoy data-plane Services'
+}
+
+scenario_ps_route_drives_cli_and_http_assertion() {
+  local root="$TEST_TMP/scenario-ps-route"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'ps -a e2eapp')
+    printf '%s\n' 'NAME RELEASE STATE PTYPE READY RESTARTS STARTED' \
+      'e2eapp-web-1 v2 up web 1/1 0 2026-12-07T00:00:00Z'
+    ;;
+  'domains add e2eapp.example.test -a e2eapp --ptype web')
+    printf 'Adding e2eapp.example.test to e2eapp... done\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+case "$*" in
+  '-n e2eapp get service envoy-e2eapp -o jsonpath={.spec.type}') printf 'ClusterIP' ;;
+  *) printf '{}\n' ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh" "$root/kubectl"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=ps-route CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" KUBECTL_LOG="$root/kubectl-calls"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    start_port_forward() { record "http_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { shift; "$@"; }
+    app_web_pod_data_ready() { record "mounted $*"; }
+    app_domain_route_ready() { record "domain $*"; }
+    app_gateway_accepted_programmed() { record "gateway $*"; }
+    app_envoy_dataplane_ready() { record "dataplane $*"; }
+    envoy_service_for_app() { printf 'envoy-e2eapp\n'; }
+    port_forward_envoy() { record "envoy_forward $*"; }
+    app_http_marker_responding() { record "http_probe $*"; }
+    curl() {
+      printf 'curl %s\n' "$*" >> "$CALL_LOG"
+      printf '<body>drycc platform e2e e2eapp</body>\n'
+    }
+    scenario_ps_route || exit 1
+  ) || return 1
+  grep -qx 'cli ps -a e2eapp' "$root/calls" || return 1
+  grep -qx 'mounted e2eapp' "$root/calls" || return 1
+  grep -qx 'cli domains add e2eapp.example.test -a e2eapp --ptype web' "$root/calls" || return 1
+  grep -qx 'domain e2eapp e2eapp.example.test' "$root/calls" || return 1
+  grep -qx 'gateway e2eapp' "$root/calls" || return 1
+  grep -qx 'dataplane e2eapp' "$root/calls" || return 1
+  grep -qx 'envoy_forward e2eapp 18080' "$root/calls" || return 1
+  grep -qx 'http_probe e2eapp.example.test drycc platform e2e e2eapp' "$root/calls" || return 1
+  grep -q 'curl .*Host: e2eapp.example.test' "$root/calls" || return 1
+  grep -q 'drycc platform e2e e2eapp' "$root/e2e/ps-route-http.html" || return 1
+  grep -q 'up web 1/1' "$root/e2e/ps-route-ps.txt"
+}
+
+check "app routing predicates require a mounted pod and attached hostname" \
+  app_routing_predicates_require_live_attachment_and_mount
+check "Envoy Service discovery uses the app Gateway owner label" \
+  envoy_service_for_app_uses_owner_label_and_rejects_ambiguity
+check "scenario_ps_route proves ps, mount, domain, Gateway, and HTTP response" \
+  scenario_ps_route_drives_cli_and_http_assertion
 
 # ------------------------------------------------------------------- summary
 
