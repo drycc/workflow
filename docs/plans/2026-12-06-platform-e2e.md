@@ -130,7 +130,7 @@
 - Modify: `_tests/platform-e2e.sh` (register `ps-route`)
 
 **Interfaces:**
-- `ps-route`: `drycc ps` shows the web process type with a running pod; the Pod has the `data` PVC mounted at `/data`; the app namespace is the app id and the Controller creates `Gateway/<app>` there; discover that Gateway's Envoy data-plane Service in the app namespace by the Gateway E2E owning-gateway label (`gateway.envoyproxy.io/owning-gateway-name=<app>`), port-forward it, and `curl -H "Host: <app>.<domain>"` (or `--resolve`) returns the sample app response. Assert the app Gateway is Accepted and Programmed with its ClusterIP data-plane Service.
+- `ps-route`: `drycc ps` shows the web process type with a running pod; the Pod has the `data` PVC mounted at `/data`; the app namespace is the app id and the Controller creates `Gateway/<app>` there. The Controller does not assign a default domain, so run `drycc domains add <app>.<platformDomain> -a <app>` first and wait for the HTTPRoute/ListenerSet to carry the hostname; discover that Gateway's Envoy data-plane Service in the app namespace by the Gateway E2E owning-gateway label (`gateway.envoyproxy.io/owning-gateway-name=<app>`), port-forward it, and `curl -H "Host: <app>.<domain>"` (or `--resolve`) returns the sample app response. Assert the app Gateway is Accepted and Programmed with its ClusterIP data-plane Service.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**

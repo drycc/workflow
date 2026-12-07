@@ -290,8 +290,10 @@ does not expose (for example the app's HTTP response).
 5. `ps-route`
    - `drycc ps` shows the web process type with a running pod, and the Pod
      has the `data` PVC mounted at `/data`.
-   - Port-forward the app's Envoy data-plane Service and `curl` with the app
-     Host header; assert the sample app's response.
+   - `drycc domains add <app>.<platformDomain>` assigns the hostname (the
+     Controller does not create a default domain); port-forward the app's
+     Envoy data-plane Service and `curl` with the app Host header; assert the
+     sample app's response.
 6. `scale-destroy-rwx`
    - `drycc scale web=2`; assert two Ready pods.
    - Write a file under `/data` in one web Pod and read it from the other;
