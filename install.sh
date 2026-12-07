@@ -907,7 +907,7 @@ EOF
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
     cat << EOF > "/tmp/drycc-mirror-values.yaml"
 imagebuilder:
-  container_registries: |
+  containerRegistries: |
     unqualified-search-registries = ["docker.io"]
     short-name-mode="permissive"
     [[registry]]
@@ -920,7 +920,7 @@ EOF
   else
     cat << EOF > "/tmp/drycc-mirror-values.yaml"
 imagebuilder:
-  container_registries: |
+  containerRegistries: |
     unqualified-search-registries = ["docker.io"]
     short-name-mode="permissive"
 EOF
