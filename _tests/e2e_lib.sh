@@ -555,12 +555,16 @@ upgrade_umbrella() {
     || fail "the generated umbrella chart is missing; generate it before upgrading"
   [ -f "$E2E_TMP/values.yaml" ] \
     || fail "the runtime umbrella values are missing; install before upgrading"
+  local -a wait_args=(--wait)
+  if [ "${1:-}" = "--no-resource-wait" ]; then
+    wait_args=()
+  fi
   log "helm upgrade drycc $E2E_TMP/umbrella -n $PLATFORM_NAMESPACE with the existing runtime values"
   local start=$SECONDS
   helm upgrade drycc "$E2E_TMP/umbrella" \
     -n "$PLATFORM_NAMESPACE" \
     --values "$E2E_TMP/values.yaml" \
-    --wait --timeout 30m \
+    "${wait_args[@]}" --timeout 30m \
     || fail "helm upgrade of the umbrella chart failed"
   log "umbrella upgrade took $((SECONDS - start))s"
   helm list -n "$PLATFORM_NAMESPACE" > "$E2E_TMP/upgrade-helm-list.txt" 2>&1 || true
@@ -611,7 +615,10 @@ if replaced != 1:
     sys.exit("expected exactly one certManagerEnabled: false entry, found %d" % replaced)
 open(path, "w").writelines(out)
 PY
-  upgrade_umbrella
+  # Waiting for all resources here would wait forever for public ACME on kind.
+  # Omit Helm's resource wait so the chart-created ACME Issuer can be replaced;
+  # scenario_tls then bounds the Certificate, Secret, and Gateway assertions.
+  upgrade_umbrella --no-resource-wait
   use_test_issuer
 }
 
@@ -989,25 +996,33 @@ if not required.issubset(seen):
 
 # platform_jobs_complete: the Controller and Passport upgrade Jobs (one per
 # release revision) are Complete. CronJob-spawned Jobs are ignored: one may be
-# mid-flight on an hour boundary.
+# mid-flight on an hour boundary. After an upgrade, the Controller chart removes
+# its successful post-upgrade hook Job; --allow-missing-controller-job accepts
+# that evidence while still requiring every Job that remains to be Complete.
 platform_jobs_complete() {
-  kubectl -n "$PLATFORM_NAMESPACE" get job -o json 2> /dev/null | python3 -c '
+  local allow_missing_controller=0
+  if [ "${1:-}" = "--allow-missing-controller-job" ]; then
+    allow_missing_controller=1
+  fi
+  kubectl -n "$PLATFORM_NAMESPACE" get job -o json 2> /dev/null \
+    | python3 -c '
 import json
 import sys
 
+allow_missing_controller = sys.argv[1] == "1"
 try:
     items = json.load(sys.stdin).get("items", [])
 except ValueError:
     sys.exit(1)
-upgrade = [i for i in items if i["metadata"]["name"] == "drycc-controller-job-upgrade"
-           or i["metadata"]["name"].startswith("drycc-passport-job-upgrade-")]
-if len(upgrade) < 2:
+controller = [i for i in items if i["metadata"]["name"] == "drycc-controller-job-upgrade"]
+passport = [i for i in items if i["metadata"]["name"].startswith("drycc-passport-job-upgrade-")]
+if not passport or (not controller and not allow_missing_controller):
     sys.exit(1)
-for item in upgrade:
+for item in controller + passport:
     conditions = item.get("status", {}).get("conditions", [])
     if not any(c.get("type") == "Complete" and c.get("status") == "True" for c in conditions):
         sys.exit(1)
-'
+' "$allow_missing_controller"
 }
 
 # platform_gateway_programmed: Gateway/drycc-gateway is Accepted and Programmed.
@@ -1124,15 +1139,19 @@ registry_requires_auth() {
 # Controller/Passport upgrade Jobs.
 wait_platform_ready() {
   local timeout=${PLATFORM_READY_TIMEOUT:-900}
+  local -a job_args=()
+  if [ "${1:-}" = "--allow-missing-controller-job" ]; then
+    job_args=("$1")
+  fi
   log "wait up to ${timeout}s for every Deployment/StatefulSet in $PLATFORM_NAMESPACE"
   if ! wait_for "$timeout" platform_workloads_ready; then
     kubectl -n "$PLATFORM_NAMESPACE" get deployment,statefulset,job -o wide >&2 || true
     fail "platform workloads were not Ready within ${timeout}s"
   fi
   log "every Deployment and StatefulSet in $PLATFORM_NAMESPACE is Ready"
-  wait_for 300 platform_jobs_complete \
+  wait_for 300 platform_jobs_complete "${job_args[@]}" \
     || fail "the Controller/Passport upgrade Jobs did not complete within 300s"
-  log "the Controller and Passport upgrade Jobs completed"
+  log "the platform upgrade Job checks completed"
 }
 
 # --------------------------------------------------------------- CLI helpers

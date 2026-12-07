@@ -1500,6 +1500,32 @@ platform_assertions_accept_healthy_platform() {
   )
 }
 
+platform_jobs_accept_reaped_controller_hook_after_upgrade() {
+  local dir="$TEST_TMP/status-platform-reaped-controller"
+  make_status_platform_sandbox "$dir"
+  # The Controller chart's post-upgrade hook has hook-succeeded deletion, so a
+  # successful Helm upgrade leaves no Controller Job behind. Install remains
+  # strict: the default predicate must still reject the absent initial Job.
+  python3 - "$dir/jobs.json" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+data = json.load(open(path))
+data["items"] = [item for item in data["items"]
+                 if item["metadata"]["name"] != "drycc-controller-job-upgrade"]
+json.dump(data, open(path, "w"))
+PY
+  (
+    export PATH="$dir"
+    if platform_jobs_complete; then exit 1; fi
+    platform_jobs_complete --allow-missing-controller-job || exit 1
+    wait_for() { shift; "$@"; }
+    PLATFORM_READY_TIMEOUT=5 wait_platform_ready \
+      --allow-missing-controller-job > /dev/null 2>&1
+  )
+}
+
 platform_assertions_reject_broken_platform() {
   local dir="$TEST_TMP/status-platform-broken"
   make_status_platform_sandbox "$dir"
@@ -1591,6 +1617,8 @@ PY
 
 check "platform assertions accept a healthy platform" \
   platform_assertions_accept_healthy_platform
+check "upgrade readiness accepts the reaped Controller hook Job" \
+  platform_jobs_accept_reaped_controller_hook_after_upgrade
 check "platform assertions reject each broken condition" \
   platform_assertions_reject_broken_platform
 
@@ -3055,14 +3083,14 @@ scenario_full_umbrella_upgrades_and_waits_for_observability() {
     generate_full_umbrella() { record generate_full_umbrella; }
     preload_umbrella_images() { record preload_umbrella_images; }
     upgrade_umbrella() { record upgrade_umbrella; }
-    wait_platform_ready() { record wait_platform_ready; }
+    wait_platform_ready() { record "wait_platform_ready $*"; }
     wait_for() { shift; "$@"; }
     observability_components_ready() { record observability_components_ready; }
     scenario_full_umbrella
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     generate_full_umbrella preload_umbrella_images upgrade_umbrella \
-    wait_platform_ready observability_components_ready)" ]
+    'wait_platform_ready --allow-missing-controller-job' observability_components_ready)" ]
 }
 
 scenario_upgrade_preserves_readiness_and_cli_access_without_an_app() {
@@ -3087,12 +3115,12 @@ EOF
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
     upgrade_umbrella() { printf 'upgrade_umbrella\n' >> "$CALL_LOG"; }
-    wait_platform_ready() { printf 'wait_platform_ready\n' >> "$CALL_LOG"; }
+    wait_platform_ready() { printf 'wait_platform_ready %s\n' "$*" >> "$CALL_LOG"; }
     start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
     scenario_upgrade
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
-    upgrade_umbrella wait_platform_ready \
+    upgrade_umbrella 'wait_platform_ready --allow-missing-controller-job' \
     'forward drycc service/drycc-controller-api 38080 80' \
     'cli whoami' 'cli apps list')" ] || return 1
   grep -q 'You are e2e ' "$root/e2e/upgrade-whoami.txt" || return 1
@@ -3155,7 +3183,9 @@ enable_tls_preserves_credentials_and_uses_the_chart_issuer_wiring() {
   ! grep -q 'certManagerEnabled: false' "$tmp/values.yaml" || return 1
   grep -qx '  adminPassword: "unit-runtime-password"' "$tmp/values.yaml" || return 1
   [ "$(stat -c %a "$tmp/values.yaml")" = 600 ] || return 1
-  grep -q "^helm upgrade drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --wait --timeout 30m$" "$dir/helm.log" || return 1
+  # Public ACME cannot become Ready on kind. The TLS upgrade must return after
+  # applying the chart and running hooks so the test issuer can replace it.
+  grep -q "^helm upgrade drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --timeout 30m$" "$dir/helm.log" || return 1
   grep -qx 'kubectl -n drycc delete issuer drycc-issuer --ignore-not-found' "$dir/kubectl.log" || return 1
   grep -qx 'kubectl -n drycc delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found' "$dir/kubectl.log" || return 1
   grep -qx 'kind: Issuer' "$dir/issuer.yaml" || return 1

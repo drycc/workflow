@@ -507,7 +507,7 @@ scenario_full_umbrella() {
   generate_full_umbrella
   preload_umbrella_images
   upgrade_umbrella
-  wait_platform_ready
+  wait_platform_ready --allow-missing-controller-job
   wait_for 600 observability_components_ready \
     || fail "Grafana, FluentBit, and VictoriaMetrics were not all present and Ready within 600s"
   log "full umbrella is Ready with Grafana, FluentBit, and VictoriaMetrics"
@@ -518,7 +518,7 @@ scenario_full_umbrella() {
 # prove the API with whoami and apps list rather than requiring a replacement.
 scenario_upgrade() {
   upgrade_umbrella
-  wait_platform_ready
+  wait_platform_ready --allow-missing-controller-job
   cli_env
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" whoami_output apps_output
