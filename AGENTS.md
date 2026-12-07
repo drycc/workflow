@@ -201,6 +201,41 @@ Verify a values change by parsing the YAML, confirming each key exists in the
 component chart, and rendering the affected chart with `helm template` to show
 the value is consumed.
 
+## Platform E2E
+
+`_tests/platform-e2e.sh` (`make test-e2e`, `make test-e2e-extended`) installs
+the working-tree umbrella chart on kind and drives the user journey through
+workflow-cli. `.woodpecker/e2e-linux.yml` gates umbrella chart publication on
+it. Keep these constraints when changing the suite or the wiring it covers:
+
+- cert-manager and quickwit are core dependencies, not optional observability.
+  App creation reconciles a cert-manager Issuer even with
+  `certManagerEnabled=false`, and the release pipeline writes app logs to
+  `drycc-quickwit-indexer:7280`. Do not strip them from the core profile; only
+  grafana, victoriametrics, and fluentbit are extended-only.
+- Do not install Cilium, MetalLB, or Mountpoint on kind. kindnet plus
+  port-forwarding cover the same journey, and the `eg` GatewayClass's
+  EnvoyProxy forces ClusterIP data-plane Services, including the Controller's
+  per-app Gateways.
+- Dynamic RWX volumes use `yandex-cloud/k8s-csi-s3` (GeeseFS) backed by the
+  platform's RustFS (`s3-rwx` StorageClass). NFS cannot be mounted on rootless
+  kind (`FS_USERNS_MOUNT`), and the platform's own `s3.csi.drycc.cc` driver has
+  no provisioner, so neither can serve the Controller's `csi` volume type
+  there. GeeseFS must run with `--no-systemd`.
+- The on-cluster app image is `127.0.0.1:5555/<app>/<app>:git-<sha>` by design:
+  the imagebuilder Pod pushes through its own proxy and the node pulls through
+  the registry-proxy DaemonSet hostPort. kind's containerd treats
+  `127.0.0.1:5555` as HTTP. The Controller's authenticated Builder hook must
+  accept that address; loopback rejection belongs only on user-supplied images.
+- The umbrella wires Passport as `http://drycc-passport.<platformDomain>`,
+  which has no DNS on kind; the harness adds a CoreDNS rewrite instead of
+  overriding the production wiring.
+- workflow-cli requires a workspace (`DRYCC_WORKSPACE`), and the Controller
+  does not assign a default app domain, so the journey must call
+  `drycc domains add`.
+- A volume can only be mounted after the first build: the Controller rejects a
+  mount for a process type that does not exist yet.
+
 ## Build and Release
 
 Pushing to GitHub triggers automatic builds via Woodpecker
