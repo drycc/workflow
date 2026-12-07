@@ -2,6 +2,8 @@ labels:
   type: exec
   platform: linux/amd64
 
+depends_on: [e2e-linux]
+
 steps:
 - name: publish-charts
   image: bash

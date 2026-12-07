@@ -24,6 +24,26 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
   and is installed with the same settings as `install.sh`; set
   `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
+### CI agent requirements
+
+The core pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.
+The agent environment must provide `kind`, `helm`, `kubectl`, `podman`, `curl`,
+and `python3`. Size it for the complete platform rather than a single
+component: at least 8 vCPU and 16 GiB RAM are recommended for core, including
+cert-manager, Quickwit, Registry/Storage, image preloading, and a nested app
+build. Avoid sharing the agent with another E2E or build job.
+
+The agent must support nested containers and privileged Kubernetes pods: the
+Imagebuilder build pod and csi-s3 node plugin are privileged. It must also
+allow the kind node to expose `/dev/fuse` to the csi-s3 node plugin for
+GeeseFS. These are runner/host requirements in addition to the rootless
+keyring settings below.
+
+The harness patches the kind node's containerd configuration with an HTTP
+registry mirror for `127.0.0.1:5555`. The agent must permit that hostPort and
+loopback pulls from the node; do not replace the endpoint with HTTPS. No
+separate registry credential or mirror setup is required in the pipeline.
+
 ### Rootless hosts and FUSE
 
 The ReadWriteMany path uses `yandex-cloud/k8s-csi-s3` with GeeseFS, backed by

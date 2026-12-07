@@ -1,0 +1,16 @@
+# Workflow platform E2E: kind cluster, assembled umbrella chart, real CLI journey.
+# Requires a nested-kind-capable e2e agent sized for the full platform; see
+# _tests/README.md. Do not share the agent with another E2E or build job.
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - PROFILE=core _tests/platform-e2e.sh
+  when:
+    event:
+    - push
+    - tag
+    - cron
