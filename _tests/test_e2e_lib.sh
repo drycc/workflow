@@ -2438,7 +2438,14 @@ scenario_git_push_build_pushes_then_mounts_after_release() {
 printf 'cli %s\n' "$*" >> "$CALL_LOG"
 case "$*" in
   'volumes mount data web=/data -a e2eapp') printf 'Mounting volume... done\n' ;;
-  'volumes info data -a e2eapp') printf 'Path:\nweb = "/data"\n' ;;
+  'volumes info data -a e2eapp')
+    if [ ! -f "$E2E_TMP/volume-mounted" ]; then
+      touch "$E2E_TMP/volume-mounted"
+      printf 'Path:\n'
+    else
+      printf 'Path:\nweb = "/data"\n'
+    fi
+    ;;
   *) exit 64 ;;
 esac
 EOF
@@ -2487,6 +2494,7 @@ EOF
     stop_forward \
     'wait_build_and_release e2eapp abc12345' \
     'cli volumes mount data web=/data -a e2eapp' \
+    'cli volumes info data -a e2eapp' \
     'cli volumes info data -a e2eapp')" ] || return 1
   grep -q 'remote: build complete' "$root/e2e/git-push-build.log" || return 1
   grep -q 'web = "/data"' "$root/e2e/git-push-build-volume.txt"

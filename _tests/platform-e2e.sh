@@ -190,6 +190,18 @@ scenario_create_config() {
   log "app $app volume data recorded; app retained for the build and post-build mount"
 }
 
+# volume_data_web_mounted: the Controller queues mount_app after committing the
+# volume PATCH, so a successful CLI request does not make the path immediately
+# visible. Keep the latest CLI rendering as run evidence.
+volume_data_web_mounted() {
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  local volume_output status=0
+  volume_output=$("$cli" volumes info data -a "$app" 2>&1) || status=$?
+  printf '%s\n' "$volume_output" > "$E2E_TMP/git-push-build-volume.txt"
+  [ "$status" -eq 0 ] || return 1
+  printf '%s\n' "$volume_output" | grep -Eq "web[[:space:]]*=[[:space:]]*['\"]?/data"
+}
+
 # scenario_git_push_build: drive the central user journey through the real
 # Builder SSH endpoint. The streamed log is the primary build evidence; all
 # subsequent checks pin the resulting Job, Registry tag, CLI Release and Pod to
@@ -222,14 +234,8 @@ scenario_git_push_build() {
 
   "$cli" volumes mount data web=/data -a "$app" \
     || fail "drycc volumes mount data web=/data failed for $app after its first Release"
-  local volume_output
-  if ! volume_output=$("$cli" volumes info data -a "$app" 2>&1); then
-    printf '%s\n' "$volume_output" >&2
-    fail "drycc volumes info data failed for $app after the web mount"
-  fi
-  printf '%s\n' "$volume_output" > "$E2E_TMP/git-push-build-volume.txt"
-  printf '%s\n' "$volume_output" | grep -Eq "web[[:space:]]*=[[:space:]]*['\"]?/data" \
-    || fail "drycc volumes info data did not show web=/data for $app"
+  wait_for 120 volume_data_web_mounted \
+    || fail "drycc volumes info data did not show web=/data for $app within 120s"
   log "app $app volume data is mounted at web=/data"
 }
 
