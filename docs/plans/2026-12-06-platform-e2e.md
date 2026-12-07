@@ -24,7 +24,7 @@
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
 - The kind node's containerd treats `127.0.0.1:5555` as HTTP, and the harness adds a CoreDNS rewrite for `drycc-passport.<platformDomain>`.
-- Host kind/helm are authoritative and recorded; helm v3/v4 accepted.
+- Host kind/helm are authoritative and recorded; helm v3/v4 accepted. Create the Podman kind node with a run-local `containers.conf` (`pids_limit = 65536`) via `CONTAINERS_CONF`, because the default 2048-PID limit caused runc `resource temporarily unavailable` failures with the full umbrella; never edit the host configuration.
 - The CLI uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and `DRYCC_WORKSPACE`; the browser login is out of scope.
 - The sample app is container-mode with an in-cluster base image pushed by the harness.
 - Never print tokens, passwords, SSH keys, or registry credentials.
@@ -161,8 +161,8 @@
 - Modify: `_tests/platform-e2e.sh` (register `full-umbrella`, `upgrade`)
 
 **Interfaces:**
-- `full-umbrella`: generate the complete dependency list; install/upgrade; assert observability components Ready.
-- `upgrade`: `helm upgrade` with the same values; assert components stay Ready and the app still serves.
+- `full-umbrella`: generate the complete dependency list with no stripping, preload the added images, and `helm upgrade` with `values-extended.yaml`; assert Grafana, FluentBit, and VictoriaMetrics are present and Ready, and record the resolved versions.
+- `upgrade`: run `helm upgrade` again with the same chart and runtime values; assert components stay Ready and `_tests/cli.sh whoami` and `apps list` still work. No app is required because `scale-destroy-rwx` has destroyed the core app.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
@@ -178,8 +178,8 @@
 - Modify: `_tests/platform-e2e.sh` (register `tls`, `failure`)
 
 **Interfaces:**
-- `tls`: reuse the cert-manager installation already required by core; upgrade with `certManagerEnabled=true` and a test issuer; assert the Certificate Ready and HTTPS through Envoy.
-- `failure`: an invalid `drycc create` name fails with a clear API error; a failing Dockerfile leaves no new Release.
+- `tls`: reuse the cert-manager installation already required by core; upgrade with `global.certManagerEnabled=true`, let the gateway chart create its Certificate/Issuer, then substitute a same-name selfSigned test Issuer; assert Certificate/drycc-auto-tls Ready, both Secret PEM fields, and a Programmed Gateway https-443 listener. No app is required.
+- `failure`: `drycc create Invalid_App` fails with a clear 4xx API error; throwaway app `e2ebad` reuses the registered SSH key and pushes `RUN exit 1`; the imagebuilder Job reaches Failed=True, the push reports an error, the Release list stays unchanged from its pre-push baseline (an initial app-creation Release may exist), and the app is destroyed.
 
 - [ ] **Step 1: Failing assertions (RED).**
 - [ ] **Step 2: Implement.**
@@ -196,7 +196,7 @@
 - Modify: `_tests/README.md`
 
 **Interfaces:**
-- `labels: type: e2e`; core on `push`/`tag`/`cron` (PR optional after stable runs); extended on `tag`/`cron`; no publish credentials; the umbrella publish waits on the E2E.
+- `labels: type: e2e`; the existing `e2e-smoke` step remains `PROFILE=core` on `push`/`tag`/`cron` (PR optional after stable runs); add `e2e-extended` running `PROFILE=extended _tests/platform-e2e.sh` on `tag`/`cron` only; no publish credentials; the umbrella publish waits on the E2E.
 
 - [ ] **Step 1: Write and validate the pipeline (PyYAML, dependency names).**
 - [ ] **Step 2: Update README.**

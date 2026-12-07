@@ -14,3 +14,11 @@ steps:
     - push
     - tag
     - cron
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended _tests/platform-e2e.sh
+  when:
+    event:
+    - tag
+    - cron

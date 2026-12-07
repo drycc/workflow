@@ -26,12 +26,19 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
 
 ### CI agent requirements
 
-The core pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.
+The pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.
 The agent environment must provide `kind`, `helm`, `kubectl`, `podman`, `curl`,
 and `python3`. Size it for the complete platform rather than a single
 component: at least 8 vCPU and 16 GiB RAM are recommended for core, including
 cert-manager, Quickwit, Registry/Storage, image preloading, and a nested app
-build. Avoid sharing the agent with another E2E or build job.
+build. Extended adds Grafana, FluentBit, and VictoriaMetrics to that same node,
+so it needs additional headroom. Avoid sharing the agent with another E2E or
+build job.
+
+The `e2e-smoke` step runs `PROFILE=core` on push, tag, and cron. The separate
+`e2e-extended` step runs `PROFILE=extended` only on tag and cron; its full
+umbrella, two additional upgrades, TLS, and intentional build failure are too
+heavy for every push. Both steps leave the core scenario order unchanged.
 
 The agent must support nested containers and privileged Kubernetes pods: the
 Imagebuilder build pod and csi-s3 node plugin are privileged. It must also
@@ -65,6 +72,14 @@ keyrings instead of consuming one per container. The harness still checks the
 quota before creating the outer Podman node and warns when it is tight. The
 harness itself never requires root.
 
+Podman also limits each kind node to 2048 PIDs by default. The full umbrella
+exceeded that limit and runc failed with `resource temporarily unavailable`.
+Following kind's rootless guidance, the harness writes a run-local
+`containers.conf` with `pids_limit = 65536` and sets `CONTAINERS_CONF` only for
+`kind create cluster`; it never edits the host's containers configuration. A
+reused node retains its existing limit, so use a fresh run if that node was
+created with the lower default.
+
 The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios
 also need nested-privileged-container support for the Builder/Imagebuilder pods.
@@ -95,9 +110,9 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
   component set including Quickwit. The CLI journey covers create/config and a
   Bound RWX claim, then git push build, the post-build volume mount, `ps`, HTTP
   through Envoy, scale, and destroy.
-- `extended`: core plus the full umbrella (adding FluentBit, Grafana, and
-  VictoriaMetrics), upgrade and uninstall, TLS enablement through the installed
-  cert-manager, and a failure path.
+- `extended`: all six core scenarios first, then `full-umbrella`, `upgrade`,
+  `tls`, and `failure`. The initial install still uses the core dependency set;
+  `full-umbrella` explicitly regenerates the complete chart and upgrades to it.
 
 The `install` scenario creates the cluster, installs the Gateway API standard
 CRDs, the Envoy Gateway controller in `GatewayNamespace` mode,
@@ -113,6 +128,28 @@ ReadWriteMany mount before checking PV cleanup. Finally it asserts the Gateway
 is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
 resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
+
+The extended scenarios then run in this order:
+
+1. `full-umbrella` regenerates the working-tree chart without stripping any
+   dependency, records the resolved versions, preloads the images, and upgrades
+   with the runtime values generated from `values-extended.yaml`. In addition to
+   the core readiness checks, it requires Grafana, FluentBit, and the
+   VictoriaMetrics agent/insert/select/storage workloads to be Ready.
+2. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
+   waits for every component, and proves `whoami` and `apps list` still succeed.
+   It deliberately requires no app because the core journey destroyed `e2eapp`.
+3. `tls` changes only `global.certManagerEnabled` to true and upgrades. The
+   gateway chart first creates `Certificate/drycc-auto-tls` and its ACME Issuer;
+   the harness then replaces that Issuer with a same-name selfSigned Issuer for
+   kind, which has no public HTTP01 ingress. The scenario asserts Certificate
+   Ready, both Secret PEM fields, and a Programmed `https-443` Gateway listener.
+4. `failure` asserts an invalid app name returns a clear 4xx API error. It then
+   creates `e2ebad`, reuses the registered Builder SSH key, and pushes a
+   Dockerfile containing `RUN exit 1`. The push must fail, the matching
+   imagebuilder Job must reach Failed=True, the Release list must remain
+   unchanged from before the push (Controller may create an initial v1 Release
+   with the app), and the throwaway app is destroyed.
 
 The test profiles currently run one Valkey replica. The multi-replica HAProxy
 configuration assigns `weight 0` to every backend and was reproduced closing

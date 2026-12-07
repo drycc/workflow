@@ -40,8 +40,9 @@ removed; this suite replaces it inside the repository that owns integration.
 - Core proves: install/ready, headless CLI auth, create/config, `git push` →
   build → image → Release, `ps`, HTTP reachability through Envoy, scale,
   destroy.
-- Extended proves: the full umbrella (observability components), upgrade and
-  uninstall, TLS/HTTPS through cert-manager, and one failure path.
+- Extended proves: the full umbrella (observability components), a repeated
+  upgrade, TLS certificate/listener programming through cert-manager, and API
+  validation plus a failing-build path.
 - Every assertion crosses a real boundary; the suite is self-contained in the
   Workflow repository and does not use `install.sh` (which targets k3s on
   real nodes).
@@ -95,6 +96,11 @@ removed; this suite replaces it inside the repository that owns integration.
 - The kind node's containerd is configured to pull `127.0.0.1:5555` over plain
   HTTP: the Controller records app images as `127.0.0.1:5555/<app>:<tag>` and
   the Registry proxy DaemonSet serves pulls on that host port.
+- Podman's default 2048-PID limit is too small for the full platform node. The
+  harness follows kind's rootless guidance with a run-local `containers.conf`
+  (`pids_limit = 65536`) passed through `CONTAINERS_CONF` only to `kind create
+  cluster`; it does not edit host configuration. Reused nodes keep their original
+  limit, so an extended verification of this behavior needs a fresh node.
 - The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
   for both the Controller and the Builder. On kind that name has no DNS, so
   the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to
@@ -303,19 +309,31 @@ does not expose (for example the app's HTTP response).
 **Extended profile (tag/cron)**
 
 7. `full-umbrella`
-   - Reinstall with the complete dependency set; assert the added
-     FluentBit/Grafana/VictoriaMetrics components and the core Quickwit
-     components are Ready and app logs reach Quickwit.
+   - The extended run's initial install still uses the core dependency set.
+     Regenerate with the complete dependency set (no stripping), preload the
+     added images, and `helm upgrade` with `values-extended.yaml`.
+   - Assert the added FluentBit/Grafana/VictoriaMetrics workloads and all core
+     components are Ready; record the resolved chart versions.
 8. `upgrade`
-   - Run the documented upgrade path (`helm upgrade` with the same values)
-     and assert components stay Ready and the app still serves.
+   - Run the documented upgrade path again (`helm upgrade` with the same chart
+     and runtime values) and assert components stay Ready.
+   - Assert `_tests/cli.sh whoami` and `apps list` still work. No app is needed:
+     `scale-destroy-rwx` has already destroyed the core app.
 9. `tls`
-   - Enable `certManagerEnabled` against the cert-manager installation shared
-     with core, configure a test issuer, assert the Certificate is Ready, and
-     prove HTTPS through Envoy.
+   - Enable `global.certManagerEnabled=true` against the cert-manager
+     installation shared with core, allowing the gateway chart to create its
+     Certificate and ACME Issuer before substituting a same-name test-only
+     selfSigned Issuer (kind cannot satisfy public ACME HTTP01).
+   - Assert `Certificate/drycc-auto-tls` is Ready, its Secret has both PEM
+     fields, and `Gateway/drycc-gateway` has a Programmed `https-443` listener.
+     No app or live application HTTPS request is required.
 10. `failure`
-   - `drycc create` for an invalid name fails with a clear API error; a build
-     with a failing Dockerfile leaves no new Release.
+   - `drycc create Invalid_App` fails with a clear 4xx API validation error.
+   - Create throwaway app `e2ebad`, reuse the registered SSH key, and push a
+     sample whose Dockerfile runs `exit 1`; assert the imagebuilder Job reaches
+     Failed=True, git push reports an error, and the Release list is unchanged
+     from before the push (an initial app-creation Release may already exist).
+   - Destroy `e2ebad` and assert its namespace and routes are removed.
 
 ### 8.5 Assertion rules
 
@@ -334,9 +352,10 @@ does not expose (for example the app's HTTP response).
 
 ### 8.7 CI and local entry points
 
-- New `.woodpecker/e2e-linux.yml` (`labels: type: e2e`): core on `push`,
-  `tag`, `cron` (PR optional after the first stable runs); extended on `tag`
-  and `cron`; `depends_on: test-linux`? The Workflow repo has no test
+- New `.woodpecker/e2e-linux.yml` (`labels: type: e2e`): the `e2e-smoke` step
+  runs core on `push`, `tag`, `cron` (PR optional after the first stable runs);
+  the separate `e2e-extended` step runs extended on `tag` and `cron` only;
+  `depends_on: test-linux`? The Workflow repo has no test
   pipeline today — the e2e pipeline runs on its own, and the umbrella
   publish pipeline gains `depends_on: [e2e-linux]`.
 - `Makefile` does not exist yet; add one with `test-e2e`/`test-e2e-extended`,

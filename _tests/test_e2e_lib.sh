@@ -3361,6 +3361,30 @@ check "imagebuild_job_failed requires a terminal Failed condition" \
 check "scenario_failure covers API validation, build failure, no Release, and cleanup" \
   scenario_failure_rejects_bad_names_and_cleans_up_failed_build_app
 
+# --------------------------------------------------------------- extended CI
+
+ci_pipeline_keeps_core_and_schedules_extended_for_tag_and_cron() {
+  python3 - "$SCRIPT_DIR/../.woodpecker/e2e-linux.yml" << 'PY'
+import sys
+import yaml
+
+with open(sys.argv[1]) as handle:
+    pipeline = yaml.safe_load(handle)
+steps = {step["name"]: step for step in pipeline["steps"]}
+core = steps["e2e-smoke"]
+assert core["commands"] == ["PROFILE=core _tests/platform-e2e.sh"]
+assert core["when"]["event"] == ["push", "tag", "cron"]
+extended = steps["e2e-extended"]
+assert extended["commands"] == ["PROFILE=extended _tests/platform-e2e.sh"]
+assert extended["when"]["event"] == ["tag", "cron"]
+assert "push" not in extended["when"]["event"]
+assert pipeline["labels"] == {"type": "e2e"}
+PY
+}
+
+check "CI keeps core unchanged and runs extended only on tag and cron" \
+  ci_pipeline_keeps_core_and_schedules_extended_for_tag_and_cron
+
 # ------------------------------------------------------------------- summary
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAILED"
