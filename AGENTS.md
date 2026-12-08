@@ -12,6 +12,16 @@ messages, and PR/issue text. Do not mix languages in tracked files;
 translate before committing. Conversation with the human partner may use
 whatever language they prefer.
 
+## Documentation Discipline
+
+Specifications, runbooks, and other normative documents state the rule, not
+the history. Write what must be done and why it matters operationally; do
+not record decommissioned components, superseded tooling, past releases,
+past incidents, or "this replaces X" narratives — that context belongs in
+git history, not in tracked documents. When removing a component, remove
+its references; when writing a process document, derive the rules without
+citing where they came from.
+
 ## Project Purpose
 
 Drycc Workflow packages and documents the open-source CaaS platform. Individual
@@ -291,6 +301,10 @@ default, including in this repository's own platform e2e suite.
 
 ## Common Mistakes to Avoid
 
+- Do not write historical narratives (retired components, superseded
+  tooling, past releases or incidents, "this replaces X") into specs,
+  runbooks, or other normative documents; state the current rule only (see
+  Documentation Discipline above).
 - Do not put the global cross-repository plan in Dashboard or another component
   repository.
 - Do not copy Dashboard's closed-source Organization, Payment, or Stripe

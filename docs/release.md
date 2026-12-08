@@ -2,11 +2,7 @@
 
 This runbook defines the formal release process for the Workflow platform. It
 is written to be executed directly by an AI agent or a maintainer; every
-command below has been verified against the live services. It replaces the
-legacy `workflow-release` tooling (see section 12) and fixes the release
-defects that process accumulated: the v1.8.2 GitHub release shipped with an
-empty body, and the v1.8.3 tag shipped nothing at all (no umbrella chart, no
-GitHub release) because its failed pipeline was never followed up.
+command below has been verified against the live services.
 
 ## Prerequisites
 
@@ -47,7 +43,7 @@ git ls-remote --tags https://github.com/drycc/{repo}.git
 gh api 'repos/drycc/{repo}/compare/{pre_version}...main' --jq '.commits[]'
 ```
 
-Version numbering rules (inherited from the legacy release tool):
+Version numbering rules:
 
 1. Only commits whose subject starts with a conventional prefix are
    counted: `feat`, `fix`, `docs`, `style`, `ref`, `test`, `chore`. A commit
@@ -59,9 +55,7 @@ Version numbering rules (inherited from the legacy release tool):
    entirely (no tag, no changelog entry).
 4. The changelog subject is the commit subject with the conventional prefix
    stripped, single line only. Link commits as
-   `github.com/drycc/{repo}/commit/{sha}` — this intentionally deviates from
-   the legacy format, which linked API tree objects that render poorly in
-   browsers.
+   `github.com/drycc/{repo}/commit/{sha}`.
 
 The changelog groups counted commits by type, in this order: Features (`feat`),
 Fixes (`fix`), Docs (`docs`), Test case (`test`), Maintenance (`chore`), then
@@ -102,7 +96,7 @@ mechanism, and it keeps tag and release in one atomic operation.
 ## 5. Wait for component CI
 
 Both conditions below are required for every tagged component. A green test
-pipeline alone does not mean the chart is consumable (see v1.8.3 below).
+pipeline alone does not mean the chart is consumable.
 
 Condition 1 — the Woodpecker tag pipeline succeeded:
 
@@ -172,7 +166,7 @@ the tag and re-pushing is the last resort.
 ## 7. Backfill the workflow release body
 
 The Woodpecker `plugin-release` step uploads assets but writes no release
-body; v1.8.2 shipped empty because nobody did this step:
+body, so fill it in:
 
 ```bash
 gh release edit vX.Y.Z --repo drycc/workflow \
@@ -187,7 +181,7 @@ Generate the release notes in both languages:
 - `../website/content/zh-cn/blog/releases/vX.Y.Z.md` (same structure; the
   historical zh-cn pages mirror the English content)
 
-Format, inherited from the legacy `change_log.tpl`:
+Format:
 
 ```markdown
 ---
@@ -266,10 +260,8 @@ mutation($repo: ID!, $cat: ID!, $title: String!, $body: String!) {
 
 ## 10. Rollback
 
-Rollback is only meaningful before downstream consumption. The legacy tool's
-`unrelease` deleted every component release created within a time window;
-the equivalent here is, per component, within the release session and before
-the workflow tag is pushed:
+Rollback is only meaningful before downstream consumption: per component,
+within the release session and before the workflow tag is pushed:
 
 ```bash
 gh release delete vX.Y.Z --repo drycc/{repo} --yes
@@ -291,35 +283,12 @@ release, not by deleting history.
   a pipeline: rows exist in the database but the pipeline is never dispatched.
   After any server restart, check for stuck `created` pipelines and
   re-trigger them; see the drycc-devops AGENTS.md for the full procedure.
-- **v1.8.3 anatomy.** Its tag pipeline failed (the publish workflow exited 1
-  at a time when no e2e agent existed to gate it), and nothing downstream
-  alerted anyone: no umbrella chart, no GitHub release, no announcement.
-  Every verification in sections 5 and 6 exists so that this failure mode
-  stops a release loudly instead of silently.
+- **A failed workflow tag pipeline means the release does not exist.** When
+  the publish pipeline fails there is no umbrella chart and no GitHub
+  release, and nothing downstream alerts on its own. Every verification in
+  sections 5 and 6 exists so that this failure mode stops a release loudly
+  instead of silently.
 - **Do not skip the release-body backfill** (step 7) or the website notes
-  (step 8). Both steps have been skipped historically, and both are part of
-  the definition of a complete release.
-- **Never commit credentials.** The legacy tooling kept a GitHub token in a
-  tracked `env.sh`; this runbook reads `GITHUB_TOKEN` from the environment
-  and writes nothing sensitive to any file.
-
-## 12. Legacy tooling reference (to be archived)
-
-This runbook replaces two repositories, kept for archaeology until they are
-archived and deleted:
-
-- `drycc/workflow-release` — the Python tool (`workflow-release` command)
-  implementing `prerelease` (build the changelog draft), `release` (create
-  component GitHub releases), and `unrelease` (delete fresh releases). Source
-  of the version bump rules in section 2. Deployed at
-  `root@registry.drycc.cc:/root/workflow-release`.
-- `drycc/workflow-release-scripts` (private) — the working directory that
-  drove releases v1.8.1 and v1.8.2: `templates/` (settings.json component
-  list, changelog templates), `cache/` (per-component version and commit
-  caches), `prerelease/` (the reviewed changelog drafts). Deployed at
-  `root@registry.drycc.cc:/root/workflow-release-scripts`. Its tracked
-  `env.sh` contains a leaked GitHub token that must be revoked before the
-  repositories are archived.
-
-The last release driven by the legacy tooling was v1.8.2. The v1.8.3 tag was
-pushed without a release process at all and never completed.
+  (step 8). Both are part of the definition of a complete release.
+- **Never commit credentials.** This runbook reads `GITHUB_TOKEN` from the
+  environment and writes nothing sensitive to any file.
