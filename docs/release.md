@@ -212,20 +212,25 @@ For releases with major platform changes, precede the `#### Releases` section
 with an `## !IMPORTANT` section listing them (see the v1.8.1 note for the
 format).
 
-Commit and tag the website with the same version:
+Commit and release the website with the same version (the release API
+creates the tag, which triggers the website publish pipeline):
 
 ```bash
 git add content/en/blog/releases/vX.Y.Z.md \
         content/zh-cn/blog/releases/vX.Y.Z.md
 git commit -m "chore(blog): add vX.Y.Z release note"
-git tag vX.Y.Z
-git push origin main vX.Y.Z
+git push origin main
+gh release create vX.Y.Z --target main \
+  --repo drycc/website \
+  --title "Drycc Workflow Release vX.Y.Z" \
+  --notes-file /tmp/opencode/workflow-notes.md
 ```
 
-The website tag must be pushed **after** the workflow GitHub release exists:
-the website publish pipeline downloads the workflow and workflow-cli release
-assets and republishes them through the download mirror. The website pipeline
-then pushes the built site to the `www.drycc.cc` repository.
+The website release must be created **after** the workflow GitHub release
+exists: the website publish pipeline downloads the workflow and
+workflow-cli release assets and republishes them through the download
+mirror. The website pipeline then pushes the built site to the
+`www.drycc.cc` repository.
 
 ## 9. Announce on GitHub Discussions
 
