@@ -250,6 +250,42 @@ the umbrella chart can be built against stale dependency versions. Wait for the
 dependency charts to finish building, then re-run the workflow job so it picks
 up the freshly published dependency charts.
 
+## CI-Injected Build Variables
+
+`CODENAME` and `DEV_REGISTRY` are Woodpecker pipeline secrets, injected into
+steps as `CODENAME: from_secret: codename` and `DEV_REGISTRY: from_secret:
+dev_registry`. They select the Debian base-image codename and the development
+image registry for component images. The contract is strict and applies to this
+repository and every sibling component repository:
+
+- Never default either variable. No `:-` or `?=` fallback and no literal
+  fallback in scripts, Makefiles, or pipeline YAML. A missing secret must fail
+  the pipeline instead of silently redirecting to another registry or codename.
+- Never constrain either variable to a fixed set of values; do not validate it
+  against a list of codenames or registry hosts.
+- Never hardcode `registry.drycc.cc` or a codename such as `trixie` where the
+  injected variable should flow: Dockerfile `FROM` lines, image build and
+  dev-image commands, and e2e image references must use `${DEV_REGISTRY}` and
+  `${CODENAME}`. Operator-facing published endpoints, chart values, and
+  install-time endpoints are separate surfaces and keep their documented
+  defaults.
+- Pass them everywhere they are consumed: every Woodpecker step that runs a
+  command using them declares the `from_secret` environment mapping, and every
+  image build forwards `--build-arg CODENAME=... --build-arg DEV_REGISTRY=...`
+  for the ARGs its Dockerfile declares.
+- Component Dockerfiles declare `ARG CODENAME` and `ARG DEV_REGISTRY` and use
+  `FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}`. The fluentbit repository is
+  the reference implementation. E2E entry points enforce injection with:
+
+  ```bash
+  : "${DEV_REGISTRY:?DEV_REGISTRY must be set by Woodpecker; no default is allowed}"
+  : "${CODENAME:?CODENAME must be set by Woodpecker; no default is allowed}"
+  ```
+
+New CI steps, test suites, or scripts that need a registry or base-image
+codename must take them from these injected variables rather than inventing a
+default, including in this repository's own platform e2e suite.
+
 ## Common Mistakes to Avoid
 
 - Do not put the global cross-repository plan in Dashboard or another component
@@ -271,6 +307,10 @@ up the freshly published dependency charts.
 - Do not cascade Organization archival or Workspace unbinding into resource
   deletion.
 - Do not treat installation scripts as harmless test commands.
+- Do not default, hardcode, or range-check the Woodpecker-injected `CODENAME`
+  and `DEV_REGISTRY`; pass them from pipeline secrets into every consuming
+  step, Makefile target, Dockerfile, and e2e script (see CI-Injected Build
+  Variables above).
 - Do not leave `charts/workflow/values.yaml` or `install.sh` stale when a
   component chart adds, renames, or removes a value; umbrella keys that the
   subchart does not read are silently ignored.
