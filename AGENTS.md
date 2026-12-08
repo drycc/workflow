@@ -143,6 +143,7 @@ workflow/
   README.md                  # Component index and documentation entry points
   charts/workflow/           # Umbrella chart; values.yaml is the operator surface
   docs/
+    release.md               # Formal release runbook (authoritative)
     specs/                   # Global integration architecture
     plans/                   # Cross-repository implementation plans
   _scripts/                  # Repository/release helper scripts
@@ -240,15 +241,17 @@ it. Keep these constraints when changing the suite or the wiring it covers:
 
 Pushing to GitHub triggers automatic builds via Woodpecker
 (https://woodpecker.drycc.cc). Every component repository builds and publishes
-its own chart on push.
+its own chart on push; tag builds publish versioned charts to
+`oci://registry.drycc.cc/charts/{name}` and release assets to GitHub.
 
-The `workflow` umbrella chart depends on the other component charts (gateway,
-controller, and so on). Because of that dependency ordering, after pushing a
-cross-repository change you may need to **force a re-run of the workflow
-Woodpecker job once the other components' builds have completed** — otherwise
-the umbrella chart can be built against stale dependency versions. Wait for the
-dependency charts to finish building, then re-run the workflow job so it picks
-up the freshly published dependency charts.
+The formal stable-release process — version matrix derivation, component
+releases, umbrella verification, release notes, and the GitHub Discussions
+announcement — is defined in `docs/release.md`. Follow that runbook for every
+stable release. It records the two ordering pitfalls that matter here: the
+umbrella chart resolves its `x.x.x` dependency wildcards at workflow tag time
+(component charts must be fully published first, and no unrelated version may
+land in between), and a failed tag pipeline must be caught by the runbook's
+verification steps rather than silently skipping the release.
 
 ## CI-Injected Build Variables
 
