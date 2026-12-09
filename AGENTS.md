@@ -299,6 +299,31 @@ New CI steps, test suites, or scripts that need a registry or base-image
 codename must take them from these injected variables rather than inventing a
 default, including in this repository's own platform e2e suite.
 
+The two registry secrets have distinct roles. `DEV_REGISTRY` is the build and
+development source — base-image pulls, dev tooling images such as `go-dev` and
+`python-dev`, and locally built e2e image names — and is injected into build,
+test, and e2e steps. `DRYCC_REGISTRY` is the publication destination for image
+and chart pushes and manifest substitution, injected only into publish steps
+together with the registry credentials. Test and e2e steps do not receive
+`DRYCC_REGISTRY`, so a harness that invokes an image-building make target
+passes `DRYCC_REGISTRY="$DEV_REGISTRY"` explicitly.
+
+The canonical image-build wiring has three parts, landed in the same commit:
+
+1. Dockerfiles declare `ARG DEV_REGISTRY` before the first `FROM`, and every
+   base or dev-tooling `FROM` uses `${DEV_REGISTRY}/...`.
+2. Every Makefile build target forwards both `--build-arg CODENAME=...` and
+   `--build-arg DEV_REGISTRY=...` for the ARGs its Dockerfile declares.
+3. Harnesses invoking image-building make targets pass
+   `DRYCC_REGISTRY="$DEV_REGISTRY"` explicitly, because image names derive
+   from `DRYCC_REGISTRY`, which is not injected outside publish steps.
+
+Makefiles keep `DRYCC_REGISTRY ?= ${DEV_REGISTRY}` as the documented
+local-development bridge; publish steps override it with the injected
+`drycc_registry` secret. The `DEV_REGISTRY` variable itself never carries a
+Makefile default. The fluentbit and pack-images repositories are the reference
+implementations.
+
 ## Common Mistakes to Avoid
 
 - Do not write historical narratives (retired components, superseded
