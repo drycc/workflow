@@ -1127,9 +1127,11 @@ persistentvolume_gone() {
 # Deployment).
 registry_requires_auth() {
   local code
-  start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5000 5000 \
+  # Local 5002: host port 5000 is commonly occupied by development services,
+  # and 5001 belongs to the registry push/tag forwards.
+  start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5002 5000 \
     || return 1
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:5000/v2/) \
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:5002/v2/) \
     || code=
   stop_port_forward
   [ "$code" = "401" ]
@@ -1846,6 +1848,54 @@ PY
   log "Deployment/$app-web is Ready with image $deployment_image"
 }
 
+# quickwit_index_has_hits <index>: silent bounded-wait predicate for the log
+# data plane. Queries the Quickwit searcher directly on its forwarded port:
+# the Controller's /v2/quickwit proxy enforces the controller:logs OAuth scope
+# through Passport introspection, which the locally seeded E2E token cannot
+# satisfy. A missing index (HTTP 404 before the first ingest) or an empty
+# result keeps polling instead of passing or aborting.
+quickwit_index_has_hits() {
+  local index=$1
+  curl -fsS --max-time 10 --get \
+    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
+    "http://127.0.0.1:17280/api/v1/$index/search" 2> /dev/null | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if data.get("num_hits", 0) > 0 else 1)
+'
+}
+
+# app_ready_web_pod_name <app>: print one Ready web Pod name for log streaming.
+# Deleting or unready Pods are skipped; an empty selection is an error.
+app_ready_web_pod_name() {
+  local app=$1
+  kubectl -n "$app" get pods -l "app=$app,type=web" -o json 2> /dev/null \
+    | python3 -c '
+import json
+import sys
+
+try:
+    items = json.load(sys.stdin).get("items", [])
+except ValueError:
+    sys.exit(1)
+for pod in items:
+    metadata = pod.get("metadata", {})
+    if metadata.get("deletionTimestamp"):
+        continue
+    conditions = pod.get("status", {}).get("conditions", [])
+    if any(c.get("type") == "Ready" and c.get("status") == "True"
+           for c in conditions):
+        print(metadata.get("name", ""))
+        sys.exit(0)
+sys.exit(1)
+'
+}
+
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
 # fail loudly here instead of deep inside `kind create cluster`.
 check_podman_prerequisites() {
@@ -1880,6 +1930,29 @@ check_keyring_quota() {
   fi
 }
 
+# ensure_node_registry_dns <registry-host>: some rootless podman hosts hand
+# the kind node a DNS upstream that cannot resolve public registries (VPN or
+# stub resolvers). The node then cannot pull even preloaded images whose pod
+# template sets imagePullPolicy=Always (the Builder's imagebuild Job template
+# hardcodes it). When the node cannot resolve the registry but the host can,
+# pin the host-resolved IPv4 address in the node's /etc/hosts; containerd
+# re-reads it on every pull. No-op when the node resolves the name itself.
+ensure_node_registry_dns() {
+  local host=$1 node="$CLUSTER-control-plane" ip
+  if podman exec "$node" getent hosts "$host" > /dev/null 2>&1; then
+    return 0
+  fi
+  ip=$(getent ahostsv4 "$host" 2> /dev/null | awk 'NR == 1 {print $1}') || ip=
+  if [ -z "$ip" ]; then
+    warn "node and host cannot resolve $host; registry image pulls may fail"
+    return 0
+  fi
+  log "node DNS cannot resolve $host; pinning $ip in the node /etc/hosts"
+  podman exec "$node" sh -c \
+    "grep -q ' $host\$' /etc/hosts || echo '$ip $host' >> /etc/hosts" \
+    || fail "could not pin $host in the node /etc/hosts"
+}
+
 setup_kind() {
   require_cmd podman kind kubectl helm curl python3
   # This harness always runs kind on podman, even on hosts that have the
@@ -1901,9 +1974,12 @@ setup_kind() {
   esac
   check_podman_prerequisites
   check_keyring_quota
+  local charts_host=${DRYCC_CHARTS_URL#oci://}
+  charts_host=${charts_host%%/*}
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
+    ensure_node_registry_dns "$charts_host"
     return
   fi
   log "create kind cluster $CLUSTER"
@@ -1942,6 +2018,7 @@ EOF
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
+  ensure_node_registry_dns "$charts_host"
 }
 
 # prepare_environment: cluster preflight only. The Envoy Gateway and umbrella

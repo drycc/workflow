@@ -385,6 +385,49 @@ EOF
   chmod +x "$dir/kind" "$dir/kubectl" "$dir/helm" "$dir/podman"
 }
 
+ensure_node_registry_dns_pins_ip_only_when_node_dns_fails() {
+  local dir="$TEST_TMP/node-dns"
+  mkdir -p "$dir"
+  cat > "$dir/podman" << 'EOF'
+#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "$PODMAN_LOG"
+case "$*" in
+  *'getent hosts'*) [ "${FAKE_NODE_DNS:-ok}" = "ok" ] ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$dir/getent" << 'EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_HOST_DNS:-ok}" = "ok" ]; then
+  printf '47.242.187.224  STREAM %s\n' "${*: -1}"
+else
+  exit 2
+fi
+EOF
+  chmod +x "$dir/podman" "$dir/getent"
+  (
+    export PATH="$dir:$PATH" PODMAN_LOG="$dir/podman.log"
+    export CLUSTER=drycc-platform-e2e-dns
+    log() { :; }
+    # Node DNS works: no hosts pinning, no host lookup.
+    ensure_node_registry_dns registry.drycc.cc || exit 1
+    if grep -q 'sh -c' "$PODMAN_LOG"; then exit 1; fi
+    : > "$PODMAN_LOG"
+    # Node DNS fails, the host resolves: pin the host IPv4 in the node hosts.
+    FAKE_NODE_DNS=fail ensure_node_registry_dns registry.drycc.cc || exit 1
+    grep -q 'sh -c.*47.242.187.224 registry.drycc.cc' "$PODMAN_LOG" || exit 1
+    : > "$PODMAN_LOG"
+    # Neither resolves: warn and continue without pinning.
+    if ! FAKE_NODE_DNS=fail FAKE_HOST_DNS=fail \
+      ensure_node_registry_dns registry.drycc.cc 2> "$dir/warn.log"; then
+      exit 1
+    fi
+    grep -q 'cannot resolve' "$dir/warn.log" || exit 1
+    if grep -q 'sh -c' "$PODMAN_LOG"; then exit 1; fi
+    exit 0
+  )
+}
+
 setup_kind_creates_cluster_and_waits_ready() {
   local dir="$TEST_TMP/setup-ok"
   local kind_log="$TEST_TMP/setup-ok-kind.log"
@@ -628,6 +671,8 @@ setup_kind_fails_without_podman() {
   printf '%s' "$out" | grep -q 'podman' || return 1
 }
 
+check "ensure_node_registry_dns pins a host IP only when node DNS fails" \
+  ensure_node_registry_dns_pins_ip_only_when_node_dns_fails
 check "setup_kind creates the named cluster, waits Ready, selects podman" \
   setup_kind_creates_cluster_and_waits_ready
 check "setup_kind config carries the registry mirror and no-new-keyring patches" \
@@ -1635,13 +1680,16 @@ EOF
   chmod +x "$dir/curl"
   (
     export PATH="$dir:$PATH"
-    start_port_forward() { return 0; }
+    start_port_forward() { printf 'forward %s\n' "$*" >> "$dir/forward.log"; }
     stop_port_forward() { :; }
     registry_requires_auth || exit 1
     export FAKE_HTTP_CODE=200
     if registry_requires_auth; then exit 1; fi
     exit 0
-  )
+  ) || return 1
+  # Local 5000 is a common host development port; the probe must use the
+  # harness's non-conflicting registry probe port instead.
+  grep -qx 'forward drycc deployment/drycc-registry 5002 5000' "$dir/forward.log"
 }
 
 check "registry_requires_auth accepts only an unauthenticated 401" \
@@ -1653,14 +1701,14 @@ orchestrator_list_core() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-core" PROFILE=core \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx)" ]
 }
 
 orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route scale-destroy-rwx full-umbrella upgrade tls failure)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx full-umbrella fluentbit-logs upgrade tls failure)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2797,6 +2845,303 @@ check "Envoy Service discovery uses the app Gateway owner label" \
   envoy_service_for_app_uses_owner_label_and_rejects_ambiguity
 check "scenario_ps_route proves ps, mount, domain, Gateway, and HTTP response" \
   scenario_ps_route_drives_cli_and_http_assertion
+
+scenario_redeploy_drives_second_push() {
+  local root="$TEST_TMP/scenario-redeploy"
+  make_cli_scenario_sandbox "$root"
+  mkdir -p "$root/e2e/app"
+  cat > "$root/e2e/app/index.html" << 'EOF'
+<body>drycc platform e2e e2eapp</body>
+EOF
+  cat > "$root/git" << 'EOF'
+#!/usr/bin/env bash
+printf 'git %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  *'rev-parse --short=8 HEAD')
+    # The pre-edit and post-edit resolutions must differ so the scenario can
+    # prove a new commit exists. Keep the counter in a file: each rev-parse
+    # runs inside its own command-substitution subshell.
+    n=0
+    [ -f "$REV_COUNT" ] && n=$(cat "$REV_COUNT")
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$REV_COUNT"
+    if [ "$n" -eq 1 ]; then printf 'aaaa0000\n'; else printf 'bbbb1111\n'; fi
+    ;;
+  *'push drycc HEAD:master')
+    printf 'GIT_SSH_COMMAND=%s\n' "$GIT_SSH_COMMAND" >> "$CALL_LOG"
+    printf 'remote: redeploy build complete\n'
+    ;;
+  *'add index.html' | *'commit -m'*) ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/timeout" << 'EOF'
+#!/usr/bin/env bash
+[ "$1" = 900 ] || exit 64
+shift
+"$@"
+EOF
+  chmod +x "$root/git" "$root/timeout"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=redeploy CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" REV_COUNT="$root/rev-count"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    configure_git_remote() { record configure_git_remote; }
+    start_tcp_port_forward() { record "tcp_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { shift; "$@"; }
+    wait_build_and_release() { record "wait_build_and_release $*"; }
+    dump_imagebuild_pod_logs() { record "dump_imagebuild_pod_logs $*"; }
+    port_forward_envoy() { record "envoy_forward $*"; }
+    app_http_marker_responding() { record "http_probe $*"; }
+    curl() {
+      record "curl $*"
+      printf '<body>drycc platform e2e e2eapp redeployed</body>\n'
+    }
+    scenario_redeploy || exit 1
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    "git -C $root/e2e/app rev-parse --short=8 HEAD" \
+    "git -C $root/e2e/app add index.html" \
+    "git -C $root/e2e/app commit -m Platform E2E redeploy" \
+    "git -C $root/e2e/app rev-parse --short=8 HEAD" \
+    'tcp_forward drycc service/drycc-builder 32222 2222' \
+    "git -C $root/e2e/app push drycc HEAD:master" \
+    "GIT_SSH_COMMAND=ssh -i $root/e2e/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+    stop_forward \
+    'wait_build_and_release e2eapp bbbb1111' \
+    'envoy_forward e2eapp 18080' \
+    'http_probe e2eapp.example.test drycc platform e2e e2eapp redeployed' \
+    'curl -fsS --max-time 10 -H Host: e2eapp.example.test http://127.0.0.1:18080/' \
+    stop_forward)" ] || return 1
+  # The rewritten sample must carry the new marker; the scenario never rebuilds
+  # the repository through configure_git_remote.
+  grep -q '<body>drycc platform e2e e2eapp redeployed</body>' "$root/e2e/app/index.html" || return 1
+  grep -q 'remote: redeploy build complete' "$root/e2e/redeploy-git-push.log" || return 1
+  grep -q 'drycc platform e2e e2eapp redeployed' "$root/e2e/redeploy-http.html"
+}
+
+check "scenario_redeploy pushes a second commit and proves the new HTTP marker" \
+  scenario_redeploy_drives_second_push
+
+scenario_redeploy_retries_executing_pipeline_lock() {
+  local root="$TEST_TMP/scenario-redeploy-retry"
+  make_cli_scenario_sandbox "$root"
+  mkdir -p "$root/e2e/app"
+  printf '<body>drycc platform e2e e2eapp</body>\n' > "$root/e2e/app/index.html"
+  cat > "$root/git" << 'EOF'
+#!/usr/bin/env bash
+printf 'git %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  *'rev-parse --short=8 HEAD')
+    n=0
+    [ -f "$REV_COUNT" ] && n=$(cat "$REV_COUNT")
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$REV_COUNT"
+    if [ "$n" -eq 1 ]; then printf 'aaaa0000\n'; else printf 'bbbb1111\n'; fi
+    ;;
+  *'push drycc HEAD:master')
+    # The first attempt hits the previous deploy's pipeline lock; the retry
+    # succeeds. Push attempts are counted in a file across subshells.
+    p=0
+    [ -f "$PUSH_COUNT" ] && p=$(cat "$PUSH_COUNT")
+    p=$((p + 1))
+    printf '%s\n' "$p" > "$PUSH_COUNT"
+    if [ "$p" -eq 1 ]; then
+      printf 'remote: error running git receive hook [the controller returned an error when publishing the release: unknown error (400): {"error":{"message":"there is an executing pipeline, please wait or force deploy: [web]"}}]\n' >&2
+      printf 'error: failed to push some refs\n' >&2
+      exit 1
+    fi
+    printf 'remote: redeploy build complete\n'
+    ;;
+  *'add index.html' | *'commit -m'*) ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$root/timeout" << 'EOF'
+#!/usr/bin/env bash
+[ "$1" = 900 ] || exit 64
+shift
+"$@"
+EOF
+  cat > "$root/sleep" << 'EOF'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >> "$CALL_LOG"
+EOF
+  chmod +x "$root/git" "$root/timeout" "$root/sleep"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=redeploy CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" REV_COUNT="$root/rev-count" PUSH_COUNT="$root/push-count"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    start_tcp_port_forward() { record "tcp_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { shift; "$@"; }
+    wait_build_and_release() { record "wait_build_and_release $*"; }
+    dump_imagebuild_pod_logs() { record "dump_imagebuild_pod_logs $*"; }
+    port_forward_envoy() { record "envoy_forward $*"; }
+    app_http_marker_responding() { record "http_probe $*"; }
+    curl() { record "curl $*"; printf '<body>drycc platform e2e e2eapp redeployed</body>\n'; }
+    scenario_redeploy || exit 1
+  ) || return 1
+  [ "$(cat "$root/push-count")" = "2" ] || return 1
+  grep -qx 'sleep 30' "$root/calls" || return 1
+  grep -c 'git .* push drycc HEAD:master' "$root/calls" | grep -qx 2 || return 1
+  grep -qx 'wait_build_and_release e2eapp bbbb1111' "$root/calls" || return 1
+  if grep -q dump_imagebuild_pod_logs "$root/calls"; then return 1; fi
+  grep -q 'drycc platform e2e e2eapp redeployed' "$root/e2e/redeploy-http.html"
+}
+
+check "scenario_redeploy retries while the previous deploy pipeline holds the lock" \
+  scenario_redeploy_retries_executing_pipeline_lock
+
+quickwit_index_has_hits_accepts_only_positive_num_hits() {
+  local dir="$TEST_TMP/quickwit-hits"
+  mkdir -p "$dir"
+  cat > "$dir/curl" << 'EOF'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$CURL_LOG"
+[ "${FAKE_QW_EXIT:-0}" -eq 0 ] || exit "$FAKE_QW_EXIT"
+printf '%s\n' "${FAKE_QW_BODY:-{\}}"
+EOF
+  chmod +x "$dir/curl"
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log"
+    # A positive hit count opens the index.
+    FAKE_QW_BODY='{"num_hits": 2, "hits": [{"log": "INFO release"}]}' \
+      quickwit_index_has_hits logs-e2eapp || exit 1
+    # An empty index, an HTTP error (missing index), and a non-JSON body all
+    # keep polling instead of passing or aborting.
+    if FAKE_QW_BODY='{"num_hits": 0, "hits": []}' quickwit_index_has_hits logs-e2eapp; then
+      exit 1
+    fi
+    if FAKE_QW_EXIT=22 quickwit_index_has_hits logs-e2eapp; then exit 1; fi
+    if FAKE_QW_BODY='not-json' quickwit_index_has_hits logs-e2eapp; then exit 1; fi
+    exit 0
+  ) || return 1
+  grep -q -- '--data-urlencode query=\*' "$dir/curl.log" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/logs-e2eapp/search' "$dir/curl.log"
+}
+
+app_ready_web_pod_name_selects_only_ready_pods() {
+  local dir="$TEST_TMP/ready-web-pod"
+  mkdir -p "$dir"
+  cat > "$dir/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$PODS_JSON"
+EOF
+  chmod +x "$dir/kubectl"
+  local fixture='{"items":[
+    {"metadata":{"name":"e2eapp-web-old","deletionTimestamp":"2026-12-10T00:00:00Z"},
+     "status":{"conditions":[{"type":"Ready","status":"True"}]}},
+    {"metadata":{"name":"e2eapp-web-pending"},"status":{"conditions":[]}},
+    {"metadata":{"name":"e2eapp-web-1"},
+     "status":{"conditions":[{"type":"Ready","status":"True"}]}}
+  ]}'
+  (
+    export PATH="$dir:$PATH"
+    PODS_JSON="$fixture" app_ready_web_pod_name e2eapp
+  ) > "$dir/out" || return 1
+  [ "$(cat "$dir/out")" = "e2eapp-web-1" ] || return 1
+  (
+    export PATH="$dir:$PATH"
+    if PODS_JSON='{"items":[]}' app_ready_web_pod_name e2eapp; then exit 1; fi
+    if PODS_JSON='invalid' app_ready_web_pod_name e2eapp; then exit 1; fi
+    exit 0
+  )
+}
+
+scenario_logs_queries_searcher() {
+  local root="$TEST_TMP/scenario-logs"
+  make_cli_scenario_sandbox "$root"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'ps logs e2eapp-web-1 --lines 50 -a e2eapp') printf 'sample pod log line\n' ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls"
+    export DRYCC_ENDPOINT=http://127.0.0.1:38080 DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    app_ready_web_pod_name() { printf 'e2eapp-web-1\n'; }
+    start_port_forward() { record "http_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { shift; "$@"; }
+    quickwit_index_has_hits() { record "quickwit_poll $*"; }
+    curl() {
+      record "curl $*"
+      printf '{"num_hits": 1, "hits": [{"log": "INFO release"}]}\n'
+    }
+    scenario_logs || exit 1
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    'http_forward drycc service/drycc-controller-api 38080 80' \
+    'cli ps logs e2eapp-web-1 --lines 50 -a e2eapp' \
+    'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
+    'quickwit_poll logs-e2eapp' \
+    'curl -fsS --max-time 10 --get --data-urlencode query=* --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-e2eapp/search' \
+    stop_forward)" ] || return 1
+  grep -q 'sample pod log line' "$root/e2e/logs-ps-logs.txt" || return 1
+  grep -q '"num_hits": 1' "$root/e2e/logs-quickwit-search.json"
+}
+
+check "quickwit_index_has_hits accepts only a positive hit count" \
+  quickwit_index_has_hits_accepts_only_positive_num_hits
+check "app_ready_web_pod_name skips unready and deleting Pods" \
+  app_ready_web_pod_name_selects_only_ready_pods
+check "scenario_logs streams pod logs and queries the Quickwit searcher" \
+  scenario_logs_queries_searcher
+
+scenario_fluentbit_logs_queries_platform_index() {
+  local root="$TEST_TMP/scenario-fluentbit-logs"
+  make_cli_scenario_sandbox "$root"
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    start_port_forward() { record "http_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { record "wait_for $*"; shift; "$@"; }
+    quickwit_index_has_hits() { record "quickwit_poll $*"; }
+    curl() {
+      record "curl $*"
+      printf '{"num_hits": 3, "hits": [{"log": "controller stdout"}]}\n'
+    }
+    scenario_fluentbit_logs || exit 1
+  ) || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
+    'wait_for 600 quickwit_index_has_hits logs-drycc' \
+    'quickwit_poll logs-drycc' \
+    'curl -fsS --max-time 10 --get --data-urlencode query=* --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-drycc/search' \
+    stop_forward)" ] || return 1
+  grep -q '"num_hits": 3' "$root/e2e/fluentbit-logs-search.json"
+}
+
+check "scenario_fluentbit_logs proves FluentBit delivery into Quickwit" \
+  scenario_fluentbit_logs_queries_platform_index
 
 # ------------------------------------------------------ scale, RWX, and destroy
 

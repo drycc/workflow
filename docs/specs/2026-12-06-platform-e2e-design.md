@@ -52,9 +52,12 @@ removed; this suite replaces it inside the repository that owns integration.
 - One command (`make test-e2e`) installs the umbrella chart on kind and runs
   the core journey.
 - Core proves: install/ready, headless CLI auth, create/config, `git push` →
-  build → image → Release, `ps`, HTTP reachability through Envoy, scale,
-  destroy.
-- Extended proves: the full umbrella (observability components), a repeated
+  build → image → Release, `ps`, HTTP reachability through Envoy, a second push
+  whose rolling update serves a new HTTP marker, the log data plane (CLI
+  websocket streaming plus Controller event logs searchable in Quickwit),
+  scale, destroy.
+- Extended proves: the full umbrella (observability components),
+  FluentBit-collected container logs searchable in Quickwit, a repeated
   upgrade, TLS certificate/listener programming through cert-manager, and API
   validation plus a failing-build path.
 - Every assertion crosses a real boundary; the suite is self-contained in the
@@ -314,7 +317,23 @@ does not expose (for example the app's HTTP response).
      Controller does not create a default domain); port-forward the app's
      Envoy data-plane Service and `curl` with the app Host header; assert the
      sample app's response.
-6. `scale-destroy-rwx`
+6. `redeploy`
+   - Edit the sample page in the existing repository (never recreate it or
+     re-register the SSH key), commit, and push a second time.
+   - Assert the new build Job, Registry tag, CLI Release, and Deployment image
+     for the new commit; require the app to serve a new HTTP marker through
+     Envoy, proving the rolling update.
+7. `logs`
+   - `drycc ps logs <pod>` exits 0, proving the Controller websocket →
+     Kubernetes API streaming path (the sample httpd may print nothing, so the
+     exit status is the assertion).
+   - Poll the Quickwit `logs-<app>` index through a forwarded searcher Service
+     until the Controller's ingested application event logs are searchable.
+   - Quickwit assertions query the searcher directly: the Controller's
+     `/v2/quickwit` proxy enforces a Passport-introspected `controller:logs`
+     scope that the seeded headless token cannot satisfy; proxy authorization
+     belongs to the Controller's component tests.
+8. `scale-destroy-rwx`
    - `drycc scale web=2`; assert two Ready pods.
    - Write a file under `/data` in one web Pod and read it from the other;
      this proves the RWX StorageClass end to end.
@@ -322,18 +341,24 @@ does not expose (for example the app's HTTP response).
 
 **Extended profile (tag/cron)**
 
-7. `full-umbrella`
+9. `full-umbrella`
    - The extended run's initial install still uses the core dependency set.
      Regenerate with the complete dependency set (no stripping), preload the
      added images, and `helm upgrade` with `values-extended.yaml`.
    - Assert the added FluentBit/Grafana/VictoriaMetrics workloads and all core
      components are Ready; record the resolved chart versions.
-8. `upgrade`
+10. `fluentbit-logs`
+    - Poll the Quickwit `logs-drycc` index through the forwarded searcher until
+      FluentBit-delivered platform container logs are searchable; the bounded
+      wait absorbs FluentBit flush intervals and Quickwit commit lag. The
+      platform index is used because the sample busybox httpd does not
+      guarantee application access logs.
+11. `upgrade`
    - Run the documented upgrade path again (`helm upgrade` with the same chart
      and runtime values) and assert components stay Ready.
    - Assert `_tests/cli.sh whoami` and `apps list` still work. No app is needed:
      `scale-destroy-rwx` has already destroyed the core app.
-9. `tls`
+12. `tls`
    - Enable `global.certManagerEnabled=true` against the cert-manager
      installation shared with core, allowing the gateway chart to create its
      Certificate and ACME Issuer before substituting a same-name test-only
@@ -341,7 +366,7 @@ does not expose (for example the app's HTTP response).
    - Assert `Certificate/drycc-auto-tls` is Ready, its Secret has both PEM
      fields, and `Gateway/drycc-gateway` has a Programmed `https-443` listener.
      No app or live application HTTPS request is required.
-10. `failure`
+13. `failure`
    - `drycc create Invalid_App` fails with a clear 4xx API validation error.
    - Create throwaway app `e2ebad`, reuse the registered SSH key, and push a
      sample whose Dockerfile runs `exit 1`; assert the imagebuilder Job reaches

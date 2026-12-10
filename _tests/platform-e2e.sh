@@ -65,8 +65,8 @@ export PATH="$E2E_TMP/bin:$PATH"
 # Passport rewrite, and the generated umbrella chart. `preflight` is the smaller
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
-CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route scale-destroy-rwx)
-EXTENDED_SCENARIOS=(full-umbrella upgrade tls failure)
+CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx)
+EXTENDED_SCENARIOS=(full-umbrella fluentbit-logs upgrade tls failure)
 E2E_CLI_APP=e2eapp
 
 # scenario_install: install the assembled platform and prove it is healthy.
@@ -329,6 +329,107 @@ scenario_ps_route() {
   stop_port_forward
 }
 
+# scenario_redeploy: push a second commit to the live app and prove the rolling
+# update end to end. Reuses the repository and registered Builder SSH key from
+# git-push-build and the domain attached by ps-route; it must not call
+# configure_git_remote, which would recreate the repository and drop the new
+# commit. The new marker is absent from the original page, so the HTTP
+# assertion can only pass once the new Release serves traffic.
+scenario_redeploy() {
+  cli_env
+  local app="$E2E_CLI_APP"
+  local domain="$app.$PLATFORM_DOMAIN"
+  local marker="drycc platform e2e $app redeployed"
+  local old_sha new_sha
+
+  old_sha=$(git -C "$E2E_TMP/app" rev-parse --short=8 HEAD) \
+    || fail "could not resolve the sample app commit before redeploy"
+  sed -i "s|<body>.*</body>|<body>$marker</body>|" "$E2E_TMP/app/index.html" \
+    || fail "could not rewrite the sample app marker for redeploy"
+  git -C "$E2E_TMP/app" add index.html \
+    || fail "could not stage the redeploy marker change"
+  git -C "$E2E_TMP/app" commit -m "Platform E2E redeploy" > /dev/null \
+    || fail "could not commit the redeploy marker change"
+  new_sha=$(git -C "$E2E_TMP/app" rev-parse --short=8 HEAD) \
+    || fail "could not resolve the redeploy sample app commit"
+  [ "$new_sha" != "$old_sha" ] \
+    || fail "the redeploy edit did not produce a new commit for $app"
+
+  # The volume mount after the first build restarts the web ptype through a
+  # deploy pipeline that can still hold the Controller's per-ptype lock when
+  # this push arrives ("there is an executing pipeline"). Retry only that
+  # lock contention with a bounded backoff; any other push error fails at once.
+  local push_log="$E2E_TMP/redeploy-git-push.log" status=1 attempt
+  for attempt in $(seq 1 10); do
+    start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
+    status=0
+    GIT_SSH_COMMAND="ssh -i $E2E_TMP/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+      timeout 900 git -C "$E2E_TMP/app" push drycc HEAD:master \
+      > "$push_log" 2>&1 || status=$?
+    stop_port_forward
+    [ "$status" -eq 0 ] && break
+    if ! grep -q 'there is an executing pipeline' "$push_log"; then
+      break
+    fi
+    log "redeploy push attempt $attempt: the previous deploy pipeline still holds the web lock; retrying in 30s"
+    sleep 30
+  done
+  if [ "$status" -ne 0 ]; then
+    cat "$push_log" >&2 || true
+    dump_imagebuild_pod_logs "$app" "$new_sha"
+    fail "redeploy git push/build for $app commit $new_sha failed with exit $status"
+  fi
+  log "redeploy push for $app commit $new_sha exited 0"
+
+  wait_build_and_release "$app" "$new_sha"
+
+  port_forward_envoy "$app" 18080
+  wait_for 300 app_http_marker_responding "$domain" "$marker" \
+    || fail "GET / with Host $domain did not return the redeployed marker within 300s"
+  curl -fsS --max-time 10 -H "Host: $domain" http://127.0.0.1:18080/ \
+    > "$E2E_TMP/redeploy-http.html" \
+    || fail "could not record the HTTP response after redeploy"
+  grep -Fq "$marker" "$E2E_TMP/redeploy-http.html" \
+    || fail "the recorded redeploy HTTP response did not contain $marker"
+  stop_port_forward
+  log "redeploy of $app serves the new marker through Envoy: $marker"
+}
+
+# scenario_logs: prove both log paths available in the core profile. The CLI
+# ps logs command streams a container log through the Controller websocket and
+# the Kubernetes API; its exit code is the assertion because the sample httpd
+# may not print anything. The Controller's release pipeline also ingests
+# application event logs into Quickwit (logs-<app> index); query the searcher
+# directly because the Controller's quickwit proxy requires a Passport-issued
+# controller:logs token that the seeded headless token cannot provide.
+scenario_logs() {
+  cli_env
+  local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  local pod
+  pod=$(app_ready_web_pod_name "$app") \
+    || fail "no Ready web Pod found for $app to stream logs from"
+
+  local logs_output
+  if ! logs_output=$("$cli" ps logs "$pod" --lines 50 -a "$app" 2>&1); then
+    printf '%s\n' "$logs_output" >&2
+    fail "drycc ps logs $pod failed for $app"
+  fi
+  printf '%s\n' "$logs_output" > "$E2E_TMP/logs-ps-logs.txt"
+  log "drycc ps logs $pod succeeded for $app (websocket stream established)"
+
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-quickwit-searcher 17280 7280
+  wait_for 300 quickwit_index_has_hits "logs-$app" \
+    || fail "Quickwit index logs-$app had no Controller event log hits within 300s"
+  curl -fsS --max-time 10 --get \
+    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
+    "http://127.0.0.1:17280/api/v1/logs-$app/search" \
+    > "$E2E_TMP/logs-quickwit-search.json" \
+    || fail "could not record the Quickwit search response for logs-$app"
+  stop_port_forward
+  log "Quickwit index logs-$app returns ingested Controller event logs"
+}
+
 # app_web_replicas_ready <app> <expected>: the web Deployment has completed its
 # scale and exactly <expected> current Ready web Pods all mount PVC/data at
 # /data. Requiring the mount on both Pods prevents a container-local directory
@@ -511,6 +612,26 @@ scenario_full_umbrella() {
   wait_for 600 observability_components_ready \
     || fail "Grafana, FluentBit, and VictoriaMetrics were not all present and Ready within 600s"
   log "full umbrella is Ready with Grafana, FluentBit, and VictoriaMetrics"
+}
+
+# scenario_fluentbit_logs: prove the FluentBit collection data plane delivers
+# container stdout into Quickwit. The assertion queries the searcher directly:
+# the Controller's quickwit proxy enforces a Passport-introspected
+# controller:logs scope that the seeded headless token cannot satisfy. The
+# platform logs-drycc index is used because the sample busybox httpd does not
+# guarantee application access logs. The bounded poll absorbs FluentBit flush
+# intervals and Quickwit commit lag.
+scenario_fluentbit_logs() {
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-quickwit-searcher 17280 7280
+  wait_for 600 quickwit_index_has_hits logs-drycc \
+    || fail "Quickwit index logs-drycc had no FluentBit-collected log hits within 600s"
+  curl -fsS --max-time 10 --get \
+    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
+    "http://127.0.0.1:17280/api/v1/logs-drycc/search" \
+    > "$E2E_TMP/fluentbit-logs-search.json" \
+    || fail "could not record the Quickwit search response for logs-drycc"
+  stop_port_forward
+  log "Quickwit index logs-drycc returns FluentBit-collected platform logs"
 }
 
 # scenario_upgrade: exercise the documented no-change helm upgrade with exactly

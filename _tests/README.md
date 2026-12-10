@@ -109,10 +109,12 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
   the CoreDNS Passport rewrite, and the umbrella install with the minimal
   component set including Quickwit. The CLI journey covers create/config and a
   Bound RWX claim, then git push build, the post-build volume mount, `ps`, HTTP
-  through Envoy, scale, and destroy.
-- `extended`: all six core scenarios first, then `full-umbrella`, `upgrade`,
-  `tls`, and `failure`. The initial install still uses the core dependency set;
-  `full-umbrella` explicitly regenerates the complete chart and upgrades to it.
+  through Envoy, a second push with the rolling update serving a new marker,
+  the log data plane, scale, and destroy.
+- `extended`: all eight core scenarios first, then `full-umbrella`,
+  `fluentbit-logs`, `upgrade`, `tls`, and `failure`. The initial install still
+  uses the core dependency set; `full-umbrella` explicitly regenerates the
+  complete chart and upgrades to it.
 
 The `install` scenario creates the cluster, installs the Gateway API standard
 CRDs, the Envoy Gateway controller in `GatewayNamespace` mode,
@@ -129,6 +131,18 @@ is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
 resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
 
+After the route proof, `redeploy` pushes a second commit from the same sample
+repository (it never recreates the repository or re-registers the SSH key),
+waits for the new build and Release, and requires the app to serve a new HTTP
+marker through Envoy. `logs` then covers the core log data plane: `drycc ps
+logs` must stream through the Controller websocket (exit status is the
+assertion; the sample httpd may stay silent), and the Quickwit `logs-<app>`
+index must contain the Controller's ingested application event logs. Quickwit
+assertions query the searcher directly over a port-forward: the Controller's
+`/v2/quickwit` proxy enforces a Passport-introspected `controller:logs` scope
+that the seeded headless token cannot satisfy, and proxy authorization is
+covered by the Controller's component tests.
+
 The extended scenarios then run in this order:
 
 1. `full-umbrella` regenerates the working-tree chart without stripping any
@@ -136,15 +150,19 @@ The extended scenarios then run in this order:
    with the runtime values generated from `values-extended.yaml`. In addition to
    the core readiness checks, it requires Grafana, FluentBit, and the
    VictoriaMetrics agent/insert/select/storage workloads to be Ready.
-2. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
+2. `fluentbit-logs` polls the Quickwit `logs-drycc` index through the forwarded
+   searcher until FluentBit-delivered platform container logs are searchable,
+   absorbing flush and commit lag with a bounded wait. The platform index is
+   used because the sample busybox httpd does not guarantee access logs.
+3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.
-3. `tls` changes only `global.certManagerEnabled` to true and upgrades. The
+4. `tls` changes only `global.certManagerEnabled` to true and upgrades. The
    gateway chart first creates `Certificate/drycc-auto-tls` and its ACME Issuer;
    the harness then replaces that Issuer with a same-name selfSigned Issuer for
    kind, which has no public HTTP01 ingress. The scenario asserts Certificate
    Ready, both Secret PEM fields, and a Programmed `https-443` Gateway listener.
-4. `failure` asserts an invalid app name returns a clear 4xx API error. It then
+5. `failure` asserts an invalid app name returns a clear 4xx API error. It then
    creates `e2ebad`, reuses the registered Builder SSH key, and pushes a
    Dockerfile containing `RUN exit 1`. The push must fail, the matching
    imagebuilder Job must reach Failed=True, the Release list must remain
