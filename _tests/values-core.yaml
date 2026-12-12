@@ -19,6 +19,9 @@ builder:
   replicas: 1
 
 imagebuilder:
+  # Acceptance pins the credential-role image contract required by Builder;
+  # keep this immutable tag aligned with IMAGEBUILDER_IMAGE in e2e_lib.sh.
+  imageTag: git-985855a
   imagePullPolicy: IfNotPresent
   # imagebuilder.containerRegistries (camelCase) is the key the chart reads;
   # install.sh's snake_case container_registries is silently ignored. Builds

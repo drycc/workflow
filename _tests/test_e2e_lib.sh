@@ -44,9 +44,10 @@
 #     only Accepted/Programmed=True, and preflight_envoy_dataplane_ready
 #     requires a labeled Deployment/Service with a ready endpoint.
 #   - values-core.yaml/values-extended.yaml agree with PLATFORM_DOMAIN and
-#     carry the kind wiring (eg gateway classes, s3-rwx storage class); the
-#     tracked values keep credential placeholders, csi-s3.yaml configures
-#     GeeseFS without credentials, and no NFS fixture files remain.
+#     carry the kind wiring (eg gateway classes, s3-rwx storage class) and the
+#     immutable imagebuilder credential-role image tag; the tracked values keep
+#     credential placeholders, csi-s3.yaml configures GeeseFS without
+#     credentials, and no NFS fixture files remain.
 #   - strip_observability_dependencies drops exactly fluentbit/grafana/
 #     victoriametrics and retains Quickwit; umbrella_image_list returns unique images.
 #   - generate_install_values injects a runtime Passport password into a 0600
@@ -1435,6 +1436,8 @@ platform_values_match_library() {
   grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  imageTag: git-985855a' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  imageTag: git-985855a' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  password: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
@@ -1813,9 +1816,9 @@ install_umbrella_preloads_then_installs() {
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_controller_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_builder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -q '^kind load image-archive .*registry.drycc.cc_drycc_filer_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_imagebuilder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_imagebuilder_git-985855a.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
   grep -qx 'registry.drycc.cc/drycc/filer:canary' "$tmp/images.txt" || return 1
-  grep -qx 'registry.drycc.cc/drycc/imagebuilder:canary' "$tmp/images.txt" || return 1
+  grep -qx 'registry.drycc.cc/drycc/imagebuilder:git-985855a' "$tmp/images.txt" || return 1
   # The resolution and release records are kept for the report.
   [ -f "$tmp/dependency-list.txt" ] || return 1
   [ -f "$tmp/helm-list.txt" ]
