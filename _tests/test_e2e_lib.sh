@@ -25,6 +25,8 @@
 #     installed from the resolved node image on both create and reuse paths,
 #     and a persistent inotify-instance production configuration that is
 #     applied only below 1024 and is never restored or removed by cleanup.
+#   - kind_load_image refreshes canary/latest/latest-* tags even when they
+#     exist locally; versioned tags and digest references pull only when absent.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -1081,6 +1083,58 @@ exit 0
 EOF
   chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
 }
+
+kind_load_image_refreshes_mutable_tag() {
+  local tag=$1
+  local image="registry.example.test/drycc/builder:$tag"
+  local dir="$TEST_TMP/kind-load-$tag"
+  make_eg_sandbox "$dir"
+  # The fake `podman image exists` succeeds: the mutable tag is already local.
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  grep -qx "podman pull $image" "$dir/podman.log"
+}
+
+kind_load_image_pulls_other_reference_only_when_absent() {
+  local image=$1
+  local label=$2
+  local present="$TEST_TMP/kind-load-$label-present"
+  local absent="$TEST_TMP/kind-load-$label-absent"
+  make_eg_sandbox "$present"
+  (
+    export PATH="$present"
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  grep -qx "podman image exists $image" "$present/podman.log" || return 1
+  ! grep -q '^podman pull ' "$present/podman.log" || return 1
+
+  make_eg_sandbox "$absent"
+  (
+    export PATH="$absent"
+    export FAKE_IMAGE_EXISTS=1
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  grep -qx "podman image exists $image" "$absent/podman.log" || return 1
+  grep -qx "podman pull $image" "$absent/podman.log"
+}
+
+check "kind_load_image refreshes an existing canary tag" \
+  kind_load_image_refreshes_mutable_tag canary
+check "kind_load_image refreshes an existing latest tag" \
+  kind_load_image_refreshes_mutable_tag latest
+check "kind_load_image refreshes an existing latest-* tag" \
+  kind_load_image_refreshes_mutable_tag latest-linux-amd64
+check "kind_load_image pulls a versioned tag only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:1.2.3 versioned
+check "kind_load_image pulls a digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef digest
 
 install_gateway_crds_renders_standard_channel() {
   local dir="$TEST_TMP/eg-crds"

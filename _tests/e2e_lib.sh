@@ -110,15 +110,25 @@ kind_load_retry() {
   return 1
 }
 
-# kind_load_image <image>: pull on the host if absent, then load into this
-# run's kind cluster so pods never depend on in-cluster registry egress.
-# `kind load docker-image` shells out to the docker CLI for the host-side
+# kind_load_image <image>: refresh mutable :canary, :latest, and :latest-*
+# tags on every run, but pull normal versioned tags and digest-pinned
+# references only when absent. Chart and image versions must agree because a
+# stale mutable image can lack behavior required by the published chart.
+# Load into this run's kind cluster so pods never depend on in-cluster registry
+# egress. `kind load docker-image` shells out to the docker CLI for the host-side
 # inspect/save even under the podman provider, so save a docker-archive with
 # podman and load that instead.
 kind_load_image() {
   local image=$1
   log "preload image $image into kind cluster $CLUSTER"
-  podman image exists "$image" || podman pull "$image"
+  case "$image" in
+    *:canary|*:latest|*:latest-*)
+      podman pull "$image"
+      ;;
+    *)
+      podman image exists "$image" || podman pull "$image"
+      ;;
+  esac
   local archive
   archive="$E2E_TMP/$(printf '%s' "$image" | tr '/:@' '___').tar"
   podman save --format docker-archive -o "$archive" "$image" > /dev/null

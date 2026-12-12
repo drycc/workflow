@@ -113,6 +113,12 @@ removed; this suite replaces it inside the repository that owns integration.
 - The kind node's containerd is configured to pull `127.0.0.1:5555` over plain
   HTTP: the Controller records app images as `127.0.0.1:5555/<app>:<tag>` and
   the Registry proxy DaemonSet serves pulls on that host port.
+- Before saving and loading an image into kind, the harness always pulls mutable
+  `:canary`, `:latest`, and `:latest-*` references, even when they already exist
+  locally. Normal versioned tags and digest-pinned references are pulled only
+  when absent, preserving offline and reused fixtures without needless pulls.
+  Chart and image versions must agree because a newly resolved chart can
+  require behavior absent from a stale binary cached under a mutable tag.
 - The full platform requires larger PID and nofile limits than Podman's defaults.
   The harness follows kind's rootless guidance with a run-local `containers.conf`
   containing `pids_limit = 65536`, passed through `CONTAINERS_CONF` only to

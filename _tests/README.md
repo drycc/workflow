@@ -24,6 +24,16 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
   and is installed with the same settings as `install.sh`; set
   `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
+### Image freshness
+
+Before saving and loading an image into kind, the harness always runs
+`podman pull` for mutable `:canary`, `:latest`, and `:latest-*` references,
+even if the tag already exists locally. Normal versioned tags and digest-pinned
+references retain pull-only-when-absent behavior, so offline or reused fixtures
+do not gain needless pulls. Chart and image versions must agree: a newly
+resolved chart can require behavior that is absent from a stale binary cached
+under a mutable tag.
+
 ### CI agent requirements
 
 The pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.
