@@ -616,23 +616,26 @@ scenario_full_umbrella() {
 
 # scenario_fluentbit_logs: prove the FluentBit collection data plane delivers
 # this run's container stdout into Quickwit. A short-lived BusyBox Pod emits a
-# UUID that cannot match an earlier run; only a logs-drycc hit for that marker
-# satisfies the assertion. The assertion queries the searcher directly because
-# the Controller's quickwit proxy enforces a Passport-introspected
+# UUID that cannot match an earlier run. The server-side query filters on the
+# marker Pod name, and the predicate also requires a returned hit from exactly
+# that Pod whose log.strip() is exactly the marker; Quickwit's own search logs
+# and num_hits alone cannot pass. The assertion queries the searcher directly
+# because the Controller's quickwit proxy enforces a Passport-introspected
 # controller:logs scope that the seeded headless token cannot satisfy. The
 # bounded poll absorbs FluentBit flush intervals and Quickwit commit lag.
 scenario_fluentbit_logs() {
-  local marker pod
+  local marker pod query
   marker=$(python3 -c 'import uuid; print(uuid.uuid4())') \
     || fail "could not generate the FluentBit delivery marker"
   pod="drycc-fluentbit-marker-$marker"
+  query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
   kubectl -n "$PLATFORM_NAMESPACE" run "$pod" \
     --image="$BUSYBOX_IMAGE" --restart=Never --image-pull-policy=IfNotPresent \
     --command -- sh -c "printf '%s\n' '$marker'" > /dev/null \
     || fail "could not create the FluentBit marker Pod $pod"
 
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-quickwit-searcher 17280 7280
-  if ! wait_for 600 quickwit_index_has_hits logs-drycc "$marker"; then
+  if ! wait_for 600 quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
     quickwit_last_search_diagnostic
     fail "Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s"
   fi

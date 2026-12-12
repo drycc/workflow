@@ -352,11 +352,15 @@ does not expose (for example the app's HTTP response).
       with the preloaded `docker.io/library/busybox:1.37` image,
       `imagePullPolicy=IfNotPresent`, and `restart=Never`. Its command prints
       the UUID once to stdout, producing a real container log for FluentBit.
-    - Poll Quickwit `logs-drycc` through the forwarded searcher with that exact
-      marker; the bounded wait absorbs FluentBit flush intervals and Quickwit
-      commit lag. Arbitrary or stale platform log hits do not pass. Save the
-      matching marker search response as `fluentbit-logs-search.json` before
-      deleting the marker Pod on success.
+    - Poll Quickwit `logs-drycc` through the forwarded searcher with a
+      server-side query that filters `kubernetes.pod_name` to the exact marker
+      Pod and searches for the marker; the bounded wait absorbs FluentBit flush
+      intervals and Quickwit commit lag. Examine up to 100 returned hits and
+      additionally require exact `kubernetes.pod_name` equality with the marker
+      Pod and `hit.log.strip()` equality with the marker. Arbitrary or stale
+      platform log hits, Quickwit's own search-request logs, and `num_hits`
+      alone do not pass. Save the already validated marker search response as
+      `fluentbit-logs-search.json` before deleting the marker Pod on success.
     - On timeout, print only the last curl exit, HTTP status, and bounded error
       response. Missing indexes, empty results, and commit lag remain retryable
       throughout the wait.
@@ -386,7 +390,9 @@ does not expose (for example the app's HTTP response).
 - Assert real CLI output, real Kubernetes objects, real HTTP, and real chart
   releases; never internal component state.
 - Log-delivery assertions require the current run's unique marker from real
-  container stdout. An existing index or unrelated positive hit is not enough.
+  container stdout, with exact marker-Pod metadata and stripped-log equality.
+  An existing index, unrelated positive hit, or aggregate hit count is not
+  enough.
 - Bounded waits; no fixed sleeps. The umbrella `--wait` has a long timeout.
 - Never print tokens, passwords, keys, request bodies, or authorization data.
   Quickwit failure output is limited to the last curl/HTTP outcome and a

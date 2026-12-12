@@ -73,10 +73,12 @@ Workflow's integrated diagnostics and extended verification.
 
 - The Quickwit poll URL-encodes its optional query (default `*`) and records
   the last curl exit, HTTP status, bounded response, and bounded error response
-  under the run directory. Failure output contains only the outcome and bounded
-  error. The helper does not add the query, request data, or authorization data
-  and never prints a successful log payload. Missing indexes, empty results,
-  and commit lag remain retryable.
+  under the run directory. Its optional exact-match mode examines up to 100
+  returned hits for exact `kubernetes.pod_name` and `hit.log.strip()` equality;
+  generic callers retain positive-`num_hits` behavior. Failure output contains
+  only the outcome and bounded error. The helper does not add the query,
+  request data, or authorization data and never prints a successful log
+  payload. Missing indexes, empty results, and commit lag remain retryable.
 - Failure diagnostics include bounded FluentBit current and previous container
   logs, termination-only Pod JSON, and bounded Quickwit indexer/searcher logs.
   Container environment values are excluded from the Pod JSON. Key tails are
@@ -84,10 +86,12 @@ Workflow's integrated diagnostics and extended verification.
   do not interrupt collection or replace the original failure.
 - The extended scenario runs a short-lived BusyBox Pod in `drycc` with the
   preloaded BusyBox 1.37 image and `IfNotPresent`/`restart=Never`. Its stdout
-  is a UUID, and only a `logs-drycc` hit for that marker proves current-run
-  delivery; generic readiness and arbitrary stale hits are insufficient. The
-  matching search response is retained before the marker Pod is deleted on
-  success.
+  is a UUID. The `logs-drycc` search applies a server-side exact marker-Pod
+  filter, and only a returned hit whose `kubernetes.pod_name` is exactly that
+  Pod and whose `hit.log.strip()` is exactly the marker proves current-run
+  delivery. Generic readiness, arbitrary stale hits, Quickwit search-request
+  logs, and `num_hits` alone are insufficient. The already validated matching
+  search response is retained before the marker Pod is deleted on success.
 - Verification runs the FluentBit unit/component suites and Workflow's complete
   extended profile. Any remaining CrashLoop must be diagnosed from its captured
   termination state rather than masked.

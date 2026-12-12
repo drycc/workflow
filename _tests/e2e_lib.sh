@@ -1848,16 +1848,23 @@ PY
   log "Deployment/$app-web is Ready with image $deployment_image"
 }
 
-# quickwit_index_has_hits <index> [query]: silent bounded-wait predicate for
-# the log data plane. Queries the Quickwit searcher directly on its forwarded
-# port: the Controller's /v2/quickwit proxy enforces the controller:logs OAuth
-# scope through Passport introspection, which the locally seeded E2E token
-# cannot satisfy. A missing index (HTTP 404 before the first ingest), an empty
-# result, and commit lag keep polling instead of passing or aborting. Each
-# attempt replaces the persisted last outcome; response evidence is bounded,
-# and the helper does not add request data to the diagnostic files.
+# quickwit_index_has_hits <index> [query] [expected_pod expected_log]: silent
+# bounded-wait predicate for the log data plane. With an expected Pod and log,
+# up to 100 returned hits are examined for exact kubernetes.pod_name equality
+# and log.strip() equality instead of accepting the aggregate hit count alone.
+# Queries the Quickwit searcher directly on its forwarded port: the
+# Controller's /v2/quickwit proxy enforces the controller:logs OAuth scope
+# through Passport introspection, which the locally seeded E2E token cannot
+# satisfy. A missing index (HTTP 404 before the first ingest), an empty result,
+# and commit lag keep polling instead of passing or aborting. Each attempt
+# replaces the persisted last outcome; response evidence is bounded, and the
+# helper does not add request data to the diagnostic files.
 quickwit_index_has_hits() {
-  local index=$1 query=${2:-'*'}
+  local index=$1 query=${2:-'*'} expected_pod=${3:-} expected_log=${4:-}
+  local max_hits=1
+  if [ -n "$expected_pod" ]; then
+    max_hits=100
+  fi
   local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"
   local response="$E2E_TMP/quickwit-last-search-response.json"
   local error="$E2E_TMP/quickwit-last-search-error.txt"
@@ -1865,7 +1872,7 @@ quickwit_index_has_hits() {
   local http_status curl_exit=0 parse_status=0
   rm -f "$raw_response" "$raw_error"
   http_status=$(curl -sS --max-time 10 --get \
-    --data-urlencode "query=$query" --data-urlencode 'max_hits=1' \
+    --data-urlencode "query=$query" --data-urlencode "max_hits=$max_hits" \
     -o "$raw_response" -w '%{http_code}' \
     "http://127.0.0.1:17280/api/v1/$index/search" 2> "$raw_error") \
     || curl_exit=$?
@@ -1895,7 +1902,8 @@ quickwit_index_has_hits() {
       return 1
       ;;
   esac
-  python3 - "$raw_response" > /dev/null 2>&1 << 'PY' || parse_status=$?
+  python3 - "$raw_response" "$expected_pod" "$expected_log" \
+    > /dev/null 2>&1 << 'PY' || parse_status=$?
 import json
 import sys
 
@@ -1904,7 +1912,21 @@ try:
         data = json.load(handle)
 except (OSError, ValueError):
     sys.exit(1)
-sys.exit(0 if data.get("num_hits", 0) > 0 else 1)
+if data.get("num_hits", 0) <= 0:
+    sys.exit(1)
+expected_pod, expected_log = sys.argv[2:]
+if not expected_pod:
+    sys.exit(0)
+for hit in data.get("hits", []):
+    if not isinstance(hit, dict):
+        continue
+    kubernetes = hit.get("kubernetes", {})
+    log = hit.get("log")
+    if (isinstance(kubernetes, dict)
+            and kubernetes.get("pod_name") == expected_pod
+            and isinstance(log, str) and log.strip() == expected_log):
+        sys.exit(0)
+sys.exit(1)
 PY
   if [ "$parse_status" -ne 0 ]; then
     if [ ! -s "$raw_error" ] && [ -f "$raw_response" ]; then

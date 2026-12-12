@@ -152,13 +152,17 @@ The extended scenarios then run in this order:
    VictoriaMetrics agent/insert/select/storage workloads to be Ready.
 2. `fluentbit-logs` creates a short-lived BusyBox Pod in `drycc` using the
    preloaded `docker.io/library/busybox:1.37` image. The Pod prints a UUID to
-   stdout, and the scenario polls Quickwit `logs-drycc` through the forwarded
-   searcher for that exact marker, absorbing FluentBit flush and commit lag
-   with a bounded wait. An arbitrary or stale platform log cannot pass. The
-   marker search response is saved as `fluentbit-logs-search.json` before the
-   marker Pod is deleted on success; a timeout prints the last bounded
-   transport/HTTP outcome and error response. The helper does not add the query
-   or request data to that diagnostic.
+   stdout. The scenario polls Quickwit `logs-drycc` through the forwarded
+   searcher with a server-side query that filters `kubernetes.pod_name` to the
+   exact marker Pod and searches for the marker, absorbing FluentBit flush and
+   commit lag with a bounded wait. The predicate examines up to 100 returned
+   hits and additionally requires exact `kubernetes.pod_name` equality with
+   that Pod and `hit.log.strip()` equality with the marker. An arbitrary or
+   stale platform log, Quickwit's own search-request log, or `num_hits` alone
+   cannot pass. The already validated marker search response is saved as
+   `fluentbit-logs-search.json` before the marker Pod is deleted on success; a
+   timeout prints the last bounded transport/HTTP outcome and error response.
+   The helper does not add the query or request data to that diagnostic.
 3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.

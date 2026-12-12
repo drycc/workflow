@@ -73,9 +73,10 @@
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
 #     fail before any cluster work; seed-cli/create-config drive the CLI journey.
-#   - Quickwit polls URL-encode an optional query, require positive hits, retain
-#     only the bounded last failure outcome, and fluentbit-logs emits and queries
-#     a unique UUID from a real BusyBox Pod before deleting it.
+#   - Quickwit polls URL-encode an optional query, require positive hits for
+#     generic callers, and optionally require exact Pod/stripped-stdout hits.
+#     fluentbit-logs server-filters by its marker Pod, rejects Quickwit's own
+#     search-request hits, and retains the validated response before deletion.
 #   - Failure diagnostics collect bounded FluentBit current/previous logs,
 #     termination-only Pod JSON, and Quickwit indexer/searcher logs without
 #     exposing container environment values or failing on absent previous logs.
@@ -3075,6 +3076,191 @@ quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits() {
   grep -q 'http://127.0.0.1:17280/api/v1/logs-drycc/search' "$dir/curl.log"
 }
 
+quickwit_marker_predicate_rejects_search_request_hit() {
+  local dir="$TEST_TMP/quickwit-marker-search-request"
+  local marker=6575d28a-8900-4a7f-90d5-908f5ae6629e
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" << 'PY'
+import json
+import sys
+
+path, marker = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": "drycc-quickwit-searcher",
+                "docker_id": "c0ffac755ec081e83b6b9855efa380e4e5f323ea43b29efe254b9e3c7db1d2e3",
+                "namespace_name": "drycc",
+                "pod_name": "drycc-quickwit-searcher-0",
+            },
+            "log": 'INFO root_search query_ast="{\\"field\\":\\"log\\",\\"text\\":\\"' + marker + '\\"}"',
+            "offset": 44059,
+            "stream": "stdout",
+            "time": "2026-12-12T06:18:42.107562355Z",
+            "timestamp": 1797056322,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  )
+}
+
+quickwit_marker_predicate_accepts_exact_pod_and_stripped_stdout() {
+  local dir="$TEST_TMP/quickwit-marker-positive"
+  local marker=94ed5cbf-eabd-409f-b51b-5908498c8b6d
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" "$pod" << 'PY'
+import json
+import sys
+
+path, marker, pod = sys.argv[1:]
+search_hit = {
+    "_p": "F",
+    "kubernetes": {
+        "container_name": "drycc-quickwit-searcher",
+        "docker_id": "c0ffac755ec081e83b6b9855efa380e4e5f323ea43b29efe254b9e3c7db1d2e3",
+        "namespace_name": "drycc",
+        "pod_name": "drycc-quickwit-searcher-0",
+    },
+    "log": 'INFO root_search query_ast="' + marker + '"',
+    "offset": 44059,
+    "stream": "stdout",
+    "time": "2026-12-12T06:18:42.107562355Z",
+    "timestamp": 1797056322,
+}
+marker_hit = {
+    "_p": "F",
+    "kubernetes": {
+        "container_name": pod,
+        "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+        "namespace_name": "drycc",
+        "pod_name": pod,
+    },
+    "log": " \n" + marker + "\n",
+    "offset": 0,
+    "stream": "stdout",
+    "time": "2026-12-12T06:15:22.707577818Z",
+    "timestamp": 1797056122,
+}
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 2,
+        "hits": [search_hit, marker_hit],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker" || exit 1
+    cmp -s "$dir/response.json" "$E2E_TMP/quickwit-last-search-response.json" || exit 1
+    exit 0
+  ) || return 1
+  # Exact matching examines all returned hits rather than trusting the first
+  # self-generated search-request record or the aggregate count.
+  grep -q -- '--data-urlencode max_hits=100' "$dir/curl.log"
+}
+
+quickwit_marker_predicate_rejects_wrong_pod() {
+  local dir="$TEST_TMP/quickwit-marker-wrong-pod"
+  local marker=11112222-3333-4444-5555-666677778888
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" << 'PY'
+import json
+import sys
+
+path, marker = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": "drycc-fluentbit-marker-other",
+                "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+                "namespace_name": "drycc",
+                "pod_name": "drycc-fluentbit-marker-other",
+            },
+            "log": marker,
+            "offset": 0,
+            "stream": "stdout",
+            "time": "2026-12-12T06:15:22.707577818Z",
+            "timestamp": 1797056122,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  )
+}
+
+quickwit_marker_predicate_rejects_wrong_log() {
+  local dir="$TEST_TMP/quickwit-marker-wrong-log"
+  local marker=9999aaaa-bbbb-cccc-dddd-eeeeffff0000
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" "$pod" << 'PY'
+import json
+import sys
+
+path, marker, pod = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": pod,
+                "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+                "namespace_name": "drycc",
+                "pod_name": pod,
+            },
+            "log": "marker stdout was " + marker,
+            "offset": 0,
+            "stream": "stdout",
+            "time": "2026-12-12T06:15:22.707577818Z",
+            "timestamp": 1797056122,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  )
+}
+
 quickwit_last_search_diagnostic_retains_bounded_failure_outcome() {
   local dir="$TEST_TMP/quickwit-diagnostic"
   make_quickwit_sandbox "$dir"
@@ -3191,6 +3377,14 @@ EOF
 
 check "quickwit_index_has_hits URL-encodes its query and requires positive hits" \
   quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits
+check "Quickwit marker predicate rejects a self-generated search-request hit" \
+  quickwit_marker_predicate_rejects_search_request_hit
+check "Quickwit marker predicate accepts exact Pod and stripped stdout beyond the first hit" \
+  quickwit_marker_predicate_accepts_exact_pod_and_stripped_stdout
+check "Quickwit marker predicate rejects an exact marker from the wrong Pod" \
+  quickwit_marker_predicate_rejects_wrong_pod
+check "Quickwit marker predicate rejects non-exact stdout from the marker Pod" \
+  quickwit_marker_predicate_rejects_wrong_log
 check "quickwit_last_search_diagnostic retains only the bounded last failure" \
   quickwit_last_search_diagnostic_retains_bounded_failure_outcome
 check "app_ready_web_pod_name skips unready and deleting Pods" \
@@ -3234,9 +3428,11 @@ EOF
 scenario_fluentbit_logs_queries_current_marker() {
   local root="$TEST_TMP/scenario-fluentbit-logs"
   local marker=00112233-4455-6677-8899-aabbccddeeff
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
   make_fluentbit_scenario_sandbox "$root"
-  printf '{"num_hits": 1, "hits": [{"log": "%s"}]}\n' "$marker" \
-    > "$root/validated-response.json"
+  printf '{"num_hits": 1, "hits": [{"kubernetes": {"pod_name": "%s"}, "log": "%s"}], "errors": []}\n' \
+    "$pod" "$marker" > "$root/validated-response.json"
   (
     export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
     export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
@@ -3268,8 +3464,8 @@ scenario_fluentbit_logs_queries_current_marker() {
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     "kubectl_run drycc-fluentbit-marker-$marker" \
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
-    "wait_for 600 quickwit_index_has_hits logs-drycc $marker" \
-    "quickwit_poll logs-drycc $marker" \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $query $pod $marker" \
+    "quickwit_poll logs-drycc $query $pod $marker" \
     "kubectl_delete drycc-fluentbit-marker-$marker" \
     stop_forward)" ] || return 1
   cmp -s "$root/e2e/fluentbit-logs-search.json" "$root/validated-response.json"
@@ -3278,6 +3474,8 @@ scenario_fluentbit_logs_queries_current_marker() {
 scenario_fluentbit_logs_reports_last_search_before_timeout() {
   local root="$TEST_TMP/scenario-fluentbit-timeout"
   local marker=ffeeddcc-bbaa-9988-7766-554433221100
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
   make_fluentbit_scenario_sandbox "$root"
   local status=0
   (
@@ -3300,7 +3498,7 @@ scenario_fluentbit_logs_reports_last_search_before_timeout() {
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     "kubectl_run drycc-fluentbit-marker-$marker" \
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
-    "wait_for 600 quickwit_index_has_hits logs-drycc $marker" \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $query $pod $marker" \
     quickwit_last_search_diagnostic \
     "fail Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s")" ]
 }
