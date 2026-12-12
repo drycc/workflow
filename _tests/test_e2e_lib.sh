@@ -73,6 +73,12 @@
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
 #     fail before any cluster work; seed-cli/create-config drive the CLI journey.
+#   - Quickwit polls URL-encode an optional query, require positive hits, retain
+#     only the bounded last failure outcome, and fluentbit-logs emits and queries
+#     a unique UUID from a real BusyBox Pod before deleting it.
+#   - Failure diagnostics collect bounded FluentBit current/previous logs,
+#     termination-only Pod JSON, and Quickwit indexer/searcher logs without
+#     exposing container environment values or failing on absent previous logs.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation, and the stubbed helpers (assert_passport_name_resolves,
@@ -3004,32 +3010,112 @@ EOF
 check "scenario_redeploy retries while the previous deploy pipeline holds the lock" \
   scenario_redeploy_retries_executing_pipeline_lock
 
-quickwit_index_has_hits_accepts_only_positive_num_hits() {
-  local dir="$TEST_TMP/quickwit-hits"
-  mkdir -p "$dir"
+make_quickwit_sandbox() {
+  local dir=$1
+  mkdir -p "$dir/e2e"
   cat > "$dir/curl" << 'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$CURL_LOG"
-[ "${FAKE_QW_EXIT:-0}" -eq 0 ] || exit "$FAKE_QW_EXIT"
-printf '%s\n' "${FAKE_QW_BODY:-{\}}"
+output=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output=$2; shift 2 ;;
+    --data-urlencode) shift 2 ;;
+    -w) shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$output" ]; then
+  if [ -n "${FAKE_QW_BODY_FILE:-}" ]; then
+    cat "$FAKE_QW_BODY_FILE" > "$output"
+  else
+    printf '%s\n' "${FAKE_QW_BODY:-{\}}" > "$output"
+  fi
+elif [ -n "${FAKE_QW_BODY_FILE:-}" ]; then
+  cat "$FAKE_QW_BODY_FILE"
+else
+  printf '%s\n' "${FAKE_QW_BODY:-{\}}"
+fi
+[ -z "${FAKE_QW_STDERR:-}" ] || printf '%s\n' "$FAKE_QW_STDERR" >&2
+printf '%s' "${FAKE_QW_HTTP:-200}"
+exit "${FAKE_QW_EXIT:-0}"
 EOF
   chmod +x "$dir/curl"
+}
+
+quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits() {
+  local dir="$TEST_TMP/quickwit-hits"
+  make_quickwit_sandbox "$dir"
   (
-    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log"
-    # A positive hit count opens the index.
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    # A positive hit count opens the index with the default wildcard query.
     FAKE_QW_BODY='{"num_hits": 2, "hits": [{"log": "INFO release"}]}' \
       quickwit_index_has_hits logs-e2eapp || exit 1
+    # The optional current-run query crosses curl's URL-encoding boundary.
+    local query='drycc run & 100% /?'
+    FAKE_QW_BODY='{"num_hits": 1, "hits": [{"log": "drycc run"}]}' \
+      quickwit_index_has_hits logs-drycc "$query" || exit 1
     # An empty index, an HTTP error (missing index), and a non-JSON body all
     # keep polling instead of passing or aborting.
     if FAKE_QW_BODY='{"num_hits": 0, "hits": []}' quickwit_index_has_hits logs-e2eapp; then
       exit 1
     fi
-    if FAKE_QW_EXIT=22 quickwit_index_has_hits logs-e2eapp; then exit 1; fi
+    if FAKE_QW_HTTP=404 FAKE_QW_BODY='{"error":"index not found"}' \
+      quickwit_index_has_hits logs-e2eapp; then
+      exit 1
+    fi
+    if FAKE_QW_EXIT=28 FAKE_QW_HTTP=000 quickwit_index_has_hits logs-e2eapp; then
+      exit 1
+    fi
     if FAKE_QW_BODY='not-json' quickwit_index_has_hits logs-e2eapp; then exit 1; fi
     exit 0
   ) || return 1
   grep -q -- '--data-urlencode query=\*' "$dir/curl.log" || return 1
-  grep -q 'http://127.0.0.1:17280/api/v1/logs-e2eapp/search' "$dir/curl.log"
+  grep -Fq -- '--data-urlencode query=drycc run & 100% /?' "$dir/curl.log" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/logs-drycc/search' "$dir/curl.log"
+}
+
+quickwit_last_search_diagnostic_retains_bounded_failure_outcome() {
+  local dir="$TEST_TMP/quickwit-diagnostic"
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/long-error.json" << 'PY'
+import sys
+
+with open(sys.argv[1], "w") as handle:
+    handle.write('{"error":"' + "x" * 20000 + 'UNBOUNDED-END"}')
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_HTTP=500 FAKE_QW_BODY_FILE="$dir/long-error.json" \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    grep -qx 'curl_exit=0' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    grep -qx 'http_status=500' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-response.json")" -le 16384 ] || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-error.txt")" -le 4096 ] || exit 1
+    quickwit_last_search_diagnostic > "$dir/http-diagnostic.out" 2>&1 || exit 1
+    # A later transport failure replaces both the status and prior error body.
+    if FAKE_QW_EXIT=28 FAKE_QW_HTTP=000 FAKE_QW_BODY='' \
+      FAKE_QW_STDERR='operation timed out' \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    grep -qx 'curl_exit=28' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    grep -qx 'http_status=000' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    quickwit_last_search_diagnostic > "$dir/transport-diagnostic.out" 2>&1 || exit 1
+    exit 0
+  ) || return 1
+  grep -q 'http_status=500' "$dir/http-diagnostic.out" || return 1
+  grep -q 'curl_exit=0' "$dir/http-diagnostic.out" || return 1
+  grep -q 'xxxx' "$dir/http-diagnostic.out" || return 1
+  if grep -q 'UNBOUNDED-END' "$dir/http-diagnostic.out"; then return 1; fi
+  if grep -q 'current-run-marker' "$dir/http-diagnostic.out"; then return 1; fi
+  grep -q 'curl_exit=28' "$dir/transport-diagnostic.out" || return 1
+  grep -q 'http_status=000' "$dir/transport-diagnostic.out" || return 1
+  grep -q 'operation timed out' "$dir/transport-diagnostic.out" || return 1
+  if grep -q 'xxxx' "$dir/transport-diagnostic.out"; then return 1; fi
+  [ "$(wc -c < "$dir/http-diagnostic.out")" -le 4400 ]
 }
 
 app_ready_web_pod_name_selects_only_ready_pods() {
@@ -3103,22 +3189,64 @@ EOF
   grep -q '"num_hits": 1' "$root/e2e/logs-quickwit-search.json"
 }
 
-check "quickwit_index_has_hits accepts only a positive hit count" \
-  quickwit_index_has_hits_accepts_only_positive_num_hits
+check "quickwit_index_has_hits URL-encodes its query and requires positive hits" \
+  quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits
+check "quickwit_last_search_diagnostic retains only the bounded last failure" \
+  quickwit_last_search_diagnostic_retains_bounded_failure_outcome
 check "app_ready_web_pod_name skips unready and deleting Pods" \
   app_ready_web_pod_name_selects_only_ready_pods
 check "scenario_logs streams pod logs and queries the Quickwit searcher" \
   scenario_logs_queries_searcher
 
-scenario_fluentbit_logs_queries_platform_index() {
-  local root="$TEST_TMP/scenario-fluentbit-logs"
+make_fluentbit_scenario_sandbox() {
+  local root=$1
   make_cli_scenario_sandbox "$root"
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+expected_pod="drycc-fluentbit-marker-$EXPECTED_MARKER"
+case "$3" in
+  run)
+    [ "$1" = -n ] && [ "$2" = drycc ] || exit 64
+    [ "$4" = "$expected_pod" ] || exit 64
+    [ "$5" = --image=docker.io/library/busybox:1.37 ] || exit 64
+    [ "$6" = --restart=Never ] || exit 64
+    [ "$7" = --image-pull-policy=IfNotPresent ] || exit 64
+    [ "$8" = --command ] && [ "$9" = -- ] || exit 64
+    [ "${10}" = sh ] && [ "${11}" = -c ] || exit 64
+    [ "${12}" = "printf '%s\\n' '$EXPECTED_MARKER'" ] || exit 64
+    [ "$#" -eq 12 ] || exit 64
+    printf 'kubectl_run %s\n' "$4" >> "$CALL_LOG"
+    ;;
+  delete)
+    [ "$1" = -n ] && [ "$2" = drycc ] || exit 64
+    [ "$4" = pod ] && [ "$5" = "$expected_pod" ] || exit 64
+    [ "$6" = --ignore-not-found ] || exit 64
+    [ "$7" = --wait=true ] && [ "$8" = --timeout=180s ] || exit 64
+    [ "$#" -eq 8 ] || exit 64
+    printf 'kubectl_delete %s\n' "$5" >> "$CALL_LOG"
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/kubectl"
+}
+
+scenario_fluentbit_logs_queries_current_marker() {
+  local root="$TEST_TMP/scenario-fluentbit-logs"
+  local marker=00112233-4455-6677-8899-aabbccddeeff
+  make_fluentbit_scenario_sandbox "$root"
   (
     export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
     export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
-    export CALL_LOG="$root/calls"
+    export CALL_LOG="$root/calls" EXPECTED_MARKER="$marker"
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
+    python3() {
+      case "$*" in
+        *uuid.uuid4*) printf '%s\n' "$EXPECTED_MARKER" ;;
+        *) command python3 "$@" ;;
+      esac
+    }
     log() { :; }
     record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
     start_port_forward() { record "http_forward $*"; }
@@ -3127,21 +3255,117 @@ scenario_fluentbit_logs_queries_platform_index() {
     quickwit_index_has_hits() { record "quickwit_poll $*"; }
     curl() {
       record "curl $*"
-      printf '{"num_hits": 3, "hits": [{"log": "controller stdout"}]}\n'
+      printf '{"num_hits": 1, "hits": [{"log": "%s"}]}\n' "$EXPECTED_MARKER"
     }
     scenario_fluentbit_logs || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    "kubectl_run drycc-fluentbit-marker-$marker" \
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
-    'wait_for 600 quickwit_index_has_hits logs-drycc' \
-    'quickwit_poll logs-drycc' \
-    'curl -fsS --max-time 10 --get --data-urlencode query=* --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-drycc/search' \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $marker" \
+    "quickwit_poll logs-drycc $marker" \
+    "curl -fsS --max-time 10 --get --data-urlencode query=$marker --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-drycc/search" \
+    "kubectl_delete drycc-fluentbit-marker-$marker" \
     stop_forward)" ] || return 1
-  grep -q '"num_hits": 3' "$root/e2e/fluentbit-logs-search.json"
+  grep -q '"num_hits": 1' "$root/e2e/fluentbit-logs-search.json" || return 1
+  grep -q "$marker" "$root/e2e/fluentbit-logs-search.json"
 }
 
-check "scenario_fluentbit_logs proves FluentBit delivery into Quickwit" \
-  scenario_fluentbit_logs_queries_platform_index
+scenario_fluentbit_logs_reports_last_search_before_timeout() {
+  local root="$TEST_TMP/scenario-fluentbit-timeout"
+  local marker=ffeeddcc-bbaa-9988-7766-554433221100
+  make_fluentbit_scenario_sandbox "$root"
+  local status=0
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" EXPECTED_MARKER="$marker"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    python3() { printf '%s\n' "$EXPECTED_MARKER"; }
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    start_port_forward() { record "http_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { record "wait_for $*"; return 1; }
+    quickwit_last_search_diagnostic() { record quickwit_last_search_diagnostic; }
+    fail() { record "fail $*"; exit 1; }
+    scenario_fluentbit_logs
+  ) || status=$?
+  [ "$status" -ne 0 ] || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    "kubectl_run drycc-fluentbit-marker-$marker" \
+    'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $marker" \
+    quickwit_last_search_diagnostic \
+    "fail Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s")" ]
+}
+
+dump_diagnostics_collects_bounded_log_delivery_evidence() {
+  local dir="$TEST_TMP/dump-log-diagnostics"
+  mkdir -p "$dir/e2e"
+  : > "$dir/kubeconfig"
+  cat > "$dir/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+case "$*" in
+  '-n drycc logs -l app=drycc-fluentbit --tail=100 --prefix=true')
+    printf 'fluentbit current line\n'
+    ;;
+  '-n drycc logs -l app=drycc-fluentbit --previous --tail=100 --prefix=true')
+    printf 'previous container is not found\n' >&2
+    exit 1
+    ;;
+  '-n drycc get pods -l app=drycc-fluentbit -o json')
+    cat << 'JSON'
+{"items":[{"metadata":{"name":"drycc-fluentbit-node","namespace":"drycc"},"spec":{"containers":[{"name":"drycc-fluentbit","env":[{"name":"SECRET","value":"credential-must-not-be-printed"}]}]},"status":{"containerStatuses":[{"name":"drycc-fluentbit","ready":false,"restartCount":3,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"OOMKilled","exitCode":137}}}]}}]}
+JSON
+    ;;
+  '-n drycc logs -l app=drycc-quickwit-indexer --tail=100 --prefix=true')
+    printf 'quickwit indexer line\n'
+    ;;
+  '-n drycc logs -l app=drycc-quickwit-searcher --tail=100 --prefix=true')
+    printf 'quickwit searcher line\n'
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$dir/kubectl" "$dir/helm"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e" KUBECTL_LOG="$dir/kubectl.log"
+    export CLUSTER=drycc-platform-e2e-test KUBECONFIG="$dir/kubeconfig"
+    dump_diagnostics > "$dir/ci.out" 2>&1
+  ) || return 1
+  local artifacts="$dir/e2e/diagnostics"
+  grep -q 'logs -l app=drycc-fluentbit --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-fluentbit --previous --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'get pods -l app=drycc-fluentbit -o json' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-quickwit-indexer --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-quickwit-searcher --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'fluentbit current line' "$artifacts/fluentbit-current.log" || return 1
+  grep -q 'previous container is not found' "$artifacts/fluentbit-previous.log" || return 1
+  grep -q 'OOMKilled' "$artifacts/fluentbit-pods.json" || return 1
+  grep -q 'quickwit indexer line' "$artifacts/quickwit-indexer.log" || return 1
+  grep -q 'quickwit searcher line' "$artifacts/quickwit-searcher.log" || return 1
+  grep -q 'fluentbit current line' "$dir/ci.out" || return 1
+  grep -q 'OOMKilled' "$dir/ci.out" || return 1
+  grep -q 'quickwit indexer line' "$dir/ci.out" || return 1
+  grep -q 'quickwit searcher line' "$dir/ci.out" || return 1
+  if grep -q 'credential-must-not-be-printed' "$dir/ci.out" "$artifacts/fluentbit-pods.json"; then
+    return 1
+  fi
+}
+
+check "scenario_fluentbit_logs requires a UUID from a real BusyBox Pod log" \
+  scenario_fluentbit_logs_queries_current_marker
+check "scenario_fluentbit_logs prints the last Quickwit outcome before timeout" \
+  scenario_fluentbit_logs_reports_last_search_before_timeout
+check "dump_diagnostics collects bounded FluentBit and Quickwit failure evidence" \
+  dump_diagnostics_collects_bounded_log_delivery_evidence
 
 # ------------------------------------------------------ scale, RWX, and destroy
 

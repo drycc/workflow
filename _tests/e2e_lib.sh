@@ -1848,26 +1848,91 @@ PY
   log "Deployment/$app-web is Ready with image $deployment_image"
 }
 
-# quickwit_index_has_hits <index>: silent bounded-wait predicate for the log
-# data plane. Queries the Quickwit searcher directly on its forwarded port:
-# the Controller's /v2/quickwit proxy enforces the controller:logs OAuth scope
-# through Passport introspection, which the locally seeded E2E token cannot
-# satisfy. A missing index (HTTP 404 before the first ingest) or an empty
-# result keeps polling instead of passing or aborting.
+# quickwit_index_has_hits <index> [query]: silent bounded-wait predicate for
+# the log data plane. Queries the Quickwit searcher directly on its forwarded
+# port: the Controller's /v2/quickwit proxy enforces the controller:logs OAuth
+# scope through Passport introspection, which the locally seeded E2E token
+# cannot satisfy. A missing index (HTTP 404 before the first ingest), an empty
+# result, and commit lag keep polling instead of passing or aborting. Each
+# attempt replaces the persisted last outcome; response evidence is bounded,
+# and the helper does not add request data to the diagnostic files.
 quickwit_index_has_hits() {
-  local index=$1
-  curl -fsS --max-time 10 --get \
-    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
-    "http://127.0.0.1:17280/api/v1/$index/search" 2> /dev/null | python3 -c '
+  local index=$1 query=${2:-'*'}
+  local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"
+  local response="$E2E_TMP/quickwit-last-search-response.json"
+  local error="$E2E_TMP/quickwit-last-search-error.txt"
+  local raw_response="$response.next" raw_error="$error.next"
+  local http_status curl_exit=0 parse_status=0
+  rm -f "$raw_response" "$raw_error"
+  http_status=$(curl -sS --max-time 10 --get \
+    --data-urlencode "query=$query" --data-urlencode 'max_hits=1' \
+    -o "$raw_response" -w '%{http_code}' \
+    "http://127.0.0.1:17280/api/v1/$index/search" 2> "$raw_error") \
+    || curl_exit=$?
+  [ -n "$http_status" ] || http_status=000
+  printf 'curl_exit=%s\nhttp_status=%s\n' "$curl_exit" "$http_status" > "$outcome"
+  if [ -f "$raw_response" ]; then
+    head -c 16384 "$raw_response" > "$response"
+  else
+    : > "$response"
+  fi
+  if [ -f "$raw_error" ]; then
+    head -c 4096 "$raw_error" > "$error"
+  else
+    : > "$error"
+  fi
+  if [ "$curl_exit" -ne 0 ]; then
+    rm -f "$raw_response" "$raw_error"
+    return 1
+  fi
+  case "$http_status" in
+    2??) ;;
+    *)
+      if [ -f "$raw_response" ]; then
+        head -c 4096 "$raw_response" > "$error"
+      fi
+      rm -f "$raw_response" "$raw_error"
+      return 1
+      ;;
+  esac
+  python3 - "$raw_response" > /dev/null 2>&1 << 'PY' || parse_status=$?
 import json
 import sys
 
 try:
-    data = json.load(sys.stdin)
-except ValueError:
+    with open(sys.argv[1]) as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
     sys.exit(1)
 sys.exit(0 if data.get("num_hits", 0) > 0 else 1)
-'
+PY
+  if [ "$parse_status" -ne 0 ]; then
+    if [ ! -s "$raw_error" ] && [ -f "$raw_response" ]; then
+      head -c 4096 "$raw_response" > "$error"
+    fi
+    rm -f "$raw_response" "$raw_error"
+    return 1
+  fi
+  rm -f "$raw_response" "$raw_error"
+}
+
+# quickwit_last_search_diagnostic: print only the last transport/HTTP outcome
+# and its already-bounded error evidence. The helper does not add the search
+# query, request headers, or a successful log payload to that output.
+quickwit_last_search_diagnostic() {
+  local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"
+  local error="$E2E_TMP/quickwit-last-search-error.txt"
+  if [ ! -f "$outcome" ]; then
+    printf 'Quickwit last search outcome is unavailable.\n' >&2
+    return 0
+  fi
+  printf '===== Quickwit last search outcome =====\n' >&2
+  cat "$outcome" >&2
+  if [ -s "$error" ]; then
+    printf '===== Quickwit last search error (bounded) =====\n' >&2
+    head -c 4096 "$error" >&2
+    printf '\n' >&2
+  fi
 }
 
 # app_ready_web_pod_name <app>: print one Ready web Pod name for log streaming.
@@ -2058,6 +2123,46 @@ dump_diagnostics() {
       kubectl -n "$PLATFORM_NAMESPACE" logs "deployment/drycc-$component" --tail=80 \
         > "$dir/$component.log" 2>&1
     done
+    # Collector failures need both sides of a restart. Absent previous logs are
+    # evidence, not a diagnostic failure; every command remains best effort.
+    kubectl -n "$PLATFORM_NAMESPACE" logs -l app=drycc-fluentbit \
+      --tail=100 --prefix=true > "$dir/fluentbit-current.log" 2>&1
+    kubectl -n "$PLATFORM_NAMESPACE" logs -l app=drycc-fluentbit \
+      --previous --tail=100 --prefix=true > "$dir/fluentbit-previous.log" 2>&1
+    # Retain only termination-relevant Pod JSON, never container environment
+    # values or other Pod spec data that can carry credentials.
+    kubectl -n "$PLATFORM_NAMESPACE" get pods -l app=drycc-fluentbit -o json \
+      2> "$dir/fluentbit-pods-error.txt" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+items = []
+for pod in data.get("items", []):
+    statuses = []
+    for field in ("initContainerStatuses", "containerStatuses"):
+        for status in pod.get("status", {}).get(field, []):
+            statuses.append({
+                key: status[key]
+                for key in ("name", "ready", "restartCount", "state", "lastState")
+                if key in status
+            })
+    metadata = pod.get("metadata", {})
+    items.append({
+        "metadata": {"name": metadata.get("name"), "namespace": metadata.get("namespace")},
+        "containerStatuses": statuses,
+    })
+json.dump({"items": items}, sys.stdout, indent=2)
+sys.stdout.write("\n")
+' > "$dir/fluentbit-pods.json" 2>&1
+    local quickwit_role
+    for quickwit_role in indexer searcher; do
+      kubectl -n "$PLATFORM_NAMESPACE" logs -l "app=drycc-quickwit-$quickwit_role" \
+        --tail=100 --prefix=true > "$dir/quickwit-$quickwit_role.log" 2>&1
+    done
     if command -v helm > /dev/null 2>&1; then
       helm list -A > "$dir/helm-releases.txt" 2>&1
       helm status drycc -n "$PLATFORM_NAMESPACE" > "$dir/helm-status.txt" 2>&1
@@ -2066,6 +2171,11 @@ dump_diagnostics() {
     tail -n 20 "$dir/platform-resources.txt" >&2
     tail -n 20 "$dir/platform-workloads.txt" >&2
     tail -n 20 "$dir/events.txt" >&2
+    tail -n 40 "$dir/fluentbit-current.log" >&2
+    tail -n 40 "$dir/fluentbit-previous.log" >&2
+    tail -n 60 "$dir/fluentbit-pods.json" >&2
+    tail -n 40 "$dir/quickwit-indexer.log" >&2
+    tail -n 40 "$dir/quickwit-searcher.log" >&2
   fi
 }
 

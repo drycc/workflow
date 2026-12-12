@@ -150,10 +150,15 @@ The extended scenarios then run in this order:
    with the runtime values generated from `values-extended.yaml`. In addition to
    the core readiness checks, it requires Grafana, FluentBit, and the
    VictoriaMetrics agent/insert/select/storage workloads to be Ready.
-2. `fluentbit-logs` polls the Quickwit `logs-drycc` index through the forwarded
-   searcher until FluentBit-delivered platform container logs are searchable,
-   absorbing flush and commit lag with a bounded wait. The platform index is
-   used because the sample busybox httpd does not guarantee access logs.
+2. `fluentbit-logs` creates a short-lived BusyBox Pod in `drycc` using the
+   preloaded `docker.io/library/busybox:1.37` image. The Pod prints a UUID to
+   stdout, and the scenario polls Quickwit `logs-drycc` through the forwarded
+   searcher for that exact marker, absorbing FluentBit flush and commit lag
+   with a bounded wait. An arbitrary or stale platform log cannot pass. The
+   marker search response is saved as `fluentbit-logs-search.json` before the
+   marker Pod is deleted on success; a timeout prints the last bounded
+   transport/HTTP outcome and error response. The helper does not add the query
+   or request data to that diagnostic.
 3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.
@@ -191,7 +196,7 @@ failover.
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
 | `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |
 | `CSI_S3_REPO_URL` | csi-s3 Helm repository (default `https://yandex-cloud.github.io/k8s-csi-s3/charts`). |
-| `BUSYBOX_IMAGE` | Preloaded DNS and GeeseFS mount-probe image (default `docker.io/library/busybox:1.37`). |
+| `BUSYBOX_IMAGE` | Preloaded DNS, GeeseFS mount-probe, and FluentBit marker-Pod image (default `docker.io/library/busybox:1.37`). |
 | `EG_CHARTS_URL` | Envoy Gateway OCI chart registry (default `oci://docker.io/envoyproxy`). |
 | `ENVOY_GATEWAY_VERSION` | Envoy Gateway release (default `v1.10.0`). |
 | `EG_CONTROLLER_IMAGE` / `EG_ENVOY_IMAGE` | Preloaded EG control-plane and Envoy data-plane images. |
@@ -229,6 +234,15 @@ On failure the harness writes diagnostics to the run's temporary directory
 - `diagnostics/platform-resources.txt`, `platform-workloads.txt`,
   `platform-pods.yaml`, `helm-releases.txt`, `helm-status.txt`
 - `diagnostics/<component>.log` for the Controller, Passport, and Builder
+- `diagnostics/fluentbit-current.log`, `fluentbit-previous.log`, and
+  `fluentbit-pods.json` (termination state only; container environment values
+  are excluded). A missing previous container is recorded without aborting
+  diagnostic collection.
+- `diagnostics/quickwit-indexer.log` and `quickwit-searcher.log`
+- `quickwit-last-search-outcome.txt`, `quickwit-last-search-response.json`, and
+  `quickwit-last-search-error.txt` in the run directory. Response and error
+  files are bounded to 16 KiB and 4 KiB; CI prints only the curl/HTTP outcome
+  and bounded error, and the helper never adds the query or request data.
 
 The directory is printed on failure. Set `E2E_KEEP=1` to keep the cluster and
 the run directory for inspection; without it, cleanup deletes only the run's

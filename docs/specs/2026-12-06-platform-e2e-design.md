@@ -56,10 +56,10 @@ removed; this suite replaces it inside the repository that owns integration.
   whose rolling update serves a new HTTP marker, the log data plane (CLI
   websocket streaming plus Controller event logs searchable in Quickwit),
   scale, destroy.
-- Extended proves: the full umbrella (observability components),
-  FluentBit-collected container logs searchable in Quickwit, a repeated
-  upgrade, TLS certificate/listener programming through cert-manager, and API
-  validation plus a failing-build path.
+- Extended proves: the full umbrella (observability components), a unique
+  current-run container stdout marker delivered by FluentBit and searchable in
+  Quickwit, a repeated upgrade, TLS certificate/listener programming through
+  cert-manager, and API validation plus a failing-build path.
 - Every assertion crosses a real boundary; the suite is self-contained in the
   Workflow repository and does not use `install.sh` (which targets k3s on
   real nodes).
@@ -348,11 +348,18 @@ does not expose (for example the app's HTTP response).
    - Assert the added FluentBit/Grafana/VictoriaMetrics workloads and all core
      components are Ready; record the resolved chart versions.
 10. `fluentbit-logs`
-    - Poll the Quickwit `logs-drycc` index through the forwarded searcher until
-      FluentBit-delivered platform container logs are searchable; the bounded
-      wait absorbs FluentBit flush intervals and Quickwit commit lag. The
-      platform index is used because the sample busybox httpd does not
-      guarantee application access logs.
+    - Generate a UUID and create `drycc-fluentbit-marker-<uuid>` in `drycc`
+      with the preloaded `docker.io/library/busybox:1.37` image,
+      `imagePullPolicy=IfNotPresent`, and `restart=Never`. Its command prints
+      the UUID once to stdout, producing a real container log for FluentBit.
+    - Poll Quickwit `logs-drycc` through the forwarded searcher with that exact
+      marker; the bounded wait absorbs FluentBit flush intervals and Quickwit
+      commit lag. Arbitrary or stale platform log hits do not pass. Save the
+      matching marker search response as `fluentbit-logs-search.json` before
+      deleting the marker Pod on success.
+    - On timeout, print only the last curl exit, HTTP status, and bounded error
+      response. Missing indexes, empty results, and commit lag remain retryable
+      throughout the wait.
 11. `upgrade`
    - Run the documented upgrade path again (`helm upgrade` with the same chart
      and runtime values) and assert components stay Ready.
@@ -378,8 +385,12 @@ does not expose (for example the app's HTTP response).
 
 - Assert real CLI output, real Kubernetes objects, real HTTP, and real chart
   releases; never internal component state.
+- Log-delivery assertions require the current run's unique marker from real
+  container stdout. An existing index or unrelated positive hit is not enough.
 - Bounded waits; no fixed sleeps. The umbrella `--wait` has a long timeout.
-- Never print tokens, passwords, or keys.
+- Never print tokens, passwords, keys, request bodies, or authorization data.
+  Quickwit failure output is limited to the last curl/HTTP outcome and a
+  bounded error response.
 
 ### 8.6 Diagnostics and cleanup
 
@@ -387,6 +398,11 @@ does not expose (for example the app's HTTP response).
 - On failure, dump `helm status`, all Pods/Events, the app namespace, the
   Controller/Builder/Passport logs, the Gateway/route status, and the CLI
   config (redacted).
+- Also collect bounded FluentBit current and `--previous` logs, Quickwit
+  indexer/searcher logs, and FluentBit Pod JSON reduced to container
+  current/last termination state. Print key tails to CI. Missing previous logs
+  are best-effort evidence and must not mask the original failure; container
+  environment values are excluded.
 - Cleanup deletes only the run's kind cluster and temp directory.
 
 ### 8.7 CI and local entry points
