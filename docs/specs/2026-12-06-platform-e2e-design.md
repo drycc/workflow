@@ -123,6 +123,15 @@ removed; this suite replaces it inside the repository that owns integration.
   `base_runtime_spec` in the CRI table of `/etc/containerd/config.toml`, restarts
   containerd, and waits for node Ready. It does not edit host configuration, add
   capabilities, or hardcode a node image tag.
+- On both create and reuse, the harness reads and logs the kind node's
+  `/proc/sys/fs/inotify/max_user_instances`. Below 1024, it writes
+  `/etc/sysctl.d/99-drycc-inotify.conf` inside the node with
+  `fs.inotify.max_user_instances = 1024` and applies the value with `sysctl -w`.
+  At or above 1024, it makes no change. The formal file and effective value are
+  persistent production configuration for FluentBit's `Inotify_Watcher: true`;
+  repeated setup is idempotent, and cleanup does not restore an original value
+  or remove the file. The host's own `/etc/sysctl.d` is never modified and no
+  capabilities are added.
 - The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
   for both the Controller and the Builder. On kind that name has no DNS, so
   the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to

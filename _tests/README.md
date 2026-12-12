@@ -84,6 +84,17 @@ restarts containerd, and waits for the node to become Ready. This does not edit
 host container or containerd configuration, add capabilities, or pin a node
 image tag.
 
+On both creation and reuse, the harness reads and logs the kind node's
+`/proc/sys/fs/inotify/max_user_instances`. A value below 1024 is raised as
+persistent production configuration: the harness writes
+`/etc/sysctl.d/99-drycc-inotify.conf` inside the node with
+`fs.inotify.max_user_instances = 1024` and applies it with `sysctl -w`. A value
+of at least 1024 is logged and left unchanged. Repeated setup is idempotent;
+normal cleanup never restores an original value or removes the formal file, so
+a reused node retains the configuration. This supports the production
+FluentBit `Inotify_Watcher: true` setting without changing the host's own
+`/etc/sysctl.d` or adding capabilities.
+
 The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios
 also need nested-privileged-container support for the Builder/Imagebuilder pods.

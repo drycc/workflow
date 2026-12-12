@@ -21,8 +21,10 @@
 #     on both paths, and writes the kind config with the 127.0.0.1:5555
 #     containerd registry mirror (plain HTTP for the in-cluster registry
 #     proxy's node hostPort), NoNewKeyring for rootless podman, a run-scoped
-#     PID limit, and an idempotent CRI base spec with soft/hard nofile=65536
-#     installed from the resolved node image on both create and reuse paths.
+#     PID limit, an idempotent CRI base spec with soft/hard nofile=65536
+#     installed from the resolved node image on both create and reuse paths,
+#     and a persistent inotify-instance production configuration that is
+#     applied only below 1024 and is never restored or removed by cleanup.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -335,9 +337,10 @@ check "cleanup removes a harness kubeconfig under \$E2E_TMP" \
 make_setup_sandbox() {
   local dir=$1 kind_log=$2 kubectl_log=$3 podman_log=$4
   mkdir -p "$dir/node"
+  printf '%s\n' "${FAKE_INOTIFY_INSTANCES:-128}" > "$dir/node/inotify-max-user-instances"
   : > "$kind_log"; : > "$kubectl_log"; : > "$podman_log"
   local tool
-  for tool in awk bash cat curl env grep head mkdir nproc python3 tail; do
+  for tool in awk bash cat curl env grep head mkdir nproc python3 rm tail; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
   cat > "$dir/node/config.toml" << 'EOF'
@@ -445,6 +448,21 @@ fi
 if [ "\$1" = "exec" ]; then
   if [ "\$3" = "cat" ] && [ "\$4" = "/etc/containerd/config.toml" ]; then
     cat "$dir/node/config.toml"
+  elif [ "\$3" = "cat" ] \
+    && [ "\$4" = "/proc/sys/fs/inotify/max_user_instances" ]; then
+    cat "$dir/node/inotify-max-user-instances"
+  elif [ "\$3" = "sh" ] && [ "\$4" = "-c" ]; then
+    case "\$5" in
+      *'/etc/sysctl.d/99-drycc-inotify.conf'*)
+        printf 'fs.inotify.max_user_instances = 1024\n' \
+          > "$dir/node/99-drycc-inotify.conf"
+        ;;
+      *) exit 1 ;;
+    esac
+  elif [ "\$3" = "sysctl" ] && [ "\$4" = "-w" ]; then
+    [ "\$5" = "fs.inotify.max_user_instances=1024" ] || exit 1
+    printf '1024\n' > "$dir/node/inotify-max-user-instances"
+    printf 'fs.inotify.max_user_instances=1024\n' >> "$dir/node/sysctl-writes"
   elif [ "\$3" = "systemctl" ] && [ "\$4" = "restart" ] \
     && [ "\$5" = "containerd" ]; then
     printf 'restart\n' >> "$dir/node/restarts"
@@ -675,6 +693,143 @@ setup_kind_reuse_waits_ready() {
   grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
 }
 
+assert_kind_inotify_production_config() {
+  local dir=$1
+  local expected="$dir/expected-inotify.conf"
+  printf 'fs.inotify.max_user_instances = 1024\n' > "$expected"
+  cmp -s "$expected" "$dir/node/99-drycc-inotify.conf" || return 1
+  [ "$(cat "$dir/node/inotify-max-user-instances")" = "1024" ]
+}
+
+# A missing write or sysctl apply on a fresh low-limit node fails this test.
+setup_kind_raises_low_inotify_instances() {
+  local dir="$TEST_TMP/setup-inotify-low"
+  local cluster=drycc-platform-e2e-inotify-low
+  local kind_log="$TEST_TMP/setup-inotify-low-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-low-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-low-podman.log"
+  local out status
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  out=$(
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  assert_kind_inotify_production_config "$dir" || return 1
+  printf '%s\n' "$out" \
+    | grep -q '/proc/sys/fs/inotify/max_user_instances=128' || return 1
+  grep -qx "podman exec $cluster-control-plane cat /proc/sys/fs/inotify/max_user_instances" \
+    "$podman_log" || return 1
+  grep -qx "podman exec $cluster-control-plane sysctl -w fs.inotify.max_user_instances=1024" \
+    "$podman_log"
+}
+
+# Writing at or above the required boundary, rather than leaving it unchanged,
+# fails this test.
+setup_kind_leaves_sufficient_inotify_instances_unchanged() {
+  local dir="$TEST_TMP/setup-inotify-sufficient"
+  local cluster=drycc-platform-e2e-inotify-sufficient
+  local kind_log="$TEST_TMP/setup-inotify-sufficient-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-sufficient-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-sufficient-podman.log"
+  local out status
+  FAKE_INOTIFY_INSTANCES=1024 \
+    make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  out=$(
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ ! -e "$dir/node/99-drycc-inotify.conf" ] || return 1
+  [ ! -e "$dir/node/sysctl-writes" ] || return 1
+  [ "$(cat "$dir/node/inotify-max-user-instances")" = "1024" ] || return 1
+  printf '%s\n' "$out" \
+    | grep -q '/proc/sys/fs/inotify/max_user_instances=1024' || return 1
+  grep -qx "podman exec $cluster-control-plane cat /proc/sys/fs/inotify/max_user_instances" \
+    "$podman_log"
+}
+
+# Skipping reused nodes, or changing the formal file on repeated setup, fails
+# this test. The second low value models a reused node whose kernel value reset.
+setup_kind_inotify_configuration_is_idempotent_on_reuse() {
+  local dir="$TEST_TMP/setup-inotify-reuse"
+  local cluster=drycc-platform-e2e-inotify-reuse
+  local kind_log="$TEST_TMP/setup-inotify-reuse-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-reuse-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-reuse-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind
+  ) > "$dir/fresh.log" 2>&1 || return 1
+  [ -f "$dir/node/99-drycc-inotify.conf" ] || return 1
+  cp "$dir/node/99-drycc-inotify.conf" "$dir/inotify.after-first"
+  printf '128\n' > "$dir/node/inotify-max-user-instances"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=$cluster
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=1
+    setup_kind
+  ) > "$dir/reuse.log" 2>&1 || return 1
+  cmp -s "$dir/inotify.after-first" "$dir/node/99-drycc-inotify.conf" || return 1
+  assert_kind_inotify_production_config "$dir" || return 1
+  [ "$(wc -l < "$dir/node/sysctl-writes")" -eq 2 ] || return 1
+  grep -q '/proc/sys/fs/inotify/max_user_instances=128' "$dir/fresh.log" || return 1
+  grep -q '/proc/sys/fs/inotify/max_user_instances=128' "$dir/reuse.log"
+}
+
+# Any cleanup-time restore, delete, or other node command fails this test.
+cleanup_preserves_kind_inotify_production_config() {
+  local dir="$TEST_TMP/cleanup-inotify-production"
+  local cluster=drycc-platform-e2e-inotify-cleanup
+  local kind_log="$TEST_TMP/cleanup-inotify-kind.log"
+  local kubectl_log="$TEST_TMP/cleanup-inotify-kubectl.log"
+  local podman_log="$TEST_TMP/cleanup-inotify-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    setup_kind
+  ) > "$dir/setup.log" 2>&1 || return 1
+  cp "$podman_log" "$dir/podman.before-cleanup"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  ) || return 1
+  cmp -s "$dir/podman.before-cleanup" "$podman_log" || return 1
+  assert_kind_inotify_production_config "$dir"
+}
+
 # The host kind is authoritative: the CI e2e agent runs kind v0.33.0, and it
 # must be accepted as-is and recorded, never pinned.
 setup_kind_accepts_host_kind_version() {
@@ -845,6 +1000,14 @@ check "setup_kind installs an idempotent CRI nofile base spec" \
   setup_kind_config_writes_registry_mirror
 check "setup_kind reuse installs the CRI base spec and waits Ready" \
   setup_kind_reuse_waits_ready
+check "setup_kind raises and logs low inotify instances on a fresh node" \
+  setup_kind_raises_low_inotify_instances
+check "setup_kind leaves sufficient inotify instances unchanged" \
+  setup_kind_leaves_sufficient_inotify_instances_unchanged
+check "setup_kind inotify configuration is idempotent on reuse" \
+  setup_kind_inotify_configuration_is_idempotent_on_reuse
+check "cleanup preserves the kind inotify production configuration" \
+  cleanup_preserves_kind_inotify_production_config
 check "setup_kind accepts a host kind version and records it" \
   setup_kind_accepts_host_kind_version
 check "setup_kind accepts helm v3 and records it" setup_kind_accepts_helm_v3

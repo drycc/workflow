@@ -2040,6 +2040,25 @@ ensure_node_registry_dns() {
     || fail "could not pin $host in the node /etc/hosts"
 }
 
+# configure_kind_inotify_instances records the node's inotify-instance limit
+# and persistently raises values below 1024. The formal sysctl file and its
+# effective value are production configuration and survive normal cleanup.
+configure_kind_inotify_instances() {
+  local node="$CLUSTER-control-plane" current
+  current=$(podman exec "$node" cat /proc/sys/fs/inotify/max_user_instances) \
+    || fail "could not read the kind node inotify instance limit"
+  log "kind node /proc/sys/fs/inotify/max_user_instances=$current"
+  if [ "$current" -ge 1024 ]; then
+    log "kind node inotify instance limit is sufficient; no change required"
+    return 0
+  fi
+  podman exec "$node" sh -c \
+    "mkdir -p /etc/sysctl.d && printf '%s\n' 'fs.inotify.max_user_instances = 1024' > /etc/sysctl.d/99-drycc-inotify.conf" \
+    || fail "could not write the kind node inotify sysctl configuration"
+  podman exec "$node" sysctl -w fs.inotify.max_user_instances=1024 \
+    || fail "could not apply the kind node inotify instance limit"
+}
+
 # install_kind_cri_base_spec gives nested Kubernetes containers sufficient
 # nofile soft and hard limits on both new and reused kind nodes. The resolved
 # node image supplies its own ctr and default OCI spec, so no node tag or host
@@ -2145,6 +2164,7 @@ setup_kind() {
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
     install_kind_cri_base_spec
+    configure_kind_inotify_instances
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
     ensure_node_registry_dns "$charts_host"
     return
@@ -2185,6 +2205,7 @@ EOF
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
   install_kind_cri_base_spec
+  configure_kind_inotify_instances
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
   ensure_node_registry_dns "$charts_host"
 }
