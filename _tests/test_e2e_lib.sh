@@ -25,8 +25,9 @@
 #     installed from the resolved node image on both create and reuse paths,
 #     and a persistent inotify-instance production configuration that is
 #     applied only below 1024 and is never restored or removed by cleanup.
-#   - kind_load_image refreshes canary/latest/latest-* tags even when they
-#     exist locally; versioned tags and digest references pull only when absent.
+#   - kind_load_image refreshes non-digest canary/latest/latest-* tags even
+#     when they exist locally; versioned tags and every digest reference,
+#     including one with a mutable tag, pull only when absent.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -1038,6 +1039,7 @@ make_eg_sandbox() {
   mkdir -p "$dir"
   : > "$dir/helm.log"; : > "$dir/kubectl.log"
   : > "$dir/podman.log"; : > "$dir/kind.log"
+  : > "$dir/commands.log"
   local tool
   for tool in awk bash cat date grep head mkdir python3 rm sleep tr wc; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
@@ -1071,6 +1073,7 @@ EOF
   cat > "$dir/podman" << EOF
 #!/usr/bin/env bash
 printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+printf 'podman %s\n' "\$*" >> "$dir/commands.log"
 if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
 fi
@@ -1079,6 +1082,7 @@ EOF
   cat > "$dir/kind" << EOF
 #!/usr/bin/env bash
 printf 'kind %s\n' "\$*" >> "$dir/kind.log"
+printf 'kind %s\n' "\$*" >> "$dir/commands.log"
 exit 0
 EOF
   chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
@@ -1088,6 +1092,7 @@ kind_load_image_refreshes_mutable_tag() {
   local tag=$1
   local image="registry.example.test/drycc/builder:$tag"
   local dir="$TEST_TMP/kind-load-$tag"
+  local archive="$E2E_TMP/registry.example.test_drycc_builder_${tag}.tar"
   make_eg_sandbox "$dir"
   # The fake `podman image exists` succeeds: the mutable tag is already local.
   (
@@ -1095,7 +1100,12 @@ kind_load_image_refreshes_mutable_tag() {
     CLUSTER=drycc-platform-e2e-test
     kind_load_image "$image"
   ) > /dev/null 2>&1 || return 1
-  grep -qx "podman pull $image" "$dir/podman.log"
+  cat > "$dir/expected-commands.log" << EOF
+podman pull $image
+podman save --format docker-archive -o $archive $image
+kind load image-archive $archive --name drycc-platform-e2e-test
+EOF
+  diff -u "$dir/expected-commands.log" "$dir/commands.log"
 }
 
 kind_load_image_pulls_other_reference_only_when_absent() {
@@ -1135,6 +1145,15 @@ check "kind_load_image pulls a versioned tag only when absent" \
 check "kind_load_image pulls a digest reference only when absent" \
   kind_load_image_pulls_other_reference_only_when_absent \
   registry.example.test/drycc/builder@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef digest
+check "kind_load_image pulls a canary digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:canary@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef canary-digest
+check "kind_load_image pulls a latest digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:latest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef latest-digest
+check "kind_load_image pulls a latest-* digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:latest-linux-amd64@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef latest-suffix-digest
 
 install_gateway_crds_renders_standard_channel() {
   local dir="$TEST_TMP/eg-crds"

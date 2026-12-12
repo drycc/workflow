@@ -110,9 +110,10 @@ kind_load_retry() {
   return 1
 }
 
-# kind_load_image <image>: refresh mutable :canary, :latest, and :latest-*
-# tags on every run, but pull normal versioned tags and digest-pinned
-# references only when absent. Chart and image versions must agree because a
+# kind_load_image <image>: refresh non-digest mutable :canary, :latest, and
+# :latest-* tags on every run, but pull normal versioned tags and every
+# digest-pinned reference only when absent, regardless of its tag. Chart and
+# image versions must agree because a
 # stale mutable image can lack behavior required by the published chart.
 # Load into this run's kind cluster so pods never depend on in-cluster registry
 # egress. `kind load docker-image` shells out to the docker CLI for the host-side
@@ -122,6 +123,9 @@ kind_load_image() {
   local image=$1
   log "preload image $image into kind cluster $CLUSTER"
   case "$image" in
+    *@sha256:*)
+      podman image exists "$image" || podman pull "$image"
+      ;;
     *:canary|*:latest|*:latest-*)
       podman pull "$image"
       ;;
