@@ -3235,6 +3235,8 @@ scenario_fluentbit_logs_queries_current_marker() {
   local root="$TEST_TMP/scenario-fluentbit-logs"
   local marker=00112233-4455-6677-8899-aabbccddeeff
   make_fluentbit_scenario_sandbox "$root"
+  printf '{"num_hits": 1, "hits": [{"log": "%s"}]}\n' "$marker" \
+    > "$root/validated-response.json"
   (
     export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
     export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
@@ -3252,10 +3254,14 @@ scenario_fluentbit_logs_queries_current_marker() {
     start_port_forward() { record "http_forward $*"; }
     stop_port_forward() { record stop_forward; }
     wait_for() { record "wait_for $*"; shift; "$@"; }
-    quickwit_index_has_hits() { record "quickwit_poll $*"; }
+    quickwit_index_has_hits() {
+      record "quickwit_poll $*"
+      cat "$root/validated-response.json" > "$E2E_TMP/quickwit-last-search-response.json"
+    }
+    # A post-poll search must not happen or replace the validated response.
     curl() {
-      record "curl $*"
-      printf '{"num_hits": 1, "hits": [{"log": "%s"}]}\n' "$EXPECTED_MARKER"
+      record "unexpected_curl $*"
+      printf 'malformed-follow-up-response\n'
     }
     scenario_fluentbit_logs || exit 1
   ) || return 1
@@ -3264,11 +3270,9 @@ scenario_fluentbit_logs_queries_current_marker() {
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
     "wait_for 600 quickwit_index_has_hits logs-drycc $marker" \
     "quickwit_poll logs-drycc $marker" \
-    "curl -fsS --max-time 10 --get --data-urlencode query=$marker --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-drycc/search" \
     "kubectl_delete drycc-fluentbit-marker-$marker" \
     stop_forward)" ] || return 1
-  grep -q '"num_hits": 1' "$root/e2e/fluentbit-logs-search.json" || return 1
-  grep -q "$marker" "$root/e2e/fluentbit-logs-search.json"
+  cmp -s "$root/e2e/fluentbit-logs-search.json" "$root/validated-response.json"
 }
 
 scenario_fluentbit_logs_reports_last_search_before_timeout() {

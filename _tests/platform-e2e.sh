@@ -636,11 +636,9 @@ scenario_fluentbit_logs() {
     quickwit_last_search_diagnostic
     fail "Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s"
   fi
-  curl -fsS --max-time 10 --get \
-    --data-urlencode "query=$marker" --data-urlencode 'max_hits=1' \
-    "http://127.0.0.1:17280/api/v1/logs-drycc/search" \
-    > "$E2E_TMP/fluentbit-logs-search.json" \
-    || fail "could not record the Quickwit search response for marker $marker in logs-drycc"
+  cp "$E2E_TMP/quickwit-last-search-response.json" \
+    "$E2E_TMP/fluentbit-logs-search.json" \
+    || fail "could not save the validated Quickwit search response for marker $marker in logs-drycc"
   kubectl -n "$PLATFORM_NAMESPACE" delete pod "$pod" \
     --ignore-not-found --wait=true --timeout=180s > /dev/null \
     || fail "could not delete the FluentBit marker Pod $pod after its record was indexed"
