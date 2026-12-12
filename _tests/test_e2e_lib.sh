@@ -20,7 +20,8 @@
 #     is inherited, creates or reuses the named cluster, waits for node Ready
 #     on both paths, and writes the kind config with the 127.0.0.1:5555
 #     containerd registry mirror (plain HTTP for the in-cluster registry
-#     proxy's node hostPort) and NoNewKeyring for rootless podman.
+#     proxy's node hostPort), NoNewKeyring for rootless podman, and run-scoped
+#     PID and soft/hard nofile limits inherited by nested platform containers.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -486,13 +487,13 @@ setup_kind_config_writes_registry_mirror() {
   # The patch file is what kind is actually given.
   grep -q '^kind create cluster --name drycc-platform-e2e-mirror --config '"$config"' ' \
     "$TEST_TMP/setup-mirror-kind.log" || return 1
-  # The full stack exceeds Podman's default 2048-PID node limit. kind does not
-  # expose a pids-limit flag, so supply its documented containers.conf override
-  # only for this disposable node's create call, never edit the host config.
+  # The full stack exceeds Podman's default PID and nofile limits. Supply both
+  # overrides only for this disposable node's create call, never edit host config.
   local containers_conf="$E2E_TMP/containers.conf"
   grep -qx "containers_conf=$containers_conf" "$TEST_TMP/setup-mirror-kind.log" || return 1
   grep -qx '^\[containers\]$' "$containers_conf" || return 1
-  grep -qx '^pids_limit = 65536$' "$containers_conf"
+  grep -qx '^pids_limit = 65536$' "$containers_conf" || return 1
+  grep -qx '^default_ulimits = \["nofile=65536:65536"\]$' "$containers_conf"
 }
 
 setup_kind_reuse_waits_ready() {

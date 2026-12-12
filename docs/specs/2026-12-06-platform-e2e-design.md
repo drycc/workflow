@@ -113,11 +113,14 @@ removed; this suite replaces it inside the repository that owns integration.
 - The kind node's containerd is configured to pull `127.0.0.1:5555` over plain
   HTTP: the Controller records app images as `127.0.0.1:5555/<app>:<tag>` and
   the Registry proxy DaemonSet serves pulls on that host port.
-- Podman's default 2048-PID limit is too small for the full platform node. The
-  harness follows kind's rootless guidance with a run-local `containers.conf`
-  (`pids_limit = 65536`) passed through `CONTAINERS_CONF` only to `kind create
-  cluster`; it does not edit host configuration. Reused nodes keep their original
-  limit, so an extended verification of this behavior needs a fresh node.
+- The full platform requires larger PID and nofile limits than Podman's defaults.
+  The harness follows kind's rootless guidance with a run-local `containers.conf`
+  containing `pids_limit = 65536` and
+  `default_ulimits = ["nofile=65536:65536"]`, passed through `CONTAINERS_CONF`
+  only to `kind create cluster`. The run-scoped `default_ulimits` setting supplies
+  both soft and hard nofile limits inherited by nested platform containers; it
+  does not edit host configuration or add capabilities. Reused nodes keep their
+  original limits, so verification of these settings needs a fresh node.
 - The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
   for both the Controller and the Builder. On kind that name has no DNS, so
   the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to

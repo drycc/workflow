@@ -2092,14 +2092,16 @@ containerdConfigPatches:
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
     NoNewKeyring = true
 EOF
-  # Podman defaults each kind node to 2048 PIDs. The complete platform exceeds
-  # that limit and runc then fails with "resource temporarily unavailable".
-  # kind has no pids-limit flag, so use its documented containers.conf mechanism
-  # for this create call only; never modify the user's host-level configuration.
+  # The complete platform requires larger PID and nofile limits than Podman's
+  # defaults. kind has no flags for these limits, so use its documented
+  # containers.conf mechanism for this create call only. default_ulimits supplies
+  # both soft and hard nofile limits inherited by nested platform containers,
+  # without modifying host-level configuration or adding capabilities.
   local containers_conf="$E2E_TMP/containers.conf"
   cat > "$containers_conf" << 'EOF'
 [containers]
 pids_limit = 65536
+default_ulimits = ["nofile=65536:65536"]
 EOF
   CONTAINERS_CONF="$containers_conf" \
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \

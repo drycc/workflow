@@ -24,7 +24,7 @@
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
 - The kind node's containerd treats `127.0.0.1:5555` as HTTP, and the harness adds a CoreDNS rewrite for `drycc-passport.<platformDomain>`.
-- Host kind/helm are authoritative and recorded; helm v3/v4 accepted. Create the Podman kind node with a run-local `containers.conf` (`pids_limit = 65536`) via `CONTAINERS_CONF`, because the default 2048-PID limit caused runc `resource temporarily unavailable` failures with the full umbrella; never edit the host configuration.
+- Host kind/helm are authoritative and recorded; helm v3/v4 accepted. Create the Podman kind node with a run-local `containers.conf` containing `pids_limit = 65536` and `default_ulimits = ["nofile=65536:65536"]` via `CONTAINERS_CONF`. The run-scoped `default_ulimits` setting supplies both soft and hard nofile limits inherited by nested platform containers; never edit host configuration or add capabilities. Use a fresh node to verify these limits because reused nodes retain their original settings.
 - The CLI uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and `DRYCC_WORKSPACE`; the browser login is out of scope.
 - The sample app is container-mode with an in-cluster base image pushed by the harness.
 - Never print tokens, passwords, SSH keys, or registry credentials.

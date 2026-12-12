@@ -72,13 +72,15 @@ keyrings instead of consuming one per container. The harness still checks the
 quota before creating the outer Podman node and warns when it is tight. The
 harness itself never requires root.
 
-Podman also limits each kind node to 2048 PIDs by default. The full umbrella
-exceeded that limit and runc failed with `resource temporarily unavailable`.
+The full platform requires larger PID and nofile limits than Podman's defaults.
 Following kind's rootless guidance, the harness writes a run-local
-`containers.conf` with `pids_limit = 65536` and sets `CONTAINERS_CONF` only for
-`kind create cluster`; it never edits the host's containers configuration. A
-reused node retains its existing limit, so use a fresh run if that node was
-created with the lower default.
+`containers.conf` with `pids_limit = 65536` and
+`default_ulimits = ["nofile=65536:65536"]`, and sets `CONTAINERS_CONF` only for
+`kind create cluster`. The run-scoped `default_ulimits` setting supplies both
+soft and hard nofile limits inherited by nested platform containers. It never
+edits the host's containers configuration or adds capabilities. A reused node
+retains its existing limits, so use a fresh run if that node was created with
+lower defaults.
 
 The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios
