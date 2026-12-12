@@ -2040,6 +2040,85 @@ ensure_node_registry_dns() {
     || fail "could not pin $host in the node /etc/hosts"
 }
 
+# install_kind_cri_base_spec gives nested Kubernetes containers sufficient
+# nofile soft and hard limits on both new and reused kind nodes. The resolved
+# node image supplies its own ctr and default OCI spec, so no node tag or host
+# containerd configuration is assumed.
+install_kind_cri_base_spec() {
+  local node="$CLUSTER-control-plane" node_image
+  local default_spec="$E2E_TMP/cri-base-default.json"
+  local base_spec="$E2E_TMP/cri-base.json"
+  local containerd_config="$E2E_TMP/containerd-config.toml"
+  node_image=$(podman inspect "$node" --format '{{.ImageName}}') \
+    || fail "could not resolve the kind node image"
+  [ -n "$node_image" ] || fail "the kind node image name is empty"
+  podman run --rm --entrypoint ctr "$node_image" -n k8s.io oci spec \
+    > "$default_spec" || fail "could not generate the kind node OCI spec"
+  python3 - "$default_spec" "$base_spec" << 'PY' \
+    || fail "could not set nofile limits in the kind node OCI spec"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    spec = json.load(stream)
+process = spec.setdefault("process", {})
+rlimits = process.setdefault("rlimits", [])
+updated = []
+seen_nofile = False
+for limit in rlimits:
+    if limit.get("type") == "RLIMIT_NOFILE":
+        if seen_nofile:
+            continue
+        seen_nofile = True
+        limit = dict(limit)
+        limit["soft"] = 65536
+        limit["hard"] = 65536
+    updated.append(limit)
+if not seen_nofile:
+    updated.append({"type": "RLIMIT_NOFILE", "soft": 65536, "hard": 65536})
+process["rlimits"] = updated
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(spec, stream, indent=2)
+    stream.write("\n")
+PY
+  podman cp "$base_spec" "$node:/etc/containerd/cri-base.json" \
+    || fail "could not copy the CRI base spec into the kind node"
+  podman exec "$node" cat /etc/containerd/config.toml > "$containerd_config" \
+    || fail "could not read the kind node containerd config"
+  python3 - "$containerd_config" << 'PY' \
+    || fail "could not configure the CRI base spec in the kind node"
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+section = '[plugins."io.containerd.grpc.v1.cri"]'
+headers = [index for index, line in enumerate(lines) if line.strip() == section]
+if len(headers) != 1:
+    raise SystemExit(f"expected exactly one {section} table")
+start = headers[0]
+end = len(lines)
+for index in range(start + 1, len(lines)):
+    if lines[index].lstrip().startswith("["):
+        end = index
+        break
+body = [
+    line for line in lines[start + 1:end]
+    if not re.match(r"^\s*base_runtime_spec\s*=", line)
+]
+lines[start + 1:end] = [
+    '  base_runtime_spec = "/etc/containerd/cri-base.json"\n',
+    *body,
+]
+path.write_text("".join(lines), encoding="utf-8")
+PY
+  podman cp "$containerd_config" "$node:/etc/containerd/config.toml" \
+    || fail "could not copy the containerd config into the kind node"
+  podman exec "$node" systemctl restart containerd \
+    || fail "could not restart containerd in the kind node"
+}
+
 setup_kind() {
   require_cmd podman kind kubectl helm curl python3
   # This harness always runs kind on podman, even on hosts that have the
@@ -2065,6 +2144,7 @@ setup_kind() {
   charts_host=${charts_host%%/*}
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
+    install_kind_cri_base_spec
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
     ensure_node_registry_dns "$charts_host"
     return
@@ -2092,20 +2172,19 @@ containerdConfigPatches:
   [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
     NoNewKeyring = true
 EOF
-  # The complete platform requires larger PID and nofile limits than Podman's
-  # defaults. kind has no flags for these limits, so use its documented
-  # containers.conf mechanism for this create call only. default_ulimits supplies
-  # both soft and hard nofile limits inherited by nested platform containers,
-  # without modifying host-level configuration or adding capabilities.
+  # Podman defaults each kind node to 2048 PIDs. The complete platform exceeds
+  # that limit and runc then fails with "resource temporarily unavailable".
+  # kind has no pids-limit flag, so use its documented containers.conf mechanism
+  # for this create call only; never modify the user's host-level configuration.
   local containers_conf="$E2E_TMP/containers.conf"
   cat > "$containers_conf" << 'EOF'
 [containers]
 pids_limit = 65536
-default_ulimits = ["nofile=65536:65536"]
 EOF
   CONTAINERS_CONF="$containers_conf" \
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
+  install_kind_cri_base_spec
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
   ensure_node_registry_dns "$charts_host"
 }

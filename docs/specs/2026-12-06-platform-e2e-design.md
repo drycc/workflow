@@ -115,12 +115,14 @@ removed; this suite replaces it inside the repository that owns integration.
   the Registry proxy DaemonSet serves pulls on that host port.
 - The full platform requires larger PID and nofile limits than Podman's defaults.
   The harness follows kind's rootless guidance with a run-local `containers.conf`
-  containing `pids_limit = 65536` and
-  `default_ulimits = ["nofile=65536:65536"]`, passed through `CONTAINERS_CONF`
-  only to `kind create cluster`. The run-scoped `default_ulimits` setting supplies
-  both soft and hard nofile limits inherited by nested platform containers; it
-  does not edit host configuration or add capabilities. Reused nodes keep their
-  original limits, so verification of these settings needs a fresh node.
+  containing `pids_limit = 65536`, passed through `CONTAINERS_CONF` only to
+  `kind create cluster`. On both create and reuse, it resolves the node image,
+  runs that image's `ctr -n k8s.io oci spec`, and preserves the resulting OCI
+  spec except for one `RLIMIT_NOFILE` entry with soft and hard values of 65536.
+  It copies the spec to `/etc/containerd/cri-base.json`, idempotently sets
+  `base_runtime_spec` in the CRI table of `/etc/containerd/config.toml`, restarts
+  containerd, and waits for node Ready. It does not edit host configuration, add
+  capabilities, or hardcode a node image tag.
 - The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
   for both the Controller and the Builder. On kind that name has no DNS, so
   the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to

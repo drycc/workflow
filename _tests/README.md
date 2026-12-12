@@ -74,13 +74,15 @@ harness itself never requires root.
 
 The full platform requires larger PID and nofile limits than Podman's defaults.
 Following kind's rootless guidance, the harness writes a run-local
-`containers.conf` with `pids_limit = 65536` and
-`default_ulimits = ["nofile=65536:65536"]`, and sets `CONTAINERS_CONF` only for
-`kind create cluster`. The run-scoped `default_ulimits` setting supplies both
-soft and hard nofile limits inherited by nested platform containers. It never
-edits the host's containers configuration or adds capabilities. A reused node
-retains its existing limits, so use a fresh run if that node was created with
-lower defaults.
+`containers.conf` with `pids_limit = 65536` and sets `CONTAINERS_CONF` only for
+`kind create cluster`. After creation and on every reuse, it resolves the node's
+image and runs that image's `ctr -n k8s.io oci spec` to generate a base OCI spec.
+The spec preserves all unrelated content and sets one `RLIMIT_NOFILE` entry to
+soft and hard 65536. The harness installs it as `/etc/containerd/cri-base.json`,
+sets `base_runtime_spec` in the CRI table of `/etc/containerd/config.toml`,
+restarts containerd, and waits for the node to become Ready. This does not edit
+host container or containerd configuration, add capabilities, or pin a node
+image tag.
 
 The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios

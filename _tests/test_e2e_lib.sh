@@ -20,8 +20,9 @@
 #     is inherited, creates or reuses the named cluster, waits for node Ready
 #     on both paths, and writes the kind config with the 127.0.0.1:5555
 #     containerd registry mirror (plain HTTP for the in-cluster registry
-#     proxy's node hostPort), NoNewKeyring for rootless podman, and run-scoped
-#     PID and soft/hard nofile limits inherited by nested platform containers.
+#     proxy's node hostPort), NoNewKeyring for rootless podman, a run-scoped
+#     PID limit, and an idempotent CRI base spec with soft/hard nofile=65536
+#     installed from the resolved node image on both create and reuse paths.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -333,12 +334,27 @@ check "cleanup removes a harness kubeconfig under \$E2E_TMP" \
 # that has the CLI.
 make_setup_sandbox() {
   local dir=$1 kind_log=$2 kubectl_log=$3 podman_log=$4
-  mkdir -p "$dir"
+  mkdir -p "$dir/node"
   : > "$kind_log"; : > "$kubectl_log"; : > "$podman_log"
   local tool
   for tool in awk bash cat curl env grep head mkdir nproc python3 tail; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
+  cat > "$dir/node/config.toml" << 'EOF'
+version = 2
+
+[plugins."io.containerd.grpc.v1.cri"]
+  sandbox_image = "registry.k8s.io/pause:3.10"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  NoNewKeyring = true
+
+[plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"]
+  endpoint = ["http://127.0.0.1:5555"]
+
+[plugins."io.containerd.internal.v1.opt"]
+  path = "/opt/containerd"
+EOF
   cat > "$dir/kind" << EOF
 #!/usr/bin/env bash
 printf 'kind %s\n' "\$*" >> "$kind_log"
@@ -387,6 +403,54 @@ if [ "\$1" = "info" ]; then
       ;;
     '{{.Host.CgroupVersion}}') printf '%s\n' "\${FAKE_PODMAN_CGROUP:-v2}" ;;
   esac
+fi
+if [ "\$1" = "inspect" ]; then
+  case "\$2" in *-control-plane) ;; *) exit 1 ;; esac
+  [ "\$3" = "--format" ] && [ "\$4" = '{{.ImageName}}' ] || exit 1
+  printf '%s\n' "\${FAKE_KIND_NODE_IMAGE:-kind-node-under-test}"
+fi
+if [ "\$1" = "run" ]; then
+  [ "\$2" = "--rm" ] && [ "\$3" = "--entrypoint" ] && [ "\$4" = "ctr" ] \
+    && [ "\$5" = "\${FAKE_KIND_NODE_IMAGE:-kind-node-under-test}" ] \
+    && [ "\$6" = "-n" ] && [ "\$7" = "k8s.io" ] \
+    && [ "\$8" = "oci" ] && [ "\$9" = "spec" ] || exit 1
+  cat << 'JSON'
+{
+  "ociVersion": "1.0.2",
+  "process": {
+    "terminal": true,
+    "args": ["sh"],
+    "rlimits": [
+      {"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 4096},
+      {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
+      {"type": "RLIMIT_NPROC", "soft": 1024, "hard": 1024}
+    ]
+  },
+  "root": {"path": "rootfs"},
+  "hostname": "kind"
+}
+JSON
+fi
+if [ "\$1" = "cp" ]; then
+  case "\$3" in
+    *:/etc/containerd/cri-base.json)
+      cat "\$2" > "$dir/node/cri-base.json"
+      ;;
+    *:/etc/containerd/config.toml)
+      cat "\$2" > "$dir/node/config.toml"
+      ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "\$1" = "exec" ]; then
+  if [ "\$3" = "cat" ] && [ "\$4" = "/etc/containerd/config.toml" ]; then
+    cat "$dir/node/config.toml"
+  elif [ "\$3" = "systemctl" ] && [ "\$4" = "restart" ] \
+    && [ "\$5" = "containerd" ]; then
+    printf 'restart\n' >> "$dir/node/restarts"
+  elif [ "\$3" != "getent" ]; then
+    exit 1
+  fi
 fi
 exit 0
 EOF
@@ -464,11 +528,14 @@ setup_kind_creates_cluster_and_waits_ready() {
 # registry mirror patch alongside the node definition.
 setup_kind_config_writes_registry_mirror() {
   local dir="$TEST_TMP/setup-mirror"
-  make_setup_sandbox "$dir" "$TEST_TMP/setup-mirror-kind.log" \
-    "$TEST_TMP/setup-mirror-kubectl.log" "$TEST_TMP/setup-mirror-podman.log"
+  local cluster=drycc-platform-e2e-mirror
+  local kind_log="$TEST_TMP/setup-mirror-kind.log"
+  local kubectl_log="$TEST_TMP/setup-mirror-kubectl.log"
+  local podman_log="$TEST_TMP/setup-mirror-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
   (
     export PATH="$dir"
-    CLUSTER=drycc-platform-e2e-mirror
+    CLUSTER=$cluster
     KUBECONFIG="$E2E_TMP/kubeconfig-mirror"
     E2E_REUSE=0
     setup_kind
@@ -486,22 +553,99 @@ setup_kind_config_writes_registry_mirror() {
   grep -q '^    NoNewKeyring = true$' "$config" || return 1
   # The patch file is what kind is actually given.
   grep -q '^kind create cluster --name drycc-platform-e2e-mirror --config '"$config"' ' \
-    "$TEST_TMP/setup-mirror-kind.log" || return 1
-  # The full stack exceeds Podman's default PID and nofile limits. Supply both
-  # overrides only for this disposable node's create call, never edit host config.
+    "$kind_log" || return 1
+
+  # Resolve the actual node image and use its ctr to generate the CRI base spec.
+  grep -qx "podman inspect $cluster-control-plane --format {{.ImageName}}" \
+    "$podman_log" || return 1
+  grep -qx 'podman run --rm --entrypoint ctr kind-node-under-test -n k8s.io oci spec' \
+    "$podman_log" || return 1
+  grep -q "podman cp .* $cluster-control-plane:/etc/containerd/cri-base.json" \
+    "$podman_log" || return 1
+  [ -f "$dir/node/cri-base.json" ] || return 1
+  python3 - "$dir/node/cri-base.json" << 'PY' || return 1
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    actual = json.load(stream)
+expected = {
+    "ociVersion": "1.0.2",
+    "process": {
+        "terminal": True,
+        "args": ["sh"],
+        "rlimits": [
+            {"type": "RLIMIT_NOFILE", "soft": 65536, "hard": 65536},
+            {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
+            {"type": "RLIMIT_NPROC", "soft": 1024, "hard": 1024},
+        ],
+    },
+    "root": {"path": "rootfs"},
+    "hostname": "kind",
+}
+assert actual == expected
+assert sum(
+    item.get("type") == "RLIMIT_NOFILE"
+    for item in actual["process"]["rlimits"]
+) == 1
+PY
+
+  # The CRI table owns exactly one base spec entry; all unrelated tables survive.
+  local expected_config="$dir/expected-config.toml"
+  cat > "$expected_config" << 'EOF'
+version = 2
+
+[plugins."io.containerd.grpc.v1.cri"]
+  base_runtime_spec = "/etc/containerd/cri-base.json"
+  sandbox_image = "registry.k8s.io/pause:3.10"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  NoNewKeyring = true
+
+[plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"]
+  endpoint = ["http://127.0.0.1:5555"]
+
+[plugins."io.containerd.internal.v1.opt"]
+  path = "/opt/containerd"
+EOF
+  cmp -s "$expected_config" "$dir/node/config.toml" || return 1
+  grep -q "podman cp .* $cluster-control-plane:/etc/containerd/config.toml" \
+    "$podman_log" || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 1 ] || return 1
+
+  # Reuse repeats the installation without duplicating or changing the result.
+  cp "$dir/node/config.toml" "$dir/config.after-first"
+  cp "$dir/node/cri-base.json" "$dir/cri-base.after-first.json"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=$cluster
+    CLUSTER=$cluster
+    KUBECONFIG="$E2E_TMP/kubeconfig-mirror"
+    E2E_REUSE=1
+    setup_kind
+  ) > /dev/null 2>&1 || return 1
+  cmp -s "$dir/config.after-first" "$dir/node/config.toml" || return 1
+  cmp -s "$dir/cri-base.after-first.json" "$dir/node/cri-base.json" || return 1
+  [ "$(grep -c '^podman inspect ' "$podman_log")" -eq 2 ] || return 1
+  [ "$(grep -c '^podman run ' "$podman_log")" -eq 2 ] || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 2 ] || return 1
+  [ "$(grep -c '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' \
+    "$kubectl_log")" -eq 2 ] || return 1
+
+  # Only the PID setting remains run-scoped; nofile is installed in the CRI spec.
   local containers_conf="$E2E_TMP/containers.conf"
-  grep -qx "containers_conf=$containers_conf" "$TEST_TMP/setup-mirror-kind.log" || return 1
+  grep -qx "containers_conf=$containers_conf" "$kind_log" || return 1
   grep -qx '^\[containers\]$' "$containers_conf" || return 1
   grep -qx '^pids_limit = 65536$' "$containers_conf" || return 1
-  grep -qx '^default_ulimits = \["nofile=65536:65536"\]$' "$containers_conf"
+  ! grep -q '^default_ulimits' "$containers_conf"
 }
 
 setup_kind_reuse_waits_ready() {
   local dir="$TEST_TMP/setup-reuse"
   local kind_log="$TEST_TMP/setup-reuse-kind.log"
   local kubectl_log="$TEST_TMP/setup-reuse-kubectl.log"
-  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" \
-    "$TEST_TMP/setup-reuse-podman.log"
+  local podman_log="$TEST_TMP/setup-reuse-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
   (
     export PATH="$dir"
     export FAKE_KIND_CLUSTERS=drycc-platform-e2e-dev
@@ -510,10 +654,24 @@ setup_kind_reuse_waits_ready() {
     E2E_REUSE=1
     setup_kind
   ) || return 1
-  # The existing cluster is reused, never recreated, and node Ready is
-  # still asserted before scenarios run.
+  # The existing cluster is reused, never recreated, and receives the same CRI
+  # installation and post-restart Ready assertion as a newly created node.
   grep -q 'create cluster' "$kind_log" && return 1
   grep -q '^kind get clusters$' "$kind_log" || return 1
+  grep -qx 'podman inspect drycc-platform-e2e-dev-control-plane --format {{.ImageName}}' \
+    "$podman_log" || return 1
+  grep -qx 'podman run --rm --entrypoint ctr kind-node-under-test -n k8s.io oci spec' \
+    "$podman_log" || return 1
+  grep -q 'podman cp .* drycc-platform-e2e-dev-control-plane:/etc/containerd/cri-base.json' \
+    "$podman_log" || return 1
+  grep -q 'podman cp .* drycc-platform-e2e-dev-control-plane:/etc/containerd/config.toml' \
+    "$podman_log" || return 1
+  grep -qx 'podman exec drycc-platform-e2e-dev-control-plane systemctl restart containerd' \
+    "$podman_log" || return 1
+  [ -f "$dir/node/cri-base.json" ] || return 1
+  grep -qx '  base_runtime_spec = "/etc/containerd/cri-base.json"' \
+    "$dir/node/config.toml" || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 1 ] || return 1
   grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
 }
 
@@ -683,9 +841,9 @@ check "ensure_node_registry_dns pins a host IP only when node DNS fails" \
   ensure_node_registry_dns_pins_ip_only_when_node_dns_fails
 check "setup_kind creates the named cluster, waits Ready, selects podman" \
   setup_kind_creates_cluster_and_waits_ready
-check "setup_kind config carries the registry mirror and no-new-keyring patches" \
+check "setup_kind installs an idempotent CRI nofile base spec" \
   setup_kind_config_writes_registry_mirror
-check "setup_kind reuse path waits for node Ready without recreating" \
+check "setup_kind reuse installs the CRI base spec and waits Ready" \
   setup_kind_reuse_waits_ready
 check "setup_kind accepts a host kind version and records it" \
   setup_kind_accepts_host_kind_version
