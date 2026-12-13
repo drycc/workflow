@@ -6,10 +6,11 @@
 ## Verification evidence
 
 - Core profile (eight scenarios): PASS on Woodpecker pipeline #917 at
-  `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`, including chart publication.
+  `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`.
 - Extended profile (13 scenarios: the eight core plus full-umbrella,
   fluentbit-logs, upgrade, tls, and failure): PASS on Woodpecker pipeline #918
-  at the same commit. The FluentBit assertion matched the current run's exact
+  at the same commit, together with chart publication. The FluentBit assertion
+  matched the current run's exact
   marker Pod and stripped log payload; the failure scenario pulled its
   app-scoped base and reached the intentional `RUN exit 1`.
 - The fake-binary suite passes 114 checks with zero failures.
@@ -385,11 +386,16 @@ does not expose (for example the app's HTTP response).
       additionally require exact `kubernetes.pod_name` equality with the marker
       Pod and `hit.log.strip()` equality with the marker. Arbitrary or stale
       platform log hits, Quickwit's own search-request logs, and `num_hits`
-      alone do not pass. Save the already validated marker search response as
-      `fluentbit-logs-search.json` before deleting the marker Pod on success.
+      alone do not pass. Save bounded valid JSON containing the original `num_hits`
+      and only the validated matching hit's `kubernetes.pod_name` and `log`
+      fields as `fluentbit-logs-search.json` before deleting the marker Pod on
+      success. This retained artifact is matching-hit response evidence, never
+      the query.
     - On timeout, print only the last curl exit, HTTP status, and bounded error
       response. Missing indexes, empty results, and commit lag remain retryable
-      throughout the wait.
+      throughout the wait. Valid empty and nonmatching 2xx responses do not
+      copy their successful payloads into the error artifact; transport,
+      non-2xx, and malformed-response failures retain bounded diagnostics.
 11. `upgrade`
    - Run the documented upgrade path again (`helm upgrade` with the same chart
      and runtime values) and assert components stay Ready.

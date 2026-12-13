@@ -189,10 +189,10 @@ The extended scenarios then run in this order:
    hits and additionally requires exact `kubernetes.pod_name` equality with
    that Pod and `hit.log.strip()` equality with the marker. An arbitrary or
    stale platform log, Quickwit's own search-request log, or `num_hits` alone
-   cannot pass. The already validated marker search response is saved as
-   `fluentbit-logs-search.json` before the marker Pod is deleted on success; a
-   timeout prints the last bounded transport/HTTP outcome and error response.
-   The helper does not add the query or request data to that diagnostic.
+   cannot pass. The validated matching-hit response evidence, never the query,
+   is saved as `fluentbit-logs-search.json` before the marker Pod is deleted on
+   success; a timeout prints the last bounded transport/HTTP outcome and error
+   response. The helper does not add request data to that diagnostic.
 3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.
@@ -277,8 +277,12 @@ On failure the harness writes diagnostics to the run's temporary directory
 - `diagnostics/quickwit-indexer.log` and `quickwit-searcher.log`
 - `quickwit-last-search-outcome.txt`, `quickwit-last-search-response.json`, and
   `quickwit-last-search-error.txt` in the run directory. Response and error
-  files are bounded to 16 KiB and 4 KiB; CI prints only the curl/HTTP outcome
-  and bounded error, and the helper never adds the query or request data.
+  files are bounded to 16 KiB and 4 KiB. Exact-marker success evidence is valid
+  JSON containing the original `num_hits` and only the validated matching hit's
+  `kubernetes.pod_name` and `log` fields, never the query. Valid empty or
+  nonmatching 2xx responses leave the error artifact empty; transport, non-2xx,
+  and malformed-response failures retain bounded diagnostics. CI prints only
+  the curl/HTTP outcome and bounded error, and never adds request data.
 
 The directory is printed on failure. Set `E2E_KEEP=1` to keep the cluster and
 the run directory for inspection; without it, cleanup deletes only the run's

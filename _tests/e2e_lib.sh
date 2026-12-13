@@ -1880,8 +1880,10 @@ PY
 # through Passport introspection, which the locally seeded E2E token cannot
 # satisfy. A missing index (HTTP 404 before the first ingest), an empty result,
 # and commit lag keep polling instead of passing or aborting. Each attempt
-# replaces the persisted last outcome; response evidence is bounded, and the
-# helper does not add request data to the diagnostic files.
+# replaces the persisted last outcome. Exact matches retain bounded JSON with
+# the original num_hits and only the validated hit's Pod and log fields. Valid
+# empty/nonmatching responses leave the error artifact empty, and the helper
+# does not add request data to the diagnostic files.
 quickwit_index_has_hits() {
   local index=$1 query=${2:-'*'} expected_pod=${3:-} expected_log=${4:-}
   local max_hits=1
@@ -1892,8 +1894,9 @@ quickwit_index_has_hits() {
   local response="$E2E_TMP/quickwit-last-search-response.json"
   local error="$E2E_TMP/quickwit-last-search-error.txt"
   local raw_response="$response.next" raw_error="$error.next"
+  local validated_response="$response.validated"
   local http_status curl_exit=0 parse_status=0
-  rm -f "$raw_response" "$raw_error"
+  rm -f "$raw_response" "$raw_error" "$validated_response"
   http_status=$(curl -sS --max-time 10 --get \
     --data-urlencode "query=$query" --data-urlencode "max_hits=$max_hits" \
     -o "$raw_response" -w '%{http_code}' \
@@ -1926,21 +1929,29 @@ quickwit_index_has_hits() {
       ;;
   esac
   python3 - "$raw_response" "$expected_pod" "$expected_log" \
-    > /dev/null 2>&1 << 'PY' || parse_status=$?
+    > "$validated_response" 2> /dev/null << 'PY' || parse_status=$?
 import json
 import sys
 
+# Valid empty and nonmatching responses are retryable without error evidence;
+# malformed responses use a distinct status so their bounded body can be kept.
 try:
     with open(sys.argv[1]) as handle:
         data = json.load(handle)
-except (OSError, ValueError):
-    sys.exit(1)
-if data.get("num_hits", 0) <= 0:
-    sys.exit(1)
+    if not isinstance(data, dict):
+        raise ValueError("search response is not an object")
+    num_hits = data.get("num_hits", 0)
+    if num_hits <= 0:
+        sys.exit(1)
+except (OSError, TypeError, ValueError):
+    sys.exit(2)
 expected_pod, expected_log = sys.argv[2:]
 if not expected_pod:
     sys.exit(0)
-for hit in data.get("hits", []):
+hits = data.get("hits", [])
+if not isinstance(hits, list):
+    sys.exit(2)
+for hit in hits:
     if not isinstance(hit, dict):
         continue
     kubernetes = hit.get("kubernetes", {})
@@ -1948,21 +1959,44 @@ for hit in data.get("hits", []):
     if (isinstance(kubernetes, dict)
             and kubernetes.get("pod_name") == expected_pod
             and isinstance(log, str) and log.strip() == expected_log):
+        evidence = {
+            "num_hits": num_hits,
+            "hits": [{
+                "kubernetes": {"pod_name": kubernetes["pod_name"]},
+                "log": log,
+            }],
+        }
+        encoded = json.dumps(evidence, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) + 1 > 16384:
+            sys.exit(3)
+        sys.stdout.write(encoded + "\n")
         sys.exit(0)
 sys.exit(1)
 PY
-  if [ "$parse_status" -ne 0 ]; then
-    if [ ! -s "$raw_error" ] && [ -f "$raw_response" ]; then
-      head -c 4096 "$raw_response" > "$error"
-    fi
-    rm -f "$raw_response" "$raw_error"
-    return 1
-  fi
-  rm -f "$raw_response" "$raw_error"
+  case "$parse_status" in
+    0)
+      if [ -n "$expected_pod" ]; then
+        mv "$validated_response" "$response" || parse_status=$?
+      fi
+      ;;
+    1)
+      : > "$error"
+      ;;
+    2)
+      if [ ! -s "$raw_error" ] && [ -f "$raw_response" ]; then
+        head -c 4096 "$raw_response" > "$error"
+      fi
+      ;;
+    *)
+      printf 'Validated Quickwit search evidence exceeded 16 KiB.\n' > "$error"
+      ;;
+  esac
+  rm -f "$raw_response" "$raw_error" "$validated_response"
+  [ "$parse_status" -eq 0 ]
 }
 
-# quickwit_last_search_diagnostic: print only the last transport/HTTP outcome
-# and its already-bounded error evidence. The helper does not add the search
+# quickwit_last_search_diagnostic: print only the last search outcome and its
+# already-bounded error evidence. The helper does not add the search
 # query, request headers, or a successful log payload to that output.
 quickwit_last_search_diagnostic() {
   local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"

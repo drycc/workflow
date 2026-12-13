@@ -83,7 +83,8 @@
 #   - Quickwit polls URL-encode an optional query, require positive hits for
 #     generic callers, and optionally require exact Pod/stripped-stdout hits.
 #     fluentbit-logs server-filters by its marker Pod, rejects Quickwit's own
-#     search-request hits, and retains the validated response before deletion.
+#     search-request hits, retains bounded matching-hit JSON before deletion,
+#     and keeps successful nonmatching payloads out of failure diagnostics.
 #   - Failure diagnostics collect bounded FluentBit current/previous logs,
 #     termination-only Pod JSON, and Quickwit indexer/searcher logs without
 #     exposing container environment values or failing on absent previous logs.
@@ -3462,6 +3463,9 @@ quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits() {
     if FAKE_QW_BODY='{"num_hits": 0, "hits": []}' quickwit_index_has_hits logs-e2eapp; then
       exit 1
     fi
+    [ ! -s "$E2E_TMP/quickwit-last-search-error.txt" ] || exit 1
+    quickwit_last_search_diagnostic > "$dir/empty-diagnostic.out" 2>&1 || exit 1
+    if grep -Fq '"num_hits"' "$dir/empty-diagnostic.out"; then exit 1; fi
     if FAKE_QW_HTTP=404 FAKE_QW_BODY='{"error":"index not found"}' \
       quickwit_index_has_hits logs-e2eapp; then
       exit 1
@@ -3543,6 +3547,7 @@ search_hit = {
     "stream": "stdout",
     "time": "2026-12-12T06:18:42.107562355Z",
     "timestamp": 1797056322,
+    "padding": "x" * 20000,
 }
 marker_hit = {
     "_p": "F",
@@ -3570,7 +3575,26 @@ PY
     export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
     FAKE_QW_BODY_FILE="$dir/response.json" \
       quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker" || exit 1
-    cmp -s "$dir/response.json" "$E2E_TMP/quickwit-last-search-response.json" || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-response.json")" -le 16384 ] || exit 1
+    python3 - "$E2E_TMP/quickwit-last-search-response.json" "$pod" "$marker" << 'PY' || exit 1
+import json
+import sys
+
+path, pod, marker = sys.argv[1:]
+with open(path) as handle:
+    data = json.load(handle)
+if set(data) != {"num_hits", "hits"} or data["num_hits"] != 2:
+    sys.exit(1)
+if len(data["hits"]) != 1:
+    sys.exit(1)
+hit = data["hits"][0]
+if set(hit) != {"kubernetes", "log"}:
+    sys.exit(1)
+if hit["kubernetes"] != {"pod_name": pod}:
+    sys.exit(1)
+if not isinstance(hit["log"], str) or hit["log"].strip() != marker:
+    sys.exit(1)
+PY
     exit 0
   ) || return 1
   # Exact matching examines all returned hits rather than trusting the first
@@ -3617,7 +3641,13 @@ PY
       exit 1
     fi
     exit 0
-  )
+  ) || return 1
+  [ ! -s "$dir/e2e/quickwit-last-search-error.txt" ] || return 1
+  (
+    export E2E_TMP="$dir/e2e"
+    quickwit_last_search_diagnostic
+  ) > "$dir/diagnostic.out" 2>&1 || return 1
+  if grep -Fq "$marker" "$dir/diagnostic.out"; then return 1; fi
 }
 
 quickwit_marker_predicate_rejects_wrong_log() {
@@ -3659,7 +3689,13 @@ PY
       exit 1
     fi
     exit 0
-  )
+  ) || return 1
+  [ ! -s "$dir/e2e/quickwit-last-search-error.txt" ] || return 1
+  (
+    export E2E_TMP="$dir/e2e"
+    quickwit_last_search_diagnostic
+  ) > "$dir/diagnostic.out" 2>&1 || return 1
+  if grep -Fq "marker stdout was $marker" "$dir/diagnostic.out"; then return 1; fi
 }
 
 quickwit_last_search_diagnostic_retains_bounded_failure_outcome() {
@@ -3691,6 +3727,12 @@ PY
     grep -qx 'curl_exit=28' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
     grep -qx 'http_status=000' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
     quickwit_last_search_diagnostic > "$dir/transport-diagnostic.out" 2>&1 || exit 1
+    # Malformed successful responses retain bounded body diagnostics.
+    if FAKE_QW_BODY='not-json: malformed-response-body' \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    quickwit_last_search_diagnostic > "$dir/malformed-diagnostic.out" 2>&1 || exit 1
     exit 0
   ) || return 1
   grep -q 'http_status=500' "$dir/http-diagnostic.out" || return 1
@@ -3702,6 +3744,9 @@ PY
   grep -q 'http_status=000' "$dir/transport-diagnostic.out" || return 1
   grep -q 'operation timed out' "$dir/transport-diagnostic.out" || return 1
   if grep -q 'xxxx' "$dir/transport-diagnostic.out"; then return 1; fi
+  grep -q 'http_status=200' "$dir/malformed-diagnostic.out" || return 1
+  grep -q 'malformed-response-body' "$dir/malformed-diagnostic.out" || return 1
+  if grep -q 'current-run-marker' "$dir/malformed-diagnostic.out"; then return 1; fi
   [ "$(wc -c < "$dir/http-diagnostic.out")" -le 4400 ]
 }
 

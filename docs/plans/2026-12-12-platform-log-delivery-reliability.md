@@ -169,7 +169,7 @@ Extend the Quickwit helper tests to require:
 
 - the optional query is URL-encoded and positive hits still pass;
 - the last curl exit, HTTP status, and bounded error body are retained for `quickwit_last_search_diagnostic`;
-- `scenario_fluentbit_logs` creates a short-lived BusyBox Pod in `drycc` that writes a UUID marker to stdout, polls `logs-drycc` with that marker, and records the marker query in `fluentbit-logs-search.json`;
+- `scenario_fluentbit_logs` creates a short-lived BusyBox Pod in `drycc` that writes a UUID marker to stdout, polls `logs-drycc` with that marker, and records validated matching-hit response evidence in `fluentbit-logs-search.json`, never the query;
 - `dump_diagnostics` requests FluentBit current and `--previous` logs, FluentBit Pod JSON (termination state), and bounded indexer/searcher logs without masking a missing previous container.
 
 Run: `cd workflow && make test-e2e-lib`
@@ -178,9 +178,9 @@ Expected: FAIL because there is no marker-specific query, persisted last outcome
 
 - [x] **Step 2: Implement the marker and diagnostic collection**
 
-- Extend `quickwit_index_has_hits` to accept an optional query (default `*`), save the last HTTP status/curl exit and bounded response/error files under `$E2E_TMP`, and preserve its retry-on-missing/empty behavior.
+- Extend `quickwit_index_has_hits` to accept an optional query (default `*`), save the last HTTP status/curl exit and bounded response/error files under `$E2E_TMP`, and preserve its retry-on-missing/empty behavior. Keep valid empty and nonmatching 2xx payloads out of the error artifact while retaining bounded transport, non-2xx, and malformed-response diagnostics.
 - Add `quickwit_last_search_diagnostic` to print only the bounded outcome on failure; call it before the `fluentbit-logs` timeout `fail`.
-- In `scenario_fluentbit_logs`, generate a UUID marker and a `drycc-fluentbit-marker-<uuid>` Pod name. Run that Pod in `drycc` with the preloaded `docker.io/library/busybox:1.37`, `IfNotPresent`, and `restart=Never`, so its stdout creates a real tailed container log; poll `logs-drycc` with the marker and save the matching search response before deleting the marker Pod on success.
+- In `scenario_fluentbit_logs`, generate a UUID marker and a `drycc-fluentbit-marker-<uuid>` Pod name. Run that Pod in `drycc` with the preloaded `docker.io/library/busybox:1.37`, `IfNotPresent`, and `restart=Never`, so its stdout creates a real tailed container log; poll `logs-drycc` with the marker and save bounded valid JSON containing the original `num_hits` and only the validated matching hit's `kubernetes.pod_name` and `log` fields before deleting the marker Pod on success. The retained artifact is response evidence, never the query.
 - Extend `dump_diagnostics` with bounded FluentBit current/previous logs, Pod JSON termination state, and Quickwit indexer/searcher logs. Print key tails to CI output and tolerate absent previous logs.
 - Update the Workflow README and platform design; keep the new global registry at `not implemented` until Task 4 completes.
 
@@ -241,5 +241,6 @@ git commit -m "docs: record platform log delivery verification"
 ## Acceptance evidence
 
 - `cd fluentbit && make test && make test-chart && make test-e2e-unit && PROFILE=extended _tests/fluentbit-e2e.sh`: Woodpecker pipeline #671 at `494617c22c8f0037dc8211bd88b577858661ad80` passed the unit, chart, image, manifest, and extended gates. The extended log records `scenario passed` for `install`, `ship`, `routing`, `prefix`, `restart`, and `retry`, followed by `all scenarios passed`.
-- `cd workflow && PROFILE=extended _tests/platform-e2e.sh`: the normal Woodpecker cron path ran pipeline #918 at `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`. Its extended log records all 13 scenario PASS lines, including the exact current-run FluentBit marker and the intentional `RUN exit 1` after a successful app-scoped base pull. Core smoke and chart publication also passed.
+- `cd workflow && PROFILE=core _tests/platform-e2e.sh`: Woodpecker pipeline #917 at `1d9f7a655f07b0b8eefebe206ffc7169b99054d5` passed all eight core scenarios.
+- `cd workflow && PROFILE=extended _tests/platform-e2e.sh`: the normal Woodpecker cron path ran pipeline #918 at `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`. Its extended log records all 13 scenario PASS lines, including the exact current-run FluentBit marker and the intentional `RUN exit 1` after a successful app-scoped base pull. Chart publication also passed.
 - `cd workflow && make test-e2e-lib`: 114 checks passed with zero failures. Local full-profile execution was not used as acceptance evidence; the approved Woodpecker path provided the complete run.
