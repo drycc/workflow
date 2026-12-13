@@ -1136,16 +1136,17 @@ persistentvolume_gone() {
   ! kubectl get persistentvolume "$1" > /dev/null 2>&1
 }
 
-# registry_requires_auth: an unauthenticated GET /v2/ answers 401 through a
-# local port-forward (the Registry Service is headless, so forward the
-# Deployment).
+# registry_requires_auth: an unauthenticated HTTPS GET /v2/ answers 401 through
+# a local port-forward (the Registry Service is headless, so forward the
+# Deployment). The kind-only probe skips verification of the generated Registry
+# certificate while preserving the HTTPS and Basic Auth contract.
 registry_requires_auth() {
   local code
   # Local 5002: host port 5000 is commonly occupied by development services,
   # and 5001 belongs to the registry push/tag forwards.
   start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5002 5000 \
     || return 1
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:5002/v2/) \
+  code=$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:5002/v2/) \
     || code=
   stop_port_forward
   [ "$code" = "401" ]
@@ -1705,8 +1706,9 @@ dump_imagebuild_pod_logs() {
   done <<< "$pods"
 }
 
-# assert_registry_tag <app> <shortsha>: query the authenticated v2 API for the
-# actual repository/tag. Keep only non-secret tag JSON as run evidence.
+# assert_registry_tag <app> <shortsha>: query the authenticated HTTPS v2 API for
+# the actual repository/tag. Keep only non-secret tag JSON as run evidence. The
+# kind-only query skips verification of the generated Registry certificate.
 assert_registry_tag() {
   local app=$1 shortsha=$2 status=0
   local response="$E2E_TMP/registry-tags-response.json"
@@ -1718,8 +1720,8 @@ assert_registry_tag() {
       password=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
         -o jsonpath='{.data.password}' | base64 --decode) &&
       [ -n "$username" ] && [ -n "$password" ] &&
-      curl -fsS --max-time 30 --user "$username:$password" \
-        "http://127.0.0.1:5001/v2/$app/$app/tags/list" > "$response"
+      curl -k -fsS --max-time 30 --user "$username:$password" \
+        "https://127.0.0.1:5001/v2/$app/$app/tags/list" > "$response"
   ) || status=$?
   if [ "$status" -eq 0 ]; then
     python3 - "$response" "$app" "$shortsha" << 'PY' > /dev/null || status=$?

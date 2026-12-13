@@ -2070,7 +2070,8 @@ check "platform assertions reject each broken condition" \
   platform_assertions_reject_broken_platform
 
 # registry_requires_auth uses a port-forward the test cannot open; the forward
-# is stubbed and curl answers with a fixed status.
+# is stubbed and curl answers with a fixed status. The direct Registry endpoint
+# requires HTTPS; the kind-only probe skips the generated certificate's verification.
 registry_requires_auth_accepts_only_401() {
   local dir="$TEST_TMP/registry-auth"
   mkdir -p "$dir"
@@ -2091,7 +2092,8 @@ EOF
   ) || return 1
   # Local 5000 is a common host development port; the probe must use the
   # harness's non-conflicting registry probe port instead.
-  grep -qx 'forward drycc deployment/drycc-registry 5002 5000' "$dir/forward.log"
+  grep -qx 'forward drycc deployment/drycc-registry 5002 5000' "$dir/forward.log" || return 1
+  grep -qx 'curl -k -s -o /dev/null -w %{http_code} --max-time 5 https://127.0.0.1:5002/v2/' "$dir/curl.log"
 }
 
 check "registry_requires_auth accepts only an unauthenticated 401" \
@@ -2826,6 +2828,7 @@ esac
 EOF
   cat > "$dir/curl" << EOF
 #!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
 if [ "\${FAKE_TAG_MISSING:-0}" = 1 ]; then
   printf '{"name":"e2eapp/e2eapp","tags":["git-other"]}\n'
 else
@@ -2845,6 +2848,7 @@ EOF
   ) || return 1
   grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$tmp/calls" || return 1
   [ "$(grep -c '^stop$' "$tmp/calls")" -eq 2 ] || return 1
+  grep -qx 'curl -k -fsS --max-time 30 --user unit-user:unit-pass https://127.0.0.1:5001/v2/e2eapp/e2eapp/tags/list' "$dir/curl.log" || return 1
   python3 - "$tmp/git-push-build-registry.json" << 'PY'
 import json
 import sys

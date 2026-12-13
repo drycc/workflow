@@ -152,8 +152,8 @@ from `charts/workflow`, and installs it into `drycc`. Once every workload and
 upgrade Job is Ready, it installs `csi-s3`, creates StorageClass `s3-rwx`, and
 runs a busybox Pod that writes and reads a marker through a real GeeseFS
 ReadWriteMany mount before checking PV cleanup. Finally it asserts the Gateway
-is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
-resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
+is `Accepted` and `Programmed`, the Registry answers 401 on HTTPS `/v2/`, Passport
+DNS resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
 
 After the route proof, `redeploy` pushes a second commit from the same sample
@@ -248,9 +248,11 @@ failover.
   `ReadWriteMany` from this class.
 - Each app deploys to its own namespace.
 - The kind config patches containerd with a registry mirror for
-  `127.0.0.1:5555`: the in-cluster Registry proxy serves on the node hostPort
-  5555 and the Controller pulls app images as `127.0.0.1:5555/<app>:<tag>`,
-  which must be plain HTTP (the registry has no TLS in kind).
+  `127.0.0.1:5555`: the in-cluster Registry proxy serves plain HTTP on the node
+  hostPort 5555 and the Controller pulls app images as
+  `127.0.0.1:5555/<app>:<tag>`. Direct port-forwards to the Registry Deployment
+  instead use HTTPS; the E2E curl and Podman clients skip verification of its
+  generated certificate without disabling the Registry's Basic Auth checks.
 
 ## Failure artifacts
 
