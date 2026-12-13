@@ -34,13 +34,6 @@ do not gain needless pulls. Chart and image versions must agree: a newly
 resolved chart can require behavior that is absent from a stale binary cached
 under a mutable tag.
 
-Both acceptance profiles set `imagebuilder.imageTag: git-985855a`, and the
-harness preloads `registry.drycc.cc/drycc/imagebuilder:git-985855a` by default.
-This immutable image supplies `/imagebuilder/fetch-source` for Builder's
-credential-role Job contract. Keeping the chart value and preloaded image on the
-same tag prevents Builder/imagebuilder version skew. This pin is acceptance-only;
-the operator-facing umbrella default remains `canary`.
-
 ### CI agent requirements
 
 The pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.

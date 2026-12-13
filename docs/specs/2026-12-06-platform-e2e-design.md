@@ -119,12 +119,6 @@ removed; this suite replaces it inside the repository that owns integration.
   when absent, preserving offline and reused fixtures without needless pulls.
   Chart and image versions must agree because a newly resolved chart can
   require behavior absent from a stale binary cached under a mutable tag.
-- Both acceptance profiles pin `imagebuilder.imageTag` to `git-985855a`, and the
-  default `IMAGEBUILDER_IMAGE` preloads the same immutable image. That image
-  supplies `/imagebuilder/fetch-source` for Builder's credential-role Job
-  contract; the aligned chart value and preloaded image prevent Builder/
-  imagebuilder version skew. This acceptance pin does not change the
-  operator-facing umbrella default of `canary`.
 - The full platform requires larger PID and nofile limits than Podman's defaults.
   The harness follows kind's rootless guidance with a run-local `containers.conf`
   containing `pids_limit = 65536`, passed through `CONTAINERS_CONF` only to

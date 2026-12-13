@@ -372,9 +372,7 @@ OBSERVABILITY_CHARTS="fluentbit grafana victoriametrics"
 # list also records the on-demand filer; busybox serves the DNS and RWX probes.
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-docker.io/library/busybox:1.37}
 FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
-# Acceptance pins the immutable imagebuilder credential-role contract required
-# by Builder; keep this preloaded image aligned with both profiles' imageTag.
-IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.cc/drycc/imagebuilder:git-985855a}
+IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.cc/drycc/imagebuilder:canary}
 
 # The ReadWriteMany StorageClass the Controller's csi volume type requests
 # (controller.appStorageClass in the values files). The upstream csi-s3 chart
