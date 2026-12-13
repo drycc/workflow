@@ -212,7 +212,7 @@ volume_data_web_mounted() {
 scenario_git_push_build() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
-  push_base_image
+  push_base_image "$app"
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
   configure_git_remote
   start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
@@ -724,11 +724,11 @@ scenario_failure() {
     fail "drycc releases failed for $app before the intentional build failure"
   fi
   printf '%s\n' "$releases_before" > "$E2E_TMP/failure-releases-before.txt"
-  push_base_image
+  push_base_image "$app"
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
   E2E_CLI_APP="$app" configure_git_remote
-  cat > "$E2E_TMP/app/Dockerfile" << 'EOF'
-FROM 127.0.0.1:5555/e2e/base:latest
+  cat > "$E2E_TMP/app/Dockerfile" << EOF
+FROM 127.0.0.1:5555/$app/$app:base
 RUN exit 1
 EOF
   git -C "$E2E_TMP/app" add Dockerfile \

@@ -181,13 +181,18 @@ removed; this suite replaces it inside the repository that owns integration.
 - CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and
   `DRYCC_WORKSPACE` (the CLI's documented environment path); the admin token
   is seeded in the Controller and the workspace is created through the CLI.
-- The sample app is container-mode with a `Dockerfile` whose base image is
+- Each sample app is container-mode with a `Dockerfile` whose base image is
   pushed into the in-cluster Registry by the harness (the kind node cannot
-  reach Docker Hub). The Dockerfile uses
-  `FROM 127.0.0.1:5555/e2e/base:latest`: inside the imagebuilder pod that
-  address is the build's own Caddy proxy to the Registry, which is the only
-  registry the build logs in to. The Dockerfile listens on the Controller's
-  default container port (5000) because no `PORT` override is necessary.
+  reach Docker Hub). For app `<app>`, the Dockerfile uses
+  `FROM 127.0.0.1:5555/<app>/<app>:base`: inside the imagebuilder pod that
+  address is the build's own repository-scoped Caddy proxy to the Registry.
+  The base and build output therefore share the current app repository, while
+  the dedicated `base` tag cannot collide with `latest`, `cache`, or Git tags.
+  Do not use a shared cross-repository base, add a gateway exception, or require
+  an external base registry. The intentional-failure app uses its own base so
+  its build reaches the deliberate `RUN exit 1`. The Dockerfile listens on the
+  Controller's default container port (5000) because no `PORT` override is
+  necessary.
 - The Builder/Imagebuilder run privileged nested podman; the first real run
   must verify the CI `type: e2e` agent supports it.
 - Host kind/helm are authoritative and recorded; helm v3 and v4 accepted.

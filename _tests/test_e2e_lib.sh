@@ -2699,15 +2699,15 @@ EOF
     start_port_forward() { printf 'start %s\n' "$*" >> "$dir/calls"; }
     stop_port_forward() { printf 'stop\n' >> "$dir/calls"; }
     log() { :; }
-    push_base_image
+    push_base_image e2eapp
   ) 2>&1
   status=$?
   [ "$status" -eq 0 ] || return 1
   grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$dir/calls" || return 1
   grep -qx 'podman pull docker.io/library/busybox:1.37' "$dir/calls" || return 1
-  grep -qx 'podman tag docker.io/library/busybox:1.37 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  grep -qx 'podman tag docker.io/library/busybox:1.37 127.0.0.1:5001/e2eapp/e2eapp:base' "$dir/calls" || return 1
   grep -qx 'podman login --tls-verify=false --username unit-user --password-stdin 127.0.0.1:5001' "$dir/calls" || return 1
-  grep -qx 'podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  grep -qx 'podman push --tls-verify=false 127.0.0.1:5001/e2eapp/e2eapp:base' "$dir/calls" || return 1
   [ "$(tail -n 1 "$dir/calls")" = stop ] || return 1
   case "$out" in *unit-pass*) return 1 ;; esac
   ! grep -q 'unit-pass' "$dir/calls"
@@ -2743,12 +2743,14 @@ EOF
     [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2eapp.git ] || exit 1
     [ "$(git -C "$tmp/app" rev-parse --abbrev-ref HEAD)" = master ] || exit 1
     git -C "$tmp/app" diff --exit-code HEAD -- Dockerfile index.html > /dev/null || exit 1
+    cp "$tmp/app/Dockerfile" "$tmp/Dockerfile.e2eapp" || exit 1
     E2E_CLI_APP=e2ebad configure_git_remote || exit 1
     [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2ebad.git ] || exit 1
   ) || return 1
   [ "$(grep -c '^generated-key$' "$tmp/calls")" -eq 1 ] || return 1
   [ "$(grep -c "^cli keys add e2e $tmp/id_ed25519.pub$" "$tmp/calls")" -eq 1 ] || return 1
-  cmp "$SCRIPT_DIR/sample-app/Dockerfile" "$tmp/app/Dockerfile" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2eapp/e2eapp:base' "$tmp/Dockerfile.e2eapp" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2ebad/e2ebad:base' "$tmp/app/Dockerfile" || return 1
   grep -q 'drycc platform e2e e2eapp' "$tmp/app/index.html"
 }
 
@@ -2996,7 +2998,7 @@ EOF
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
-    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
     configure_git_remote() { printf 'configure_git_remote\n' >> "$CALL_LOG"; }
     start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
@@ -3005,7 +3007,7 @@ EOF
     scenario_git_push_build || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
-    push_base_image \
+    'push_base_image e2eapp' \
     'http_forward drycc service/drycc-controller-api 38080 80' \
     configure_git_remote \
     'tcp_forward drycc service/drycc-builder 32222 2222' \
@@ -4525,7 +4527,7 @@ EOF
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
-    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
     start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
     stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
@@ -4536,11 +4538,12 @@ EOF
   ) || return 1
   grep -qx 'cli create Invalid_App --no-remote' "$root/calls" || return 1
   grep -qx 'cli create e2ebad --no-remote' "$root/calls" || return 1
-  grep -qx 'push_base_image' "$root/calls" || return 1
+  grep -qx 'push_base_image e2ebad' "$root/calls" || return 1
   [ "$(grep -c '^cli releases -a e2ebad$' "$root/calls")" -eq 2 ] || return 1
   grep -qx 'cli destroy -a e2ebad --confirm e2ebad' "$root/calls" || return 1
   grep -q '400' "$root/e2e/failure-invalid-create.txt" || return 1
   grep -q 'App name' "$root/e2e/failure-invalid-create.txt" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2ebad/e2ebad:base' "$root/e2e/app/Dockerfile" || return 1
   grep -qx 'RUN exit 1' "$root/e2e/app/Dockerfile" || return 1
   grep -q 'error: failed to push some refs' "$root/e2e/failure-git-push.log" || return 1
   grep -q 'build pod exited with code 1' "$root/e2e/failure-git-push.log" || return 1

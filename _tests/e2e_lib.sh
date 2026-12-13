@@ -1556,11 +1556,16 @@ start_tcp_port_forward() {
 
 # ------------------------------------------------------- build/release helpers
 
-# push_base_image: make the sample app's tiny BusyBox base available through
-# the same in-cluster Registry address the privileged imagebuilder uses. The
-# Registry Service is headless, so forward its Deployment on a separate port.
+# push_base_image <app>: make the sample app's tiny BusyBox base available in
+# the current app repository, which is the only repository the imagebuilder
+# gateway may read. The dedicated base tag cannot collide with build output.
 push_base_image() {
   require_cmd base64 podman
+  local app=${1:-}
+  [ -n "$app" ] || fail "push_base_image requires an app name"
+  local push_image="127.0.0.1:5001/$app/$app:base"
+  local build_image="127.0.0.1:5555/$app/$app:base"
+  # The Registry Service is headless, so forward its Deployment on a separate port.
   start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5001 5000
   local status=0
   (
@@ -1571,14 +1576,14 @@ push_base_image() {
         -o jsonpath='{.data.password}' | base64 --decode) &&
       [ -n "$username" ] && [ -n "$password" ] &&
       podman pull "$BUSYBOX_IMAGE" &&
-      podman tag "$BUSYBOX_IMAGE" 127.0.0.1:5001/e2e/base:latest &&
+      podman tag "$BUSYBOX_IMAGE" "$push_image" &&
       printf '%s' "$password" | podman login --tls-verify=false \
         --username "$username" --password-stdin 127.0.0.1:5001 &&
-      podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest
+      podman push --tls-verify=false "$push_image"
   ) || status=$?
   stop_port_forward
-  [ "$status" -eq 0 ] || fail "could not push $BUSYBOX_IMAGE as the in-cluster e2e/base image"
-  log "pushed the sample base image to 127.0.0.1:5555/e2e/base:latest"
+  [ "$status" -eq 0 ] || fail "could not push $BUSYBOX_IMAGE as $build_image"
+  log "pushed the sample base image to $build_image"
 }
 
 # configure_git_remote: register a fresh SSH key through the real CLI and
@@ -1604,6 +1609,8 @@ configure_git_remote() {
   mkdir -p "$app_dir"
   cp -R "$E2E_REPO_ROOT/_tests/sample-app/." "$app_dir/" \
     || fail "could not copy the sample app into $app_dir"
+  sed -i "s|^FROM .*|FROM 127.0.0.1:5555/$app/$app:base|" "$app_dir/Dockerfile" \
+    || fail "could not set the app-scoped base image in $app_dir/Dockerfile"
   git -C "$app_dir" init -b master > /dev/null \
     || fail "could not initialize the sample app repository"
   git -C "$app_dir" config user.name "Drycc E2E"

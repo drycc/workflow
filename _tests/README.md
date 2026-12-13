@@ -109,6 +109,11 @@ The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios
 also need nested-privileged-container support for the Builder/Imagebuilder pods.
 The imagebuilder build pod is privileged; the CI `type: e2e` agent must allow that.
+Each build scenario pushes its sample base as `<app>/<app>:base` and renders
+`FROM 127.0.0.1:5555/<app>/<app>:base`, keeping the base inside the current app
+repository allowed by the imagebuilder gateway. The dedicated `base` tag does
+not collide with build output tags, and the intentional-failure app uses its own
+base so the build reaches `RUN exit 1`.
 
 ## Usage
 
