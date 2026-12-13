@@ -41,9 +41,9 @@
 - `push_base_image <app>` requires the app name and pushes `127.0.0.1:5001/<app>/<app>:base` without logging credentials.
 - `configure_git_remote` continues using `E2E_CLI_APP` and commits a Dockerfile whose first line is `FROM 127.0.0.1:5555/<app>/<app>:base`.
 
-- [ ] **Step 1: Write failing assertions.** Require per-app Podman tag/push calls, per-app committed Dockerfiles for `e2eapp` and `e2ebad`, `push_base_image e2eapp` in the success scenario, and `push_base_image e2ebad` plus the correct `FROM` and `RUN exit 1` in the failure scenario.
-- [ ] **Step 2: Verify RED.** Run `make test-e2e-lib`; expect only the base-image, source-preparation, and build-scenario checks to fail against the old shared `e2e/base:latest` behavior.
-- [ ] **Step 3: Implement the scoped base.** Add the app argument, render the sample `FROM` after copying it, pass the app in both scenarios, and update the failure Dockerfile and documentation.
-- [ ] **Step 4: Verify GREEN.** Run `make test-e2e-lib`; expect `114 passed, 0 failed`.
-- [ ] **Step 5: Run static checks.** Run `bash -n _tests/e2e_lib.sh _tests/platform-e2e.sh _tests/test_e2e_lib.sh` and ShellCheck on the same files; expect exit 0.
-- [ ] **Step 6: Commit.** Commit all Task 1 files as `fix(e2e): keep base images in app repository scope`.
+- [x] **Step 1: Write failing assertions.** Require per-app Podman tag/push calls, per-app committed Dockerfiles for `e2eapp` and `e2ebad`, `push_base_image e2eapp` in the success scenario, and `push_base_image e2ebad` plus the correct `FROM` and `RUN exit 1` in the failure scenario.
+- [x] **Step 2: Verify RED.** Run `make test-e2e-lib`; expect only the base-image, source-preparation, and build-scenario checks to fail against the old shared `e2e/base:latest` behavior.
+- [x] **Step 3: Implement the scoped base.** Add the app argument, render the sample `FROM` after copying it, pass the app in both scenarios, and update the failure Dockerfile and documentation.
+- [x] **Step 4: Verify GREEN.** Run `make test-e2e-lib`; expect `114 passed, 0 failed`.
+- [x] **Step 5: Run static checks.** Run `bash -n _tests/e2e_lib.sh _tests/platform-e2e.sh _tests/test_e2e_lib.sh` and ShellCheck on the same files; expect exit 0.
+- [x] **Step 6: Commit.** Commit all Task 1 files as `fix(e2e): keep base images in app repository scope`.
