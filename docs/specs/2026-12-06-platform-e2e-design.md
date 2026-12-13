@@ -5,17 +5,18 @@
 
 ## Verification evidence
 
-- Core profile (six scenarios): PASS locally in ~790 s and on Woodpecker
-  (workflow pipeline 885), gating umbrella publication.
-- Extended profile (ten scenarios: the six core plus full-umbrella, upgrade,
-  tls, failure): PASS locally in 1207 s on 2026-12-07.
-- Runner: rootless podman + kind, privileged imagebuilder and csi-s3/GeeseFS
-  RWX, containerd HTTP mirror for `127.0.0.1:5555`, CoreDNS rewrite for
-  `drycc-passport.<platformDomain>`.
-- Component fixes this suite required before the journey could pass:
-  Controller `9d4a0675` (build-hook loopback regression) and `f4268b28`
-  (upgrade-Job recreation); the umbrella values sync (`d877b182`) and the
-  install.sh Envoy data-plane fixes.
+- Core profile (eight scenarios): PASS on Woodpecker pipeline #917 at
+  `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`, including chart publication.
+- Extended profile (13 scenarios: the eight core plus full-umbrella,
+  fluentbit-logs, upgrade, tls, and failure): PASS on Woodpecker pipeline #918
+  at the same commit. The FluentBit assertion matched the current run's exact
+  marker Pod and stripped log payload; the failure scenario pulled its
+  app-scoped base and reached the intentional `RUN exit 1`.
+- The fake-binary suite passes 114 checks with zero failures.
+- Runner: Podman + kind, privileged imagebuilder and csi-s3/GeeseFS RWX,
+  containerd HTTP mirror for `127.0.0.1:5555`, CoreDNS rewrite for
+  `drycc-passport.<platformDomain>`, and direct Registry HTTPS checks with
+  certificate verification disabled only in the E2E clients.
 
 ## 1. Purpose
 

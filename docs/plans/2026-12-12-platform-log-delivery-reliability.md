@@ -40,7 +40,7 @@
 - Consumes: existing `FLBPluginFlushCtx`, `sendResults`, and `sendRequest` call path.
 - Produces: an ingest error carrying a `retryable` classification; `sendResults` returns permanent classification if any index is permanent, and the callback maps that classification to `FLB_RETRY` or `FLB_ERROR`.
 
-- [ ] **Step 1: Write failing callback tests**
+- [x] **Step 1: Write failing callback tests**
 
 Add a cgo test helper that invokes `FLBPluginFlushCtx` with the dependency's 29-byte MessagePack record, a constant `logs-drycc` template, initialized buffer pool/date globals, and an `httptest.Server`. Add:
 
@@ -51,13 +51,13 @@ Add a cgo test helper that invokes `FLBPluginFlushCtx` with the dependency's 29-
 - `TestSendResultsPermanentFailureDominatesRetry`: one index returns 500 and another 400; the joined failure must be non-retryable.
 - A response-contract test asserting the rejected-document error contains the submitted/ingested/rejected counts and malformed 2xx JSON is non-retryable.
 
-- [ ] **Step 2: Run the focused tests and confirm the new contract fails**
+- [x] **Step 2: Run the focused tests and confirm the new contract fails**
 
 Run: `cd fluentbit && go test --race ./plugin -run 'TestFLBPluginFlushCtx|TestSendResultsPermanentFailureDominatesRetry' -count=1`
 
 Expected: transient 500 and HTTP-200 rejection fail on the current callback; the permanent/mixed classifications expose the missing error type.
 
-- [ ] **Step 3: Implement the minimal classified ingest error**
+- [x] **Step 3: Implement the minimal classified ingest error**
 
 In `out_quickwit.go`:
 
@@ -67,13 +67,13 @@ In `out_quickwit.go`:
 - Make `sendResults` preserve all error text but classify the whole result permanent when any index is permanent.
 - In `FLBPluginFlushCtx`, return `FLB_RETRY` only for a transient classified result, `FLB_ERROR` otherwise, and `FLB_OK` on success. Keep existing buffer behavior unchanged.
 
-- [ ] **Step 4: Run all plugin tests**
+- [x] **Step 4: Run all plugin tests**
 
 Run: `cd fluentbit && go test --race ./... -count=1`
 
 Expected: all Go tests pass, including the pre-existing 200 `{}`, transport-error, formatting, and conversion cases.
 
-- [ ] **Step 5: Commit the callback repair**
+- [x] **Step 5: Commit the callback repair**
 
 ```bash
 cd fluentbit
@@ -95,7 +95,7 @@ git commit -m "fix(fluentbit): classify quickwit ingest failures"
 - Consumes: Task 1's transient `FLB_RETRY` behavior.
 - Produces: `install_sink [fail-first-count]` (default `0`), `sink_has_probe_seq <index> <pod> <seq>`, extended scenario `retry`, and previous-container diagnostics.
 
-- [ ] **Step 1: Add failing harness tests**
+- [x] **Step 1: Add failing harness tests**
 
 Extend the scenario-list expectation to `install ship routing prefix restart retry`. Add fake/static checks that:
 
@@ -107,7 +107,7 @@ Run: `cd fluentbit && make test-e2e-unit`
 
 Expected: FAIL because `retry`, sequence-one assertion, and previous-log collection are absent.
 
-- [ ] **Step 2: Implement bounded sink fault injection and the scenario**
+- [x] **Step 2: Implement bounded sink fault injection and the scenario**
 
 - Let the sink read `FAIL_FIRST` (default `0`), answer that many initial POSTs with HTTP 500, then answer 200 with `{}`. Keep successful-request recording semantics unchanged.
 - Let `install_sink` substitute the optional count and wait for the resulting rollout; normal callers use `0`.
@@ -116,7 +116,7 @@ Expected: FAIL because `retry`, sequence-one assertion, and previous-log collect
 - Append `retry` to `EXTENDED_SCENARIOS` and add `--previous --tail=100` collector diagnostics.
 - Update the component README/design with the extended `retry` scenario and previous-log diagnostics.
 
-- [ ] **Step 3: Run harness, chart, and style verification**
+- [x] **Step 3: Run harness, chart, and style verification**
 
 Run:
 
@@ -130,7 +130,7 @@ bash -n _tests/fluentbit-e2e.sh _tests/e2e_lib.sh
 
 Expected: all pass.
 
-- [ ] **Step 4: Run the focused live recovery scenario**
+- [x] **Step 4: Run the focused live recovery scenario**
 
 Run with the injected registry/codename environment:
 
@@ -141,7 +141,7 @@ PROFILE=extended E2E_KEEP=1 E2E_ONLY=retry _tests/fluentbit-e2e.sh
 
 Expected: two initial ingest attempts receive 500, sequence `1` is subsequently recorded, the ship contract passes, and FluentBit has zero restarts. If the environment is unavailable, record this as unverified rather than supplying defaults.
 
-- [ ] **Step 5: Commit the component recovery coverage**
+- [x] **Step 5: Commit the component recovery coverage**
 
 ```bash
 cd fluentbit
@@ -163,7 +163,7 @@ git commit -m "test(fluentbit): cover transient ingest recovery"
 - Consumes: the existing forwarded Quickwit searcher and Workflow diagnostic trap.
 - Produces: `quickwit_index_has_hits <index> [query]` with persisted last-outcome evidence, `quickwit_last_search_diagnostic`, and a unique-marker `fluentbit-logs` assertion.
 
-- [ ] **Step 1: Add failing Workflow tests**
+- [x] **Step 1: Add failing Workflow tests**
 
 Extend the Quickwit helper tests to require:
 
@@ -176,7 +176,7 @@ Run: `cd workflow && make test-e2e-lib`
 
 Expected: FAIL because there is no marker-specific query, persisted last outcome, or FluentBit/Quickwit collection.
 
-- [ ] **Step 2: Implement the marker and diagnostic collection**
+- [x] **Step 2: Implement the marker and diagnostic collection**
 
 - Extend `quickwit_index_has_hits` to accept an optional query (default `*`), save the last HTTP status/curl exit and bounded response/error files under `$E2E_TMP`, and preserve its retry-on-missing/empty behavior.
 - Add `quickwit_last_search_diagnostic` to print only the bounded outcome on failure; call it before the `fluentbit-logs` timeout `fail`.
@@ -184,7 +184,7 @@ Expected: FAIL because there is no marker-specific query, persisted last outcome
 - Extend `dump_diagnostics` with bounded FluentBit current/previous logs, Pod JSON termination state, and Quickwit indexer/searcher logs. Print key tails to CI output and tolerate absent previous logs.
 - Update the Workflow README and platform design; keep the new global registry at `not implemented` until Task 4 completes.
 
-- [ ] **Step 3: Run Workflow verification**
+- [x] **Step 3: Run Workflow verification**
 
 Run:
 
@@ -196,7 +196,7 @@ bash -n _tests/platform-e2e.sh _tests/e2e_lib.sh
 
 Expected: all 95+ checks and syntax validation pass.
 
-- [ ] **Step 4: Commit the Workflow diagnostic improvement**
+- [x] **Step 4: Commit the Workflow diagnostic improvement**
 
 ```bash
 cd workflow
@@ -214,26 +214,32 @@ git commit -m "test: pin fluentbit delivery and capture failure evidence"
 - Consumes: Tasks 1–3 implementations and focused verification.
 - Produces: verified subsystem registry entries and complete run evidence.
 
-- [ ] **Step 1: Run component acceptance**
+- [x] **Step 1: Run component acceptance**
 
 Run: `cd fluentbit && make test && make test-chart && make test-e2e-unit && PROFILE=extended _tests/fluentbit-e2e.sh`
 
 Expected: unit/style/chart checks pass and all six real-image scenarios (`install ship routing prefix restart retry`) pass with the required injected environment.
 
-- [ ] **Step 2: Run Workflow acceptance**
+- [x] **Step 2: Run Workflow acceptance**
 
 Run: `cd workflow && PROFILE=extended E2E_KEEP=1 _tests/platform-e2e.sh`
 
 Expected: all 13 scenarios pass, including a unique-marker `fluentbit-logs` hit. Keep artifacts on failure; if the host cannot execute the full profile, use the normal Woodpecker cron/tag path and record that local full-profile verification was unavailable instead of claiming success.
 
-- [ ] **Step 3: Record evidence and update statuses**
+- [x] **Step 3: Record evidence and update statuses**
 
 Update the global design header and the global registry's FluentBit and Workflow rows to `implemented` only after both preceding steps pass. Record the commands, scenario counts, pipeline/run identifiers where available, and any remaining limitations without historical narrative in normative sections.
 
-- [ ] **Step 4: Commit acceptance evidence**
+- [x] **Step 4: Commit acceptance evidence**
 
 ```bash
 cd workflow
 git add docs/specs/2026-12-12-platform-log-delivery-reliability-design.md docs/plans/2026-12-12-platform-log-delivery-reliability.md
 git commit -m "docs: record platform log delivery verification"
 ```
+
+## Acceptance evidence
+
+- `cd fluentbit && make test && make test-chart && make test-e2e-unit && PROFILE=extended _tests/fluentbit-e2e.sh`: Woodpecker pipeline #671 at `494617c22c8f0037dc8211bd88b577858661ad80` passed the unit, chart, image, manifest, and extended gates. The extended log records `scenario passed` for `install`, `ship`, `routing`, `prefix`, `restart`, and `retry`, followed by `all scenarios passed`.
+- `cd workflow && PROFILE=extended _tests/platform-e2e.sh`: the normal Woodpecker cron path ran pipeline #918 at `1d9f7a655f07b0b8eefebe206ffc7169b99054d5`. Its extended log records all 13 scenario PASS lines, including the exact current-run FluentBit marker and the intentional `RUN exit 1` after a successful app-scoped base pull. Core smoke and chart publication also passed.
+- `cd workflow && make test-e2e-lib`: 114 checks passed with zero failures. Local full-profile execution was not used as acceptance evidence; the approved Woodpecker path provided the complete run.

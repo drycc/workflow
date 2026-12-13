@@ -1,7 +1,7 @@
 # Platform Log Delivery Reliability Design
 
 **Date:** 2026-12-12
-**Status:** not implemented
+**Status:** implemented
 
 ## 1. Intent
 
@@ -100,8 +100,8 @@ Workflow's integrated diagnostics and extended verification.
 
 | Subsystem | Responsibility and authoritative component design | Status | Notes |
 | --- | --- | --- | --- |
-| FluentBit output and component E2E | `fluentbit/docs/specs/2026-12-07-fluentbit-e2e-design.md`: callback return codes, ingest response validation, transient-failure scenario, and collector diagnostics | not implemented | Component implementation and focused live verification are required. |
-| Workflow platform E2E | `docs/specs/2026-12-06-platform-e2e-design.md`: current-run log assertion and CI failure evidence | not implemented | Full extended verification is required. |
+| FluentBit output and component E2E | `fluentbit/docs/specs/2026-12-07-fluentbit-e2e-design.md`: callback return codes, ingest response validation, transient-failure scenario, and collector diagnostics | implemented | Pipeline #671 at `494617c22c8f0037dc8211bd88b577858661ad80` passed unit/style/chart verification and all six real-image scenarios: `install ship routing prefix restart retry`. |
+| Workflow platform E2E | `docs/specs/2026-12-06-platform-e2e-design.md`: current-run log assertion and CI failure evidence | implemented | Pipeline #918 at `1d9f7a655f07b0b8eefebe206ffc7169b99054d5` passed core smoke, chart publication, and all 13 extended scenarios, including exact-marker `fluentbit-logs` and the intentional `RUN exit 1` build failure. |
 
 The global document owns only the cross-component delivery and acceptance
 contract. FluentBit owns its callback implementation; Workflow owns the
