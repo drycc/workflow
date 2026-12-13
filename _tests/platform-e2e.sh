@@ -212,7 +212,7 @@ volume_data_web_mounted() {
 scenario_git_push_build() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
-  push_base_image
+  push_base_image "$app"
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
   configure_git_remote
   start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
@@ -615,23 +615,38 @@ scenario_full_umbrella() {
 }
 
 # scenario_fluentbit_logs: prove the FluentBit collection data plane delivers
-# container stdout into Quickwit. The assertion queries the searcher directly:
-# the Controller's quickwit proxy enforces a Passport-introspected
+# this run's container stdout into Quickwit. A short-lived BusyBox Pod emits a
+# UUID that cannot match an earlier run. The server-side query filters on the
+# marker Pod name, and the predicate also requires a returned hit from exactly
+# that Pod whose log.strip() is exactly the marker; Quickwit's own search logs
+# and num_hits alone cannot pass. The assertion queries the searcher directly
+# because the Controller's quickwit proxy enforces a Passport-introspected
 # controller:logs scope that the seeded headless token cannot satisfy. The
-# platform logs-drycc index is used because the sample busybox httpd does not
-# guarantee application access logs. The bounded poll absorbs FluentBit flush
-# intervals and Quickwit commit lag.
+# bounded poll absorbs FluentBit flush intervals and Quickwit commit lag.
 scenario_fluentbit_logs() {
+  local marker pod query
+  marker=$(python3 -c 'import uuid; print(uuid.uuid4())') \
+    || fail "could not generate the FluentBit delivery marker"
+  pod="drycc-fluentbit-marker-$marker"
+  query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  kubectl -n "$PLATFORM_NAMESPACE" run "$pod" \
+    --image="$BUSYBOX_IMAGE" --restart=Never --image-pull-policy=IfNotPresent \
+    --command -- sh -c "printf '%s\n' '$marker'" > /dev/null \
+    || fail "could not create the FluentBit marker Pod $pod"
+
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-quickwit-searcher 17280 7280
-  wait_for 600 quickwit_index_has_hits logs-drycc \
-    || fail "Quickwit index logs-drycc had no FluentBit-collected log hits within 600s"
-  curl -fsS --max-time 10 --get \
-    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
-    "http://127.0.0.1:17280/api/v1/logs-drycc/search" \
-    > "$E2E_TMP/fluentbit-logs-search.json" \
-    || fail "could not record the Quickwit search response for logs-drycc"
+  if ! wait_for 600 quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+    quickwit_last_search_diagnostic
+    fail "Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s"
+  fi
+  cp "$E2E_TMP/quickwit-last-search-response.json" \
+    "$E2E_TMP/fluentbit-logs-search.json" \
+    || fail "could not save the validated Quickwit search response for marker $marker in logs-drycc"
+  kubectl -n "$PLATFORM_NAMESPACE" delete pod "$pod" \
+    --ignore-not-found --wait=true --timeout=180s > /dev/null \
+    || fail "could not delete the FluentBit marker Pod $pod after its record was indexed"
   stop_port_forward
-  log "Quickwit index logs-drycc returns FluentBit-collected platform logs"
+  log "Quickwit index logs-drycc returns this run's FluentBit-delivered marker $marker"
 }
 
 # scenario_upgrade: exercise the documented no-change helm upgrade with exactly
@@ -709,11 +724,11 @@ scenario_failure() {
     fail "drycc releases failed for $app before the intentional build failure"
   fi
   printf '%s\n' "$releases_before" > "$E2E_TMP/failure-releases-before.txt"
-  push_base_image
+  push_base_image "$app"
   start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
   E2E_CLI_APP="$app" configure_git_remote
-  cat > "$E2E_TMP/app/Dockerfile" << 'EOF'
-FROM 127.0.0.1:5555/e2e/base:latest
+  cat > "$E2E_TMP/app/Dockerfile" << EOF
+FROM 127.0.0.1:5555/$app/$app:base
 RUN exit 1
 EOF
   git -C "$E2E_TMP/app" add Dockerfile \

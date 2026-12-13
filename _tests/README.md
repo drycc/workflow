@@ -24,6 +24,16 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
   and is installed with the same settings as `install.sh`; set
   `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
+### Image freshness
+
+Before saving and loading an image into kind, the harness always runs
+`podman pull` for mutable `:canary`, `:latest`, and `:latest-*` references,
+even if the tag already exists locally. Normal versioned tags and digest-pinned
+references retain pull-only-when-absent behavior, so offline or reused fixtures
+do not gain needless pulls. Chart and image versions must agree: a newly
+resolved chart can require behavior that is absent from a stale binary cached
+under a mutable tag.
+
 ### CI agent requirements
 
 The pipeline runs on a dedicated Woodpecker agent labeled `type: e2e`.
@@ -72,18 +82,38 @@ keyrings instead of consuming one per container. The harness still checks the
 quota before creating the outer Podman node and warns when it is tight. The
 harness itself never requires root.
 
-Podman also limits each kind node to 2048 PIDs by default. The full umbrella
-exceeded that limit and runc failed with `resource temporarily unavailable`.
+The full platform requires larger PID and nofile limits than Podman's defaults.
 Following kind's rootless guidance, the harness writes a run-local
 `containers.conf` with `pids_limit = 65536` and sets `CONTAINERS_CONF` only for
-`kind create cluster`; it never edits the host's containers configuration. A
-reused node retains its existing limit, so use a fresh run if that node was
-created with the lower default.
+`kind create cluster`. After creation and on every reuse, it resolves the node's
+image and runs that image's `ctr -n k8s.io oci spec` to generate a base OCI spec.
+The spec preserves all unrelated content and sets one `RLIMIT_NOFILE` entry to
+soft and hard 65536. The harness installs it as `/etc/containerd/cri-base.json`,
+sets `base_runtime_spec` in the CRI table of `/etc/containerd/config.toml`,
+restarts containerd, and waits for the node to become Ready. This does not edit
+host container or containerd configuration, add capabilities, or pin a node
+image tag.
+
+On both creation and reuse, the harness reads and logs the kind node's
+`/proc/sys/fs/inotify/max_user_instances`. A value below 1024 is raised as
+persistent production configuration: the harness writes
+`/etc/sysctl.d/99-drycc-inotify.conf` inside the node with
+`fs.inotify.max_user_instances = 1024` and applies it with `sysctl -w`. A value
+of at least 1024 is logged and left unchanged. Repeated setup is idempotent;
+normal cleanup never restores an original value or removes the formal file, so
+a reused node retains the configuration. This supports the production
+FluentBit `Inotify_Watcher: true` setting without changing the host's own
+`/etc/sysctl.d` or adding capabilities.
 
 The CLI scenarios acquire `workflow-cli` from `CLI_BIN`, a sibling source
 checkout when Go is available, or the published CLI image. Later build scenarios
 also need nested-privileged-container support for the Builder/Imagebuilder pods.
 The imagebuilder build pod is privileged; the CI `type: e2e` agent must allow that.
+Each build scenario pushes its sample base as `<app>/<app>:base` and renders
+`FROM 127.0.0.1:5555/<app>/<app>:base`, keeping the base inside the current app
+repository allowed by the imagebuilder gateway. The dedicated `base` tag does
+not collide with build output tags, and the intentional-failure app uses its own
+base so the build reaches `RUN exit 1`.
 
 ## Usage
 
@@ -127,8 +157,8 @@ from `charts/workflow`, and installs it into `drycc`. Once every workload and
 upgrade Job is Ready, it installs `csi-s3`, creates StorageClass `s3-rwx`, and
 runs a busybox Pod that writes and reads a marker through a real GeeseFS
 ReadWriteMany mount before checking PV cleanup. Finally it asserts the Gateway
-is `Accepted` and `Programmed`, the Registry answers 401 on `/v2/`, Passport DNS
-resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
+is `Accepted` and `Programmed`, the Registry answers 401 on HTTPS `/v2/`, Passport
+DNS resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
 
 After the route proof, `redeploy` pushes a second commit from the same sample
@@ -150,10 +180,19 @@ The extended scenarios then run in this order:
    with the runtime values generated from `values-extended.yaml`. In addition to
    the core readiness checks, it requires Grafana, FluentBit, and the
    VictoriaMetrics agent/insert/select/storage workloads to be Ready.
-2. `fluentbit-logs` polls the Quickwit `logs-drycc` index through the forwarded
-   searcher until FluentBit-delivered platform container logs are searchable,
-   absorbing flush and commit lag with a bounded wait. The platform index is
-   used because the sample busybox httpd does not guarantee access logs.
+2. `fluentbit-logs` creates a short-lived BusyBox Pod in `drycc` using the
+   preloaded `docker.io/library/busybox:1.37` image. The Pod prints a UUID to
+   stdout. The scenario polls Quickwit `logs-drycc` through the forwarded
+   searcher with a server-side query that filters `kubernetes.pod_name` to the
+   exact marker Pod and searches for the marker, absorbing FluentBit flush and
+   commit lag with a bounded wait. The predicate examines up to 100 returned
+   hits and additionally requires exact `kubernetes.pod_name` equality with
+   that Pod and `hit.log.strip()` equality with the marker. An arbitrary or
+   stale platform log, Quickwit's own search-request log, or `num_hits` alone
+   cannot pass. The validated matching-hit response evidence, never the query,
+   is saved as `fluentbit-logs-search.json` before the marker Pod is deleted on
+   success; a timeout prints the last bounded transport/HTTP outcome and error
+   response. The helper does not add request data to that diagnostic.
 3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.
@@ -191,7 +230,7 @@ failover.
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
 | `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |
 | `CSI_S3_REPO_URL` | csi-s3 Helm repository (default `https://yandex-cloud.github.io/k8s-csi-s3/charts`). |
-| `BUSYBOX_IMAGE` | Preloaded DNS and GeeseFS mount-probe image (default `docker.io/library/busybox:1.37`). |
+| `BUSYBOX_IMAGE` | Preloaded DNS, GeeseFS mount-probe, and FluentBit marker-Pod image (default `docker.io/library/busybox:1.37`). |
 | `EG_CHARTS_URL` | Envoy Gateway OCI chart registry (default `oci://docker.io/envoyproxy`). |
 | `ENVOY_GATEWAY_VERSION` | Envoy Gateway release (default `v1.10.0`). |
 | `EG_CONTROLLER_IMAGE` / `EG_ENVOY_IMAGE` | Preloaded EG control-plane and Envoy data-plane images. |
@@ -214,9 +253,11 @@ failover.
   `ReadWriteMany` from this class.
 - Each app deploys to its own namespace.
 - The kind config patches containerd with a registry mirror for
-  `127.0.0.1:5555`: the in-cluster Registry proxy serves on the node hostPort
-  5555 and the Controller pulls app images as `127.0.0.1:5555/<app>:<tag>`,
-  which must be plain HTTP (the registry has no TLS in kind).
+  `127.0.0.1:5555`: the in-cluster Registry proxy serves plain HTTP on the node
+  hostPort 5555 and the Controller pulls app images as
+  `127.0.0.1:5555/<app>:<tag>`. Direct port-forwards to the Registry Deployment
+  instead use HTTPS; the E2E curl and Podman clients skip verification of its
+  generated certificate without disabling the Registry's Basic Auth checks.
 
 ## Failure artifacts
 
@@ -229,6 +270,19 @@ On failure the harness writes diagnostics to the run's temporary directory
 - `diagnostics/platform-resources.txt`, `platform-workloads.txt`,
   `platform-pods.yaml`, `helm-releases.txt`, `helm-status.txt`
 - `diagnostics/<component>.log` for the Controller, Passport, and Builder
+- `diagnostics/fluentbit-current.log`, `fluentbit-previous.log`, and
+  `fluentbit-pods.json` (termination state only; container environment values
+  are excluded). A missing previous container is recorded without aborting
+  diagnostic collection.
+- `diagnostics/quickwit-indexer.log` and `quickwit-searcher.log`
+- `quickwit-last-search-outcome.txt`, `quickwit-last-search-response.json`, and
+  `quickwit-last-search-error.txt` in the run directory. Response and error
+  files are bounded to 16 KiB and 4 KiB. Exact-marker success evidence is valid
+  JSON containing the original `num_hits` and only the validated matching hit's
+  `kubernetes.pod_name` and `log` fields, never the query. Valid empty or
+  nonmatching 2xx responses leave the error artifact empty; transport, non-2xx,
+  and malformed-response failures retain bounded diagnostics. CI prints only
+  the curl/HTTP outcome and bounded error, and never adds request data.
 
 The directory is printed on failure. Set `E2E_KEEP=1` to keep the cluster and
 the run directory for inspection; without it, cleanup deletes only the run's

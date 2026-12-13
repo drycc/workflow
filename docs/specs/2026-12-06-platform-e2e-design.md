@@ -5,17 +5,19 @@
 
 ## Verification evidence
 
-- Core profile (six scenarios): PASS locally in ~790 s and on Woodpecker
-  (workflow pipeline 885), gating umbrella publication.
-- Extended profile (ten scenarios: the six core plus full-umbrella, upgrade,
-  tls, failure): PASS locally in 1207 s on 2026-12-07.
-- Runner: rootless podman + kind, privileged imagebuilder and csi-s3/GeeseFS
-  RWX, containerd HTTP mirror for `127.0.0.1:5555`, CoreDNS rewrite for
-  `drycc-passport.<platformDomain>`.
-- Component fixes this suite required before the journey could pass:
-  Controller `9d4a0675` (build-hook loopback regression) and `f4268b28`
-  (upgrade-Job recreation); the umbrella values sync (`d877b182`) and the
-  install.sh Envoy data-plane fixes.
+- Core profile (eight scenarios): PASS on Woodpecker pipeline #919 at
+  `0ad44aeca7bacc970ae6bc0a139fc40babd5ebe6`.
+- Extended profile (13 scenarios: the eight core plus full-umbrella,
+  fluentbit-logs, upgrade, tls, and failure): PASS on Woodpecker pipeline #920
+  at the same commit, together with chart publication. The FluentBit assertion
+  matched the current run's exact marker Pod and stripped log payload
+  `4cee5d3f-92fe-4736-8f28-365e7776ab36`; the failure scenario pulled its
+  app-scoped base and reached the intentional `RUN exit 1`.
+- The fake-binary suite passes 114 checks with zero failures.
+- Runner: Podman + kind, privileged imagebuilder and csi-s3/GeeseFS RWX,
+  containerd HTTP mirror for `127.0.0.1:5555`, CoreDNS rewrite for
+  `drycc-passport.<platformDomain>`, and direct Registry HTTPS checks with
+  certificate verification disabled only in the E2E clients.
 
 ## 1. Purpose
 
@@ -56,10 +58,10 @@ removed; this suite replaces it inside the repository that owns integration.
   whose rolling update serves a new HTTP marker, the log data plane (CLI
   websocket streaming plus Controller event logs searchable in Quickwit),
   scale, destroy.
-- Extended proves: the full umbrella (observability components),
-  FluentBit-collected container logs searchable in Quickwit, a repeated
-  upgrade, TLS certificate/listener programming through cert-manager, and API
-  validation plus a failing-build path.
+- Extended proves: the full umbrella (observability components), a unique
+  current-run container stdout marker delivered by FluentBit and searchable in
+  Quickwit, a repeated upgrade, TLS certificate/listener programming through
+  cert-manager, and API validation plus a failing-build path.
 - Every assertion crosses a real boundary; the suite is self-contained in the
   Workflow repository and does not use `install.sh` (which targets k3s on
   real nodes).
@@ -113,11 +115,31 @@ removed; this suite replaces it inside the repository that owns integration.
 - The kind node's containerd is configured to pull `127.0.0.1:5555` over plain
   HTTP: the Controller records app images as `127.0.0.1:5555/<app>:<tag>` and
   the Registry proxy DaemonSet serves pulls on that host port.
-- Podman's default 2048-PID limit is too small for the full platform node. The
-  harness follows kind's rootless guidance with a run-local `containers.conf`
-  (`pids_limit = 65536`) passed through `CONTAINERS_CONF` only to `kind create
-  cluster`; it does not edit host configuration. Reused nodes keep their original
-  limit, so an extended verification of this behavior needs a fresh node.
+- Before saving and loading an image into kind, the harness always pulls mutable
+  `:canary`, `:latest`, and `:latest-*` references, even when they already exist
+  locally. Normal versioned tags and digest-pinned references are pulled only
+  when absent, preserving offline and reused fixtures without needless pulls.
+  Chart and image versions must agree because a newly resolved chart can
+  require behavior absent from a stale binary cached under a mutable tag.
+- The full platform requires larger PID and nofile limits than Podman's defaults.
+  The harness follows kind's rootless guidance with a run-local `containers.conf`
+  containing `pids_limit = 65536`, passed through `CONTAINERS_CONF` only to
+  `kind create cluster`. On both create and reuse, it resolves the node image,
+  runs that image's `ctr -n k8s.io oci spec`, and preserves the resulting OCI
+  spec except for one `RLIMIT_NOFILE` entry with soft and hard values of 65536.
+  It copies the spec to `/etc/containerd/cri-base.json`, idempotently sets
+  `base_runtime_spec` in the CRI table of `/etc/containerd/config.toml`, restarts
+  containerd, and waits for node Ready. It does not edit host configuration, add
+  capabilities, or hardcode a node image tag.
+- On both create and reuse, the harness reads and logs the kind node's
+  `/proc/sys/fs/inotify/max_user_instances`. Below 1024, it writes
+  `/etc/sysctl.d/99-drycc-inotify.conf` inside the node with
+  `fs.inotify.max_user_instances = 1024` and applies the value with `sysctl -w`.
+  At or above 1024, it makes no change. The formal file and effective value are
+  persistent production configuration for FluentBit's `Inotify_Watcher: true`;
+  repeated setup is idempotent, and cleanup does not restore an original value
+  or remove the file. The host's own `/etc/sysctl.d` is never modified and no
+  capabilities are added.
 - The umbrella wires Passport with `http://drycc-passport.<platformDomain>`
   for both the Controller and the Builder. On kind that name has no DNS, so
   the harness adds a CoreDNS rewrite from `drycc-passport.<platformDomain>` to
@@ -161,13 +183,18 @@ removed; this suite replaces it inside the repository that owns integration.
 - CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and
   `DRYCC_WORKSPACE` (the CLI's documented environment path); the admin token
   is seeded in the Controller and the workspace is created through the CLI.
-- The sample app is container-mode with a `Dockerfile` whose base image is
+- Each sample app is container-mode with a `Dockerfile` whose base image is
   pushed into the in-cluster Registry by the harness (the kind node cannot
-  reach Docker Hub). The Dockerfile uses
-  `FROM 127.0.0.1:5555/e2e/base:latest`: inside the imagebuilder pod that
-  address is the build's own Caddy proxy to the Registry, which is the only
-  registry the build logs in to. The Dockerfile listens on the Controller's
-  default container port (5000) because no `PORT` override is necessary.
+  reach Docker Hub). For app `<app>`, the Dockerfile uses
+  `FROM 127.0.0.1:5555/<app>/<app>:base`: inside the imagebuilder pod that
+  address is the build's own repository-scoped Caddy proxy to the Registry.
+  The base and build output therefore share the current app repository, while
+  the dedicated `base` tag cannot collide with `latest`, `cache`, or Git tags.
+  Do not use a shared cross-repository base, add a gateway exception, or require
+  an external base registry. The intentional-failure app uses its own base so
+  its build reaches the deliberate `RUN exit 1`. The Dockerfile listens on the
+  Controller's default container port (5000) because no `PORT` override is
+  necessary.
 - The Builder/Imagebuilder run privileged nested podman; the first real run
   must verify the CI `type: e2e` agent supports it.
 - Host kind/helm are authoritative and recorded; helm v3 and v4 accepted.
@@ -348,11 +375,27 @@ does not expose (for example the app's HTTP response).
    - Assert the added FluentBit/Grafana/VictoriaMetrics workloads and all core
      components are Ready; record the resolved chart versions.
 10. `fluentbit-logs`
-    - Poll the Quickwit `logs-drycc` index through the forwarded searcher until
-      FluentBit-delivered platform container logs are searchable; the bounded
-      wait absorbs FluentBit flush intervals and Quickwit commit lag. The
-      platform index is used because the sample busybox httpd does not
-      guarantee application access logs.
+    - Generate a UUID and create `drycc-fluentbit-marker-<uuid>` in `drycc`
+      with the preloaded `docker.io/library/busybox:1.37` image,
+      `imagePullPolicy=IfNotPresent`, and `restart=Never`. Its command prints
+      the UUID once to stdout, producing a real container log for FluentBit.
+    - Poll Quickwit `logs-drycc` through the forwarded searcher with a
+      server-side query that filters `kubernetes.pod_name` to the exact marker
+      Pod and searches for the marker; the bounded wait absorbs FluentBit flush
+      intervals and Quickwit commit lag. Examine up to 100 returned hits and
+      additionally require exact `kubernetes.pod_name` equality with the marker
+      Pod and `hit.log.strip()` equality with the marker. Arbitrary or stale
+      platform log hits, Quickwit's own search-request logs, and `num_hits`
+      alone do not pass. Save bounded valid JSON containing the original `num_hits`
+      and only the validated matching hit's `kubernetes.pod_name` and `log`
+      fields as `fluentbit-logs-search.json` before deleting the marker Pod on
+      success. This retained artifact is matching-hit response evidence, never
+      the query.
+    - On timeout, print only the last curl exit, HTTP status, and bounded error
+      response. Missing indexes, empty results, and commit lag remain retryable
+      throughout the wait. Valid empty and nonmatching 2xx responses do not
+      copy their successful payloads into the error artifact; transport,
+      non-2xx, and malformed-response failures retain bounded diagnostics.
 11. `upgrade`
    - Run the documented upgrade path again (`helm upgrade` with the same chart
      and runtime values) and assert components stay Ready.
@@ -378,8 +421,14 @@ does not expose (for example the app's HTTP response).
 
 - Assert real CLI output, real Kubernetes objects, real HTTP, and real chart
   releases; never internal component state.
+- Log-delivery assertions require the current run's unique marker from real
+  container stdout, with exact marker-Pod metadata and stripped-log equality.
+  An existing index, unrelated positive hit, or aggregate hit count is not
+  enough.
 - Bounded waits; no fixed sleeps. The umbrella `--wait` has a long timeout.
-- Never print tokens, passwords, or keys.
+- Never print tokens, passwords, keys, request bodies, or authorization data.
+  Quickwit failure output is limited to the last curl/HTTP outcome and a
+  bounded error response.
 
 ### 8.6 Diagnostics and cleanup
 
@@ -387,6 +436,11 @@ does not expose (for example the app's HTTP response).
 - On failure, dump `helm status`, all Pods/Events, the app namespace, the
   Controller/Builder/Passport logs, the Gateway/route status, and the CLI
   config (redacted).
+- Also collect bounded FluentBit current and `--previous` logs, Quickwit
+  indexer/searcher logs, and FluentBit Pod JSON reduced to container
+  current/last termination state. Print key tails to CI. Missing previous logs
+  are best-effort evidence and must not mask the original failure; container
+  environment values are excluded.
 - Cleanup deletes only the run's kind cluster and temp directory.
 
 ### 8.7 CI and local entry points

@@ -110,15 +110,29 @@ kind_load_retry() {
   return 1
 }
 
-# kind_load_image <image>: pull on the host if absent, then load into this
-# run's kind cluster so pods never depend on in-cluster registry egress.
-# `kind load docker-image` shells out to the docker CLI for the host-side
+# kind_load_image <image>: refresh non-digest mutable :canary, :latest, and
+# :latest-* tags on every run, but pull normal versioned tags and every
+# digest-pinned reference only when absent, regardless of its tag. Chart and
+# image versions must agree because a
+# stale mutable image can lack behavior required by the published chart.
+# Load into this run's kind cluster so pods never depend on in-cluster registry
+# egress. `kind load docker-image` shells out to the docker CLI for the host-side
 # inspect/save even under the podman provider, so save a docker-archive with
 # podman and load that instead.
 kind_load_image() {
   local image=$1
   log "preload image $image into kind cluster $CLUSTER"
-  podman image exists "$image" || podman pull "$image"
+  case "$image" in
+    *@sha256:*)
+      podman image exists "$image" || podman pull "$image"
+      ;;
+    *:canary|*:latest|*:latest-*)
+      podman pull "$image"
+      ;;
+    *)
+      podman image exists "$image" || podman pull "$image"
+      ;;
+  esac
   local archive
   archive="$E2E_TMP/$(printf '%s' "$image" | tr '/:@' '___').tar"
   podman save --format docker-archive -o "$archive" "$image" > /dev/null
@@ -1122,16 +1136,17 @@ persistentvolume_gone() {
   ! kubectl get persistentvolume "$1" > /dev/null 2>&1
 }
 
-# registry_requires_auth: an unauthenticated GET /v2/ answers 401 through a
-# local port-forward (the Registry Service is headless, so forward the
-# Deployment).
+# registry_requires_auth: an unauthenticated HTTPS GET /v2/ answers 401 through
+# a local port-forward (the Registry Service is headless, so forward the
+# Deployment). The kind-only probe skips verification of the generated Registry
+# certificate while preserving the HTTPS and Basic Auth contract.
 registry_requires_auth() {
   local code
   # Local 5002: host port 5000 is commonly occupied by development services,
   # and 5001 belongs to the registry push/tag forwards.
   start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5002 5000 \
     || return 1
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:5002/v2/) \
+  code=$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:5002/v2/) \
     || code=
   stop_port_forward
   [ "$code" = "401" ]
@@ -1541,11 +1556,16 @@ start_tcp_port_forward() {
 
 # ------------------------------------------------------- build/release helpers
 
-# push_base_image: make the sample app's tiny BusyBox base available through
-# the same in-cluster Registry address the privileged imagebuilder uses. The
-# Registry Service is headless, so forward its Deployment on a separate port.
+# push_base_image <app>: make the sample app's tiny BusyBox base available in
+# the current app repository, which is the only repository the imagebuilder
+# gateway may read. The dedicated base tag cannot collide with build output.
 push_base_image() {
   require_cmd base64 podman
+  local app=${1:-}
+  [ -n "$app" ] || fail "push_base_image requires an app name"
+  local push_image="127.0.0.1:5001/$app/$app:base"
+  local build_image="127.0.0.1:5555/$app/$app:base"
+  # The Registry Service is headless, so forward its Deployment on a separate port.
   start_port_forward "$PLATFORM_NAMESPACE" deployment/drycc-registry 5001 5000
   local status=0
   (
@@ -1556,14 +1576,14 @@ push_base_image() {
         -o jsonpath='{.data.password}' | base64 --decode) &&
       [ -n "$username" ] && [ -n "$password" ] &&
       podman pull "$BUSYBOX_IMAGE" &&
-      podman tag "$BUSYBOX_IMAGE" 127.0.0.1:5001/e2e/base:latest &&
+      podman tag "$BUSYBOX_IMAGE" "$push_image" &&
       printf '%s' "$password" | podman login --tls-verify=false \
         --username "$username" --password-stdin 127.0.0.1:5001 &&
-      podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest
+      podman push --tls-verify=false "$push_image"
   ) || status=$?
   stop_port_forward
-  [ "$status" -eq 0 ] || fail "could not push $BUSYBOX_IMAGE as the in-cluster e2e/base image"
-  log "pushed the sample base image to 127.0.0.1:5555/e2e/base:latest"
+  [ "$status" -eq 0 ] || fail "could not push $BUSYBOX_IMAGE as $build_image"
+  log "pushed the sample base image to $build_image"
 }
 
 # configure_git_remote: register a fresh SSH key through the real CLI and
@@ -1589,6 +1609,8 @@ configure_git_remote() {
   mkdir -p "$app_dir"
   cp -R "$E2E_REPO_ROOT/_tests/sample-app/." "$app_dir/" \
     || fail "could not copy the sample app into $app_dir"
+  sed -i "s|^FROM .*|FROM 127.0.0.1:5555/$app/$app:base|" "$app_dir/Dockerfile" \
+    || fail "could not set the app-scoped base image in $app_dir/Dockerfile"
   git -C "$app_dir" init -b master > /dev/null \
     || fail "could not initialize the sample app repository"
   git -C "$app_dir" config user.name "Drycc E2E"
@@ -1691,8 +1713,9 @@ dump_imagebuild_pod_logs() {
   done <<< "$pods"
 }
 
-# assert_registry_tag <app> <shortsha>: query the authenticated v2 API for the
-# actual repository/tag. Keep only non-secret tag JSON as run evidence.
+# assert_registry_tag <app> <shortsha>: query the authenticated HTTPS v2 API for
+# the actual repository/tag. Keep only non-secret tag JSON as run evidence. The
+# kind-only query skips verification of the generated Registry certificate.
 assert_registry_tag() {
   local app=$1 shortsha=$2 status=0
   local response="$E2E_TMP/registry-tags-response.json"
@@ -1704,8 +1727,8 @@ assert_registry_tag() {
       password=$(kubectl -n "$PLATFORM_NAMESPACE" get secret registry-secret \
         -o jsonpath='{.data.password}' | base64 --decode) &&
       [ -n "$username" ] && [ -n "$password" ] &&
-      curl -fsS --max-time 30 --user "$username:$password" \
-        "http://127.0.0.1:5001/v2/$app/$app/tags/list" > "$response"
+      curl -k -fsS --max-time 30 --user "$username:$password" \
+        "https://127.0.0.1:5001/v2/$app/$app/tags/list" > "$response"
   ) || status=$?
   if [ "$status" -eq 0 ]; then
     python3 - "$response" "$app" "$shortsha" << 'PY' > /dev/null || status=$?
@@ -1848,26 +1871,147 @@ PY
   log "Deployment/$app-web is Ready with image $deployment_image"
 }
 
-# quickwit_index_has_hits <index>: silent bounded-wait predicate for the log
-# data plane. Queries the Quickwit searcher directly on its forwarded port:
-# the Controller's /v2/quickwit proxy enforces the controller:logs OAuth scope
+# quickwit_index_has_hits <index> [query] [expected_pod expected_log]: silent
+# bounded-wait predicate for the log data plane. With an expected Pod and log,
+# up to 100 returned hits are examined for exact kubernetes.pod_name equality
+# and log.strip() equality instead of accepting the aggregate hit count alone.
+# Queries the Quickwit searcher directly on its forwarded port: the
+# Controller's /v2/quickwit proxy enforces the controller:logs OAuth scope
 # through Passport introspection, which the locally seeded E2E token cannot
-# satisfy. A missing index (HTTP 404 before the first ingest) or an empty
-# result keeps polling instead of passing or aborting.
+# satisfy. A missing index (HTTP 404 before the first ingest), an empty result,
+# and commit lag keep polling instead of passing or aborting. Each attempt
+# replaces the persisted last outcome. Exact matches retain bounded JSON with
+# the original num_hits and only the validated hit's Pod and log fields. Valid
+# empty/nonmatching responses leave the error artifact empty, and the helper
+# does not add request data to the diagnostic files.
 quickwit_index_has_hits() {
-  local index=$1
-  curl -fsS --max-time 10 --get \
-    --data-urlencode 'query=*' --data-urlencode 'max_hits=1' \
-    "http://127.0.0.1:17280/api/v1/$index/search" 2> /dev/null | python3 -c '
+  local index=$1 query=${2:-'*'} expected_pod=${3:-} expected_log=${4:-}
+  local max_hits=1
+  if [ -n "$expected_pod" ]; then
+    max_hits=100
+  fi
+  local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"
+  local response="$E2E_TMP/quickwit-last-search-response.json"
+  local error="$E2E_TMP/quickwit-last-search-error.txt"
+  local raw_response="$response.next" raw_error="$error.next"
+  local validated_response="$response.validated"
+  local http_status curl_exit=0 parse_status=0
+  rm -f "$raw_response" "$raw_error" "$validated_response"
+  http_status=$(curl -sS --max-time 10 --get \
+    --data-urlencode "query=$query" --data-urlencode "max_hits=$max_hits" \
+    -o "$raw_response" -w '%{http_code}' \
+    "http://127.0.0.1:17280/api/v1/$index/search" 2> "$raw_error") \
+    || curl_exit=$?
+  [ -n "$http_status" ] || http_status=000
+  printf 'curl_exit=%s\nhttp_status=%s\n' "$curl_exit" "$http_status" > "$outcome"
+  if [ -f "$raw_response" ]; then
+    head -c 16384 "$raw_response" > "$response"
+  else
+    : > "$response"
+  fi
+  if [ -f "$raw_error" ]; then
+    head -c 4096 "$raw_error" > "$error"
+  else
+    : > "$error"
+  fi
+  if [ "$curl_exit" -ne 0 ]; then
+    rm -f "$raw_response" "$raw_error"
+    return 1
+  fi
+  case "$http_status" in
+    2??) ;;
+    *)
+      if [ -f "$raw_response" ]; then
+        head -c 4096 "$raw_response" > "$error"
+      fi
+      rm -f "$raw_response" "$raw_error"
+      return 1
+      ;;
+  esac
+  python3 - "$raw_response" "$expected_pod" "$expected_log" \
+    > "$validated_response" 2> /dev/null << 'PY' || parse_status=$?
 import json
 import sys
 
+# Valid empty and nonmatching responses are retryable without error evidence;
+# malformed responses use a distinct status so their bounded body can be kept.
 try:
-    data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-sys.exit(0 if data.get("num_hits", 0) > 0 else 1)
-'
+    with open(sys.argv[1]) as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("search response is not an object")
+    num_hits = data.get("num_hits", 0)
+    if num_hits <= 0:
+        sys.exit(1)
+except (OSError, TypeError, ValueError):
+    sys.exit(2)
+expected_pod, expected_log = sys.argv[2:]
+if not expected_pod:
+    sys.exit(0)
+hits = data.get("hits", [])
+if not isinstance(hits, list):
+    sys.exit(2)
+for hit in hits:
+    if not isinstance(hit, dict):
+        continue
+    kubernetes = hit.get("kubernetes", {})
+    log = hit.get("log")
+    if (isinstance(kubernetes, dict)
+            and kubernetes.get("pod_name") == expected_pod
+            and isinstance(log, str) and log.strip() == expected_log):
+        evidence = {
+            "num_hits": num_hits,
+            "hits": [{
+                "kubernetes": {"pod_name": kubernetes["pod_name"]},
+                "log": log,
+            }],
+        }
+        encoded = json.dumps(evidence, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) + 1 > 16384:
+            sys.exit(3)
+        sys.stdout.write(encoded + "\n")
+        sys.exit(0)
+sys.exit(1)
+PY
+  case "$parse_status" in
+    0)
+      if [ -n "$expected_pod" ]; then
+        mv "$validated_response" "$response" || parse_status=$?
+      fi
+      ;;
+    1)
+      : > "$error"
+      ;;
+    2)
+      if [ ! -s "$raw_error" ] && [ -f "$raw_response" ]; then
+        head -c 4096 "$raw_response" > "$error"
+      fi
+      ;;
+    *)
+      printf 'Validated Quickwit search evidence exceeded 16 KiB.\n' > "$error"
+      ;;
+  esac
+  rm -f "$raw_response" "$raw_error" "$validated_response"
+  [ "$parse_status" -eq 0 ]
+}
+
+# quickwit_last_search_diagnostic: print only the last search outcome and its
+# already-bounded error evidence. The helper does not add the search
+# query, request headers, or a successful log payload to that output.
+quickwit_last_search_diagnostic() {
+  local outcome="$E2E_TMP/quickwit-last-search-outcome.txt"
+  local error="$E2E_TMP/quickwit-last-search-error.txt"
+  if [ ! -f "$outcome" ]; then
+    printf 'Quickwit last search outcome is unavailable.\n' >&2
+    return 0
+  fi
+  printf '===== Quickwit last search outcome =====\n' >&2
+  cat "$outcome" >&2
+  if [ -s "$error" ]; then
+    printf '===== Quickwit last search error (bounded) =====\n' >&2
+    head -c 4096 "$error" >&2
+    printf '\n' >&2
+  fi
 }
 
 # app_ready_web_pod_name <app>: print one Ready web Pod name for log streaming.
@@ -1953,6 +2097,104 @@ ensure_node_registry_dns() {
     || fail "could not pin $host in the node /etc/hosts"
 }
 
+# configure_kind_inotify_instances records the node's inotify-instance limit
+# and persistently raises values below 1024. The formal sysctl file and its
+# effective value are production configuration and survive normal cleanup.
+configure_kind_inotify_instances() {
+  local node="$CLUSTER-control-plane" current
+  current=$(podman exec "$node" cat /proc/sys/fs/inotify/max_user_instances) \
+    || fail "could not read the kind node inotify instance limit"
+  log "kind node /proc/sys/fs/inotify/max_user_instances=$current"
+  if [ "$current" -ge 1024 ]; then
+    log "kind node inotify instance limit is sufficient; no change required"
+    return 0
+  fi
+  podman exec "$node" sh -c \
+    "mkdir -p /etc/sysctl.d && printf '%s\n' 'fs.inotify.max_user_instances = 1024' > /etc/sysctl.d/99-drycc-inotify.conf" \
+    || fail "could not write the kind node inotify sysctl configuration"
+  podman exec "$node" sysctl -w fs.inotify.max_user_instances=1024 \
+    || fail "could not apply the kind node inotify instance limit"
+}
+
+# install_kind_cri_base_spec gives nested Kubernetes containers sufficient
+# nofile soft and hard limits on both new and reused kind nodes. The resolved
+# node image supplies its own ctr and default OCI spec, so no node tag or host
+# containerd configuration is assumed.
+install_kind_cri_base_spec() {
+  local node="$CLUSTER-control-plane" node_image
+  local default_spec="$E2E_TMP/cri-base-default.json"
+  local base_spec="$E2E_TMP/cri-base.json"
+  local containerd_config="$E2E_TMP/containerd-config.toml"
+  node_image=$(podman inspect "$node" --format '{{.ImageName}}') \
+    || fail "could not resolve the kind node image"
+  [ -n "$node_image" ] || fail "the kind node image name is empty"
+  podman run --rm --entrypoint ctr "$node_image" -n k8s.io oci spec \
+    > "$default_spec" || fail "could not generate the kind node OCI spec"
+  python3 - "$default_spec" "$base_spec" << 'PY' \
+    || fail "could not set nofile limits in the kind node OCI spec"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    spec = json.load(stream)
+process = spec.setdefault("process", {})
+rlimits = process.setdefault("rlimits", [])
+updated = []
+seen_nofile = False
+for limit in rlimits:
+    if limit.get("type") == "RLIMIT_NOFILE":
+        if seen_nofile:
+            continue
+        seen_nofile = True
+        limit = dict(limit)
+        limit["soft"] = 65536
+        limit["hard"] = 65536
+    updated.append(limit)
+if not seen_nofile:
+    updated.append({"type": "RLIMIT_NOFILE", "soft": 65536, "hard": 65536})
+process["rlimits"] = updated
+with open(sys.argv[2], "w", encoding="utf-8") as stream:
+    json.dump(spec, stream, indent=2)
+    stream.write("\n")
+PY
+  podman cp "$base_spec" "$node:/etc/containerd/cri-base.json" \
+    || fail "could not copy the CRI base spec into the kind node"
+  podman exec "$node" cat /etc/containerd/config.toml > "$containerd_config" \
+    || fail "could not read the kind node containerd config"
+  python3 - "$containerd_config" << 'PY' \
+    || fail "could not configure the CRI base spec in the kind node"
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+section = '[plugins."io.containerd.grpc.v1.cri"]'
+headers = [index for index, line in enumerate(lines) if line.strip() == section]
+if len(headers) != 1:
+    raise SystemExit(f"expected exactly one {section} table")
+start = headers[0]
+end = len(lines)
+for index in range(start + 1, len(lines)):
+    if lines[index].lstrip().startswith("["):
+        end = index
+        break
+body = [
+    line for line in lines[start + 1:end]
+    if not re.match(r"^\s*base_runtime_spec\s*=", line)
+]
+lines[start + 1:end] = [
+    '  base_runtime_spec = "/etc/containerd/cri-base.json"\n',
+    *body,
+]
+path.write_text("".join(lines), encoding="utf-8")
+PY
+  podman cp "$containerd_config" "$node:/etc/containerd/config.toml" \
+    || fail "could not copy the containerd config into the kind node"
+  podman exec "$node" systemctl restart containerd \
+    || fail "could not restart containerd in the kind node"
+}
+
 setup_kind() {
   require_cmd podman kind kubectl helm curl python3
   # This harness always runs kind on podman, even on hosts that have the
@@ -1978,6 +2220,8 @@ setup_kind() {
   charts_host=${charts_host%%/*}
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
+    install_kind_cri_base_spec
+    configure_kind_inotify_instances
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
     ensure_node_registry_dns "$charts_host"
     return
@@ -2017,6 +2261,8 @@ EOF
   CONTAINERS_CONF="$containers_conf" \
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
+  install_kind_cri_base_spec
+  configure_kind_inotify_instances
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
   ensure_node_registry_dns "$charts_host"
 }
@@ -2058,6 +2304,46 @@ dump_diagnostics() {
       kubectl -n "$PLATFORM_NAMESPACE" logs "deployment/drycc-$component" --tail=80 \
         > "$dir/$component.log" 2>&1
     done
+    # Collector failures need both sides of a restart. Absent previous logs are
+    # evidence, not a diagnostic failure; every command remains best effort.
+    kubectl -n "$PLATFORM_NAMESPACE" logs -l app=drycc-fluentbit \
+      --tail=100 --prefix=true > "$dir/fluentbit-current.log" 2>&1
+    kubectl -n "$PLATFORM_NAMESPACE" logs -l app=drycc-fluentbit \
+      --previous --tail=100 --prefix=true > "$dir/fluentbit-previous.log" 2>&1
+    # Retain only termination-relevant Pod JSON, never container environment
+    # values or other Pod spec data that can carry credentials.
+    kubectl -n "$PLATFORM_NAMESPACE" get pods -l app=drycc-fluentbit -o json \
+      2> "$dir/fluentbit-pods-error.txt" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+items = []
+for pod in data.get("items", []):
+    statuses = []
+    for field in ("initContainerStatuses", "containerStatuses"):
+        for status in pod.get("status", {}).get(field, []):
+            statuses.append({
+                key: status[key]
+                for key in ("name", "ready", "restartCount", "state", "lastState")
+                if key in status
+            })
+    metadata = pod.get("metadata", {})
+    items.append({
+        "metadata": {"name": metadata.get("name"), "namespace": metadata.get("namespace")},
+        "containerStatuses": statuses,
+    })
+json.dump({"items": items}, sys.stdout, indent=2)
+sys.stdout.write("\n")
+' > "$dir/fluentbit-pods.json" 2>&1
+    local quickwit_role
+    for quickwit_role in indexer searcher; do
+      kubectl -n "$PLATFORM_NAMESPACE" logs -l "app=drycc-quickwit-$quickwit_role" \
+        --tail=100 --prefix=true > "$dir/quickwit-$quickwit_role.log" 2>&1
+    done
     if command -v helm > /dev/null 2>&1; then
       helm list -A > "$dir/helm-releases.txt" 2>&1
       helm status drycc -n "$PLATFORM_NAMESPACE" > "$dir/helm-status.txt" 2>&1
@@ -2066,6 +2352,11 @@ dump_diagnostics() {
     tail -n 20 "$dir/platform-resources.txt" >&2
     tail -n 20 "$dir/platform-workloads.txt" >&2
     tail -n 20 "$dir/events.txt" >&2
+    tail -n 40 "$dir/fluentbit-current.log" >&2
+    tail -n 40 "$dir/fluentbit-previous.log" >&2
+    tail -n 60 "$dir/fluentbit-pods.json" >&2
+    tail -n 40 "$dir/quickwit-indexer.log" >&2
+    tail -n 40 "$dir/quickwit-searcher.log" >&2
   fi
 }
 
