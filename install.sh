@@ -540,6 +540,7 @@ function check_juicefs {
 function install_juicefs {
   check_juicefs
   options=${1:-""}
+  echo -e "\\033[32m---> Start install juicefs...\\033[0m"
   kubectl create namespace juicefs-system >/dev/null 2>&1 || true
 
   # JuiceFS CSI driver: no chart-managed StorageClass, no dashboard
@@ -636,7 +637,7 @@ EOF
     --selector=pingcap.com/cluster=juicefs-meta --timeout=600s
 
   # discover the PD service the TiKV metaurl points at
-  pd_service=$(kubectl get svc --namespace juicefs-system -o name | grep -- '-pd' | head -1 | cut -d/ -f2)
+  pd_service=$(kubectl get svc --namespace juicefs-system -o name | grep -- '-pd' | head -1 | cut -d/ -f2 || true)
   if [[ -z "${pd_service}" ]] ; then
     echo -e "\\033[33m---> PD service not found for the JuiceFS metadata cluster...\\033[0m"
     exit 1
@@ -645,6 +646,14 @@ EOF
   # bucket on the platform's RustFS, credentials read from the live Secret
   accesskey=$(kubectl --namespace drycc get secret storage-creds -o jsonpath='{.data.accesskey}' | base64 -d)
   secretkey=$(kubectl --namespace drycc get secret storage-creds -o jsonpath='{.data.secretkey}' | base64 -d)
+  if [[ -z "${accesskey}" || -z "${secretkey}" ]] ; then
+    echo -e "\\033[33m---> The storage-creds secret is missing or has empty credentials...\\033[0m"
+    echo -e "\\033[33m---> Run install_drycc first, or check the storage component...\\033[0m"
+    exit 1
+  fi
+  # a failed Job has an immutable spec and cannot be re-applied: remove it
+  # so retries get a fresh Job
+  kubectl --namespace juicefs-system delete job juicefs-create-bucket --ignore-not-found >/dev/null
   kubectl apply -f - <<EOF
 apiVersion: batch/v1
 kind: Job
