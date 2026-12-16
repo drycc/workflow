@@ -1086,6 +1086,7 @@ function upgrade {
   install_gateway --reset-then-reuse-values
   install_cert_manager --reset-then-reuse-values
   install_drycc --reset-then-reuse-values
+  install_juicefs --reset-then-reuse-values
   echo -e "\\033[32m---> Upgrade complete, enjoy life...\\033[0m"
 }
 
@@ -1094,10 +1095,12 @@ configure_kubeconfig
 if [[ $# -eq 0 ]] ; then
   check_drycc
   check_metallb
+  check_juicefs
   install_k3s_server
   install_helm
   install_components
   install_drycc
+  install_juicefs
   echo -e "\\033[32m---> Installation complete, enjoy life...\\033[0m"
 else
   for command in "$@"; do

@@ -49,7 +49,7 @@ controller:
   # Set app gateway, It is used for application gateway.
   appGatewayClass: ""
   # Set storageClassName, It is used for application mount.
-  appStorageClass: "longhorn"
+  appStorageClass: "juicefs"
   # Set the controller timezone.
   timezone: "UTC"
   # Override the in-cluster Valkey endpoint (external Valkey/Redis only).
