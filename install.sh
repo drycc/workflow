@@ -538,6 +538,7 @@ function check_juicefs {
 #   metadata cluster, JuiceFS Secret, StorageClass, and bucket creation; when
 #   unset, the installer generates a manifest backed by the platform's RustFS.
 function install_juicefs {
+  check_juicefs
   options=${1:-""}
   kubectl create namespace juicefs-system >/dev/null 2>&1 || true
 
@@ -560,12 +561,22 @@ function install_juicefs {
     return
   fi
 
-  # Metadata cluster: replicas follow the count of Ready nodes
+  # Metadata cluster: replicas follow the count of Ready nodes, but only
+  # ever scale up — never shrink a healthy cluster whose node count dipped
+  # transiently (node reboot, upgrade).
   ready_nodes=$(kubectl get nodes --no-headers | awk '$2 ~ /^Ready/ {n++} END {print n+0}')
   if [[ ${ready_nodes} -ge 3 ]] ; then
     pd_replicas=3 ; tikv_replicas=3
   else
     pd_replicas=1 ; tikv_replicas=1
+  fi
+  pd_current=$(kubectl get pdgroup juicefs-meta-pd --namespace juicefs-system -o jsonpath='{.spec.replicas}' 2>/dev/null || echo 0)
+  tikv_current=$(kubectl get tikvgroup juicefs-meta-tikv --namespace juicefs-system -o jsonpath='{.spec.replicas}' 2>/dev/null || echo 0)
+  if [[ ${pd_current} =~ ^[0-9]+$ && ${pd_current} -gt ${pd_replicas} ]] ; then
+    pd_replicas=${pd_current}
+  fi
+  if [[ ${tikv_current} =~ ^[0-9]+$ && ${tikv_current} -gt ${tikv_replicas} ]] ; then
+    tikv_replicas=${tikv_current}
   fi
 
   kubectl apply -f - <<EOF
@@ -613,7 +624,16 @@ spec:
         storage: 100Gi
 EOF
 
-  kubectl wait --namespace juicefs-system --for=condition=Ready pod --all --timeout=600s
+  # Wait for the metadata pods. Scope the wait to the operator's pods:
+  # completed Job pods never report Ready and hang an unscoped wait on
+  # re-runs. Wait for the pods to exist first, because kubectl wait fails
+  # outright while nothing matches (operator has not created them yet).
+  for (( i=0; i<30; i++ )); do
+    [[ -n "$(kubectl get pods --namespace juicefs-system --selector=pingcap.com/cluster=juicefs-meta -o name 2>/dev/null)" ]] && break
+    sleep 2
+  done
+  kubectl wait --namespace juicefs-system --for=condition=Ready pod \
+    --selector=pingcap.com/cluster=juicefs-meta --timeout=600s
 
   # discover the PD service the TiKV metaurl points at
   pd_service=$(kubectl get svc --namespace juicefs-system -o name | grep -- '-pd' | head -1 | cut -d/ -f2)
