@@ -20,7 +20,14 @@
 #     is inherited, creates or reuses the named cluster, waits for node Ready
 #     on both paths, and writes the kind config with the 127.0.0.1:5555
 #     containerd registry mirror (plain HTTP for the in-cluster registry
-#     proxy's node hostPort) and NoNewKeyring for rootless podman.
+#     proxy's node hostPort), NoNewKeyring for rootless podman, a run-scoped
+#     PID limit, an idempotent CRI base spec with soft/hard nofile=65536
+#     installed from the resolved node image on both create and reuse paths,
+#     and a persistent inotify-instance production configuration that is
+#     applied only below 1024 and is never restored or removed by cleanup.
+#   - kind_load_image refreshes non-digest canary/latest/latest-* tags even
+#     when they exist locally; versioned tags and every digest reference,
+#     including one with a mutable tag, pull only when absent.
 #   - install_gateway_crds renders the standard channel and applies the CRDs
 #     server-side with force-conflicts, and fails loudly when the ListenerSet
 #     CRD is missing.
@@ -73,6 +80,14 @@
 #   - platform-e2e.sh --list matches the scenario registry for PROFILE=core
 #     and PROFILE=extended, splits E2E_ONLY on commas, and unknown scenarios
 #     fail before any cluster work; seed-cli/create-config drive the CLI journey.
+#   - Quickwit polls URL-encode an optional query, require positive hits for
+#     generic callers, and optionally require exact Pod/stripped-stdout hits.
+#     fluentbit-logs server-filters by its marker Pod, rejects Quickwit's own
+#     search-request hits, retains bounded matching-hit JSON before deletion,
+#     and keeps successful nonmatching payloads out of failure diagnostics.
+#   - Failure diagnostics collect bounded FluentBit current/previous logs,
+#     termination-only Pod JSON, and Quickwit indexer/searcher logs without
+#     exposing container environment values or failing on absent previous logs.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation, and the stubbed helpers (assert_passport_name_resolves,
@@ -325,12 +340,28 @@ check "cleanup removes a harness kubeconfig under \$E2E_TMP" \
 # that has the CLI.
 make_setup_sandbox() {
   local dir=$1 kind_log=$2 kubectl_log=$3 podman_log=$4
-  mkdir -p "$dir"
+  mkdir -p "$dir/node"
+  printf '%s\n' "${FAKE_INOTIFY_INSTANCES:-128}" > "$dir/node/inotify-max-user-instances"
   : > "$kind_log"; : > "$kubectl_log"; : > "$podman_log"
   local tool
-  for tool in awk bash cat curl env grep head mkdir nproc python3 tail; do
+  for tool in awk bash cat curl env grep head mkdir nproc python3 rm tail; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
+  cat > "$dir/node/config.toml" << 'EOF'
+version = 2
+
+[plugins."io.containerd.grpc.v1.cri"]
+  sandbox_image = "registry.k8s.io/pause:3.10"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  NoNewKeyring = true
+
+[plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"]
+  endpoint = ["http://127.0.0.1:5555"]
+
+[plugins."io.containerd.internal.v1.opt"]
+  path = "/opt/containerd"
+EOF
   cat > "$dir/kind" << EOF
 #!/usr/bin/env bash
 printf 'kind %s\n' "\$*" >> "$kind_log"
@@ -379,6 +410,69 @@ if [ "\$1" = "info" ]; then
       ;;
     '{{.Host.CgroupVersion}}') printf '%s\n' "\${FAKE_PODMAN_CGROUP:-v2}" ;;
   esac
+fi
+if [ "\$1" = "inspect" ]; then
+  case "\$2" in *-control-plane) ;; *) exit 1 ;; esac
+  [ "\$3" = "--format" ] && [ "\$4" = '{{.ImageName}}' ] || exit 1
+  printf '%s\n' "\${FAKE_KIND_NODE_IMAGE:-kind-node-under-test}"
+fi
+if [ "\$1" = "run" ]; then
+  [ "\$2" = "--rm" ] && [ "\$3" = "--entrypoint" ] && [ "\$4" = "ctr" ] \
+    && [ "\$5" = "\${FAKE_KIND_NODE_IMAGE:-kind-node-under-test}" ] \
+    && [ "\$6" = "-n" ] && [ "\$7" = "k8s.io" ] \
+    && [ "\$8" = "oci" ] && [ "\$9" = "spec" ] || exit 1
+  cat << 'JSON'
+{
+  "ociVersion": "1.0.2",
+  "process": {
+    "terminal": true,
+    "args": ["sh"],
+    "rlimits": [
+      {"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 4096},
+      {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
+      {"type": "RLIMIT_NPROC", "soft": 1024, "hard": 1024}
+    ]
+  },
+  "root": {"path": "rootfs"},
+  "hostname": "kind"
+}
+JSON
+fi
+if [ "\$1" = "cp" ]; then
+  case "\$3" in
+    *:/etc/containerd/cri-base.json)
+      cat "\$2" > "$dir/node/cri-base.json"
+      ;;
+    *:/etc/containerd/config.toml)
+      cat "\$2" > "$dir/node/config.toml"
+      ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "\$1" = "exec" ]; then
+  if [ "\$3" = "cat" ] && [ "\$4" = "/etc/containerd/config.toml" ]; then
+    cat "$dir/node/config.toml"
+  elif [ "\$3" = "cat" ] \
+    && [ "\$4" = "/proc/sys/fs/inotify/max_user_instances" ]; then
+    cat "$dir/node/inotify-max-user-instances"
+  elif [ "\$3" = "sh" ] && [ "\$4" = "-c" ]; then
+    case "\$5" in
+      *'/etc/sysctl.d/99-drycc-inotify.conf'*)
+        printf 'fs.inotify.max_user_instances = 1024\n' \
+          > "$dir/node/99-drycc-inotify.conf"
+        ;;
+      *) exit 1 ;;
+    esac
+  elif [ "\$3" = "sysctl" ] && [ "\$4" = "-w" ]; then
+    [ "\$5" = "fs.inotify.max_user_instances=1024" ] || exit 1
+    printf '1024\n' > "$dir/node/inotify-max-user-instances"
+    printf 'fs.inotify.max_user_instances=1024\n' >> "$dir/node/sysctl-writes"
+  elif [ "\$3" = "systemctl" ] && [ "\$4" = "restart" ] \
+    && [ "\$5" = "containerd" ]; then
+    printf 'restart\n' >> "$dir/node/restarts"
+  elif [ "\$3" != "getent" ]; then
+    exit 1
+  fi
 fi
 exit 0
 EOF
@@ -456,11 +550,14 @@ setup_kind_creates_cluster_and_waits_ready() {
 # registry mirror patch alongside the node definition.
 setup_kind_config_writes_registry_mirror() {
   local dir="$TEST_TMP/setup-mirror"
-  make_setup_sandbox "$dir" "$TEST_TMP/setup-mirror-kind.log" \
-    "$TEST_TMP/setup-mirror-kubectl.log" "$TEST_TMP/setup-mirror-podman.log"
+  local cluster=drycc-platform-e2e-mirror
+  local kind_log="$TEST_TMP/setup-mirror-kind.log"
+  local kubectl_log="$TEST_TMP/setup-mirror-kubectl.log"
+  local podman_log="$TEST_TMP/setup-mirror-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
   (
     export PATH="$dir"
-    CLUSTER=drycc-platform-e2e-mirror
+    CLUSTER=$cluster
     KUBECONFIG="$E2E_TMP/kubeconfig-mirror"
     E2E_REUSE=0
     setup_kind
@@ -478,22 +575,99 @@ setup_kind_config_writes_registry_mirror() {
   grep -q '^    NoNewKeyring = true$' "$config" || return 1
   # The patch file is what kind is actually given.
   grep -q '^kind create cluster --name drycc-platform-e2e-mirror --config '"$config"' ' \
-    "$TEST_TMP/setup-mirror-kind.log" || return 1
-  # The full stack exceeds Podman's default 2048-PID node limit. kind does not
-  # expose a pids-limit flag, so supply its documented containers.conf override
-  # only for this disposable node's create call, never edit the host config.
+    "$kind_log" || return 1
+
+  # Resolve the actual node image and use its ctr to generate the CRI base spec.
+  grep -qx "podman inspect $cluster-control-plane --format {{.ImageName}}" \
+    "$podman_log" || return 1
+  grep -qx 'podman run --rm --entrypoint ctr kind-node-under-test -n k8s.io oci spec' \
+    "$podman_log" || return 1
+  grep -q "podman cp .* $cluster-control-plane:/etc/containerd/cri-base.json" \
+    "$podman_log" || return 1
+  [ -f "$dir/node/cri-base.json" ] || return 1
+  python3 - "$dir/node/cri-base.json" << 'PY' || return 1
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    actual = json.load(stream)
+expected = {
+    "ociVersion": "1.0.2",
+    "process": {
+        "terminal": True,
+        "args": ["sh"],
+        "rlimits": [
+            {"type": "RLIMIT_NOFILE", "soft": 65536, "hard": 65536},
+            {"type": "RLIMIT_CORE", "soft": 0, "hard": 0},
+            {"type": "RLIMIT_NPROC", "soft": 1024, "hard": 1024},
+        ],
+    },
+    "root": {"path": "rootfs"},
+    "hostname": "kind",
+}
+assert actual == expected
+assert sum(
+    item.get("type") == "RLIMIT_NOFILE"
+    for item in actual["process"]["rlimits"]
+) == 1
+PY
+
+  # The CRI table owns exactly one base spec entry; all unrelated tables survive.
+  local expected_config="$dir/expected-config.toml"
+  cat > "$expected_config" << 'EOF'
+version = 2
+
+[plugins."io.containerd.grpc.v1.cri"]
+  base_runtime_spec = "/etc/containerd/cri-base.json"
+  sandbox_image = "registry.k8s.io/pause:3.10"
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  NoNewKeyring = true
+
+[plugins."io.containerd.grpc.v1.cri".registry.mirrors."127.0.0.1:5555"]
+  endpoint = ["http://127.0.0.1:5555"]
+
+[plugins."io.containerd.internal.v1.opt"]
+  path = "/opt/containerd"
+EOF
+  cmp -s "$expected_config" "$dir/node/config.toml" || return 1
+  grep -q "podman cp .* $cluster-control-plane:/etc/containerd/config.toml" \
+    "$podman_log" || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 1 ] || return 1
+
+  # Reuse repeats the installation without duplicating or changing the result.
+  cp "$dir/node/config.toml" "$dir/config.after-first"
+  cp "$dir/node/cri-base.json" "$dir/cri-base.after-first.json"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=$cluster
+    CLUSTER=$cluster
+    KUBECONFIG="$E2E_TMP/kubeconfig-mirror"
+    E2E_REUSE=1
+    setup_kind
+  ) > /dev/null 2>&1 || return 1
+  cmp -s "$dir/config.after-first" "$dir/node/config.toml" || return 1
+  cmp -s "$dir/cri-base.after-first.json" "$dir/node/cri-base.json" || return 1
+  [ "$(grep -c '^podman inspect ' "$podman_log")" -eq 2 ] || return 1
+  [ "$(grep -c '^podman run ' "$podman_log")" -eq 2 ] || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 2 ] || return 1
+  [ "$(grep -c '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' \
+    "$kubectl_log")" -eq 2 ] || return 1
+
+  # Only the PID setting remains run-scoped; nofile is installed in the CRI spec.
   local containers_conf="$E2E_TMP/containers.conf"
-  grep -qx "containers_conf=$containers_conf" "$TEST_TMP/setup-mirror-kind.log" || return 1
+  grep -qx "containers_conf=$containers_conf" "$kind_log" || return 1
   grep -qx '^\[containers\]$' "$containers_conf" || return 1
-  grep -qx '^pids_limit = 65536$' "$containers_conf"
+  grep -qx '^pids_limit = 65536$' "$containers_conf" || return 1
+  ! grep -q '^default_ulimits' "$containers_conf"
 }
 
 setup_kind_reuse_waits_ready() {
   local dir="$TEST_TMP/setup-reuse"
   local kind_log="$TEST_TMP/setup-reuse-kind.log"
   local kubectl_log="$TEST_TMP/setup-reuse-kubectl.log"
-  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" \
-    "$TEST_TMP/setup-reuse-podman.log"
+  local podman_log="$TEST_TMP/setup-reuse-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
   (
     export PATH="$dir"
     export FAKE_KIND_CLUSTERS=drycc-platform-e2e-dev
@@ -502,11 +676,162 @@ setup_kind_reuse_waits_ready() {
     E2E_REUSE=1
     setup_kind
   ) || return 1
-  # The existing cluster is reused, never recreated, and node Ready is
-  # still asserted before scenarios run.
+  # The existing cluster is reused, never recreated, and receives the same CRI
+  # installation and post-restart Ready assertion as a newly created node.
   grep -q 'create cluster' "$kind_log" && return 1
   grep -q '^kind get clusters$' "$kind_log" || return 1
+  grep -qx 'podman inspect drycc-platform-e2e-dev-control-plane --format {{.ImageName}}' \
+    "$podman_log" || return 1
+  grep -qx 'podman run --rm --entrypoint ctr kind-node-under-test -n k8s.io oci spec' \
+    "$podman_log" || return 1
+  grep -q 'podman cp .* drycc-platform-e2e-dev-control-plane:/etc/containerd/cri-base.json' \
+    "$podman_log" || return 1
+  grep -q 'podman cp .* drycc-platform-e2e-dev-control-plane:/etc/containerd/config.toml' \
+    "$podman_log" || return 1
+  grep -qx 'podman exec drycc-platform-e2e-dev-control-plane systemctl restart containerd' \
+    "$podman_log" || return 1
+  [ -f "$dir/node/cri-base.json" ] || return 1
+  grep -qx '  base_runtime_spec = "/etc/containerd/cri-base.json"' \
+    "$dir/node/config.toml" || return 1
+  [ "$(wc -l < "$dir/node/restarts")" -eq 1 ] || return 1
   grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
+}
+
+assert_kind_inotify_production_config() {
+  local dir=$1
+  local expected="$dir/expected-inotify.conf"
+  printf 'fs.inotify.max_user_instances = 1024\n' > "$expected"
+  cmp -s "$expected" "$dir/node/99-drycc-inotify.conf" || return 1
+  [ "$(cat "$dir/node/inotify-max-user-instances")" = "1024" ]
+}
+
+# A missing write or sysctl apply on a fresh low-limit node fails this test.
+setup_kind_raises_low_inotify_instances() {
+  local dir="$TEST_TMP/setup-inotify-low"
+  local cluster=drycc-platform-e2e-inotify-low
+  local kind_log="$TEST_TMP/setup-inotify-low-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-low-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-low-podman.log"
+  local out status
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  out=$(
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  assert_kind_inotify_production_config "$dir" || return 1
+  printf '%s\n' "$out" \
+    | grep -q '/proc/sys/fs/inotify/max_user_instances=128' || return 1
+  grep -qx "podman exec $cluster-control-plane cat /proc/sys/fs/inotify/max_user_instances" \
+    "$podman_log" || return 1
+  grep -qx "podman exec $cluster-control-plane sysctl -w fs.inotify.max_user_instances=1024" \
+    "$podman_log"
+}
+
+# Writing at or above the required boundary, rather than leaving it unchanged,
+# fails this test.
+setup_kind_leaves_sufficient_inotify_instances_unchanged() {
+  local dir="$TEST_TMP/setup-inotify-sufficient"
+  local cluster=drycc-platform-e2e-inotify-sufficient
+  local kind_log="$TEST_TMP/setup-inotify-sufficient-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-sufficient-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-sufficient-podman.log"
+  local out status
+  FAKE_INOTIFY_INSTANCES=1024 \
+    make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  out=$(
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ ! -e "$dir/node/99-drycc-inotify.conf" ] || return 1
+  [ ! -e "$dir/node/sysctl-writes" ] || return 1
+  [ "$(cat "$dir/node/inotify-max-user-instances")" = "1024" ] || return 1
+  printf '%s\n' "$out" \
+    | grep -q '/proc/sys/fs/inotify/max_user_instances=1024' || return 1
+  grep -qx "podman exec $cluster-control-plane cat /proc/sys/fs/inotify/max_user_instances" \
+    "$podman_log"
+}
+
+# Skipping reused nodes, or changing the formal file on repeated setup, fails
+# this test. The second low value models a reused node whose kernel value reset.
+setup_kind_inotify_configuration_is_idempotent_on_reuse() {
+  local dir="$TEST_TMP/setup-inotify-reuse"
+  local cluster=drycc-platform-e2e-inotify-reuse
+  local kind_log="$TEST_TMP/setup-inotify-reuse-kind.log"
+  local kubectl_log="$TEST_TMP/setup-inotify-reuse-kubectl.log"
+  local podman_log="$TEST_TMP/setup-inotify-reuse-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    setup_kind
+  ) > "$dir/fresh.log" 2>&1 || return 1
+  [ -f "$dir/node/99-drycc-inotify.conf" ] || return 1
+  cp "$dir/node/99-drycc-inotify.conf" "$dir/inotify.after-first"
+  printf '128\n' > "$dir/node/inotify-max-user-instances"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=$cluster
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=1
+    setup_kind
+  ) > "$dir/reuse.log" 2>&1 || return 1
+  cmp -s "$dir/inotify.after-first" "$dir/node/99-drycc-inotify.conf" || return 1
+  assert_kind_inotify_production_config "$dir" || return 1
+  [ "$(wc -l < "$dir/node/sysctl-writes")" -eq 2 ] || return 1
+  grep -q '/proc/sys/fs/inotify/max_user_instances=128' "$dir/fresh.log" || return 1
+  grep -q '/proc/sys/fs/inotify/max_user_instances=128' "$dir/reuse.log"
+}
+
+# Any cleanup-time restore, delete, or other node command fails this test.
+cleanup_preserves_kind_inotify_production_config() {
+  local dir="$TEST_TMP/cleanup-inotify-production"
+  local cluster=drycc-platform-e2e-inotify-cleanup
+  local kind_log="$TEST_TMP/cleanup-inotify-kind.log"
+  local kubectl_log="$TEST_TMP/cleanup-inotify-kubectl.log"
+  local podman_log="$TEST_TMP/cleanup-inotify-podman.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" "$podman_log"
+  mkdir -p "$dir/run"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    setup_kind
+  ) > "$dir/setup.log" 2>&1 || return 1
+  cp "$podman_log" "$dir/podman.before-cleanup"
+  (
+    export PATH="$dir"
+    CLUSTER=$cluster
+    KUBECONFIG="$dir/run/kubeconfig"
+    E2E_TMP="$dir/run"
+    E2E_REUSE=0
+    E2E_KEEP=0
+    cleanup
+  ) || return 1
+  cmp -s "$dir/podman.before-cleanup" "$podman_log" || return 1
+  assert_kind_inotify_production_config "$dir"
 }
 
 # The host kind is authoritative: the CI e2e agent runs kind v0.33.0, and it
@@ -675,10 +1000,18 @@ check "ensure_node_registry_dns pins a host IP only when node DNS fails" \
   ensure_node_registry_dns_pins_ip_only_when_node_dns_fails
 check "setup_kind creates the named cluster, waits Ready, selects podman" \
   setup_kind_creates_cluster_and_waits_ready
-check "setup_kind config carries the registry mirror and no-new-keyring patches" \
+check "setup_kind installs an idempotent CRI nofile base spec" \
   setup_kind_config_writes_registry_mirror
-check "setup_kind reuse path waits for node Ready without recreating" \
+check "setup_kind reuse installs the CRI base spec and waits Ready" \
   setup_kind_reuse_waits_ready
+check "setup_kind raises and logs low inotify instances on a fresh node" \
+  setup_kind_raises_low_inotify_instances
+check "setup_kind leaves sufficient inotify instances unchanged" \
+  setup_kind_leaves_sufficient_inotify_instances_unchanged
+check "setup_kind inotify configuration is idempotent on reuse" \
+  setup_kind_inotify_configuration_is_idempotent_on_reuse
+check "cleanup preserves the kind inotify production configuration" \
+  cleanup_preserves_kind_inotify_production_config
 check "setup_kind accepts a host kind version and records it" \
   setup_kind_accepts_host_kind_version
 check "setup_kind accepts helm v3 and records it" setup_kind_accepts_helm_v3
@@ -707,6 +1040,7 @@ make_eg_sandbox() {
   mkdir -p "$dir"
   : > "$dir/helm.log"; : > "$dir/kubectl.log"
   : > "$dir/podman.log"; : > "$dir/kind.log"
+  : > "$dir/commands.log"
   local tool
   for tool in awk bash cat date grep head mkdir python3 rm sleep tr wc; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
@@ -740,6 +1074,7 @@ EOF
   cat > "$dir/podman" << EOF
 #!/usr/bin/env bash
 printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+printf 'podman %s\n' "\$*" >> "$dir/commands.log"
 if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
   [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
 fi
@@ -748,10 +1083,78 @@ EOF
   cat > "$dir/kind" << EOF
 #!/usr/bin/env bash
 printf 'kind %s\n' "\$*" >> "$dir/kind.log"
+printf 'kind %s\n' "\$*" >> "$dir/commands.log"
 exit 0
 EOF
   chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
 }
+
+kind_load_image_refreshes_mutable_tag() {
+  local tag=$1
+  local image="registry.example.test/drycc/builder:$tag"
+  local dir="$TEST_TMP/kind-load-$tag"
+  local archive="$E2E_TMP/registry.example.test_drycc_builder_${tag}.tar"
+  make_eg_sandbox "$dir"
+  # The fake `podman image exists` succeeds: the mutable tag is already local.
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  cat > "$dir/expected-commands.log" << EOF
+podman pull $image
+podman save --format docker-archive -o $archive $image
+kind load image-archive $archive --name drycc-platform-e2e-test
+EOF
+  diff -u "$dir/expected-commands.log" "$dir/commands.log"
+}
+
+kind_load_image_pulls_other_reference_only_when_absent() {
+  local image=$1
+  local label=$2
+  local present="$TEST_TMP/kind-load-$label-present"
+  local absent="$TEST_TMP/kind-load-$label-absent"
+  make_eg_sandbox "$present"
+  (
+    export PATH="$present"
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  grep -qx "podman image exists $image" "$present/podman.log" || return 1
+  ! grep -q '^podman pull ' "$present/podman.log" || return 1
+
+  make_eg_sandbox "$absent"
+  (
+    export PATH="$absent"
+    export FAKE_IMAGE_EXISTS=1
+    CLUSTER=drycc-platform-e2e-test
+    kind_load_image "$image"
+  ) > /dev/null 2>&1 || return 1
+  grep -qx "podman image exists $image" "$absent/podman.log" || return 1
+  grep -qx "podman pull $image" "$absent/podman.log"
+}
+
+check "kind_load_image refreshes an existing canary tag" \
+  kind_load_image_refreshes_mutable_tag canary
+check "kind_load_image refreshes an existing latest tag" \
+  kind_load_image_refreshes_mutable_tag latest
+check "kind_load_image refreshes an existing latest-* tag" \
+  kind_load_image_refreshes_mutable_tag latest-linux-amd64
+check "kind_load_image pulls a versioned tag only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:1.2.3 versioned
+check "kind_load_image pulls a digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef digest
+check "kind_load_image pulls a canary digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:canary@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef canary-digest
+check "kind_load_image pulls a latest digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:latest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef latest-digest
+check "kind_load_image pulls a latest-* digest reference only when absent" \
+  kind_load_image_pulls_other_reference_only_when_absent \
+  registry.example.test/drycc/builder:latest-linux-amd64@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef latest-suffix-digest
 
 install_gateway_crds_renders_standard_channel() {
   local dir="$TEST_TMP/eg-crds"
@@ -1668,7 +2071,8 @@ check "platform assertions reject each broken condition" \
   platform_assertions_reject_broken_platform
 
 # registry_requires_auth uses a port-forward the test cannot open; the forward
-# is stubbed and curl answers with a fixed status.
+# is stubbed and curl answers with a fixed status. The direct Registry endpoint
+# requires HTTPS; the kind-only probe skips the generated certificate's verification.
 registry_requires_auth_accepts_only_401() {
   local dir="$TEST_TMP/registry-auth"
   mkdir -p "$dir"
@@ -1689,7 +2093,8 @@ EOF
   ) || return 1
   # Local 5000 is a common host development port; the probe must use the
   # harness's non-conflicting registry probe port instead.
-  grep -qx 'forward drycc deployment/drycc-registry 5002 5000' "$dir/forward.log"
+  grep -qx 'forward drycc deployment/drycc-registry 5002 5000' "$dir/forward.log" || return 1
+  grep -qx 'curl -k -s -o /dev/null -w %{http_code} --max-time 5 https://127.0.0.1:5002/v2/' "$dir/curl.log"
 }
 
 check "registry_requires_auth accepts only an unauthenticated 401" \
@@ -2295,15 +2700,15 @@ EOF
     start_port_forward() { printf 'start %s\n' "$*" >> "$dir/calls"; }
     stop_port_forward() { printf 'stop\n' >> "$dir/calls"; }
     log() { :; }
-    push_base_image
+    push_base_image e2eapp
   ) 2>&1
   status=$?
   [ "$status" -eq 0 ] || return 1
   grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$dir/calls" || return 1
   grep -qx 'podman pull docker.io/library/busybox:1.37' "$dir/calls" || return 1
-  grep -qx 'podman tag docker.io/library/busybox:1.37 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  grep -qx 'podman tag docker.io/library/busybox:1.37 127.0.0.1:5001/e2eapp/e2eapp:base' "$dir/calls" || return 1
   grep -qx 'podman login --tls-verify=false --username unit-user --password-stdin 127.0.0.1:5001' "$dir/calls" || return 1
-  grep -qx 'podman push --tls-verify=false 127.0.0.1:5001/e2e/base:latest' "$dir/calls" || return 1
+  grep -qx 'podman push --tls-verify=false 127.0.0.1:5001/e2eapp/e2eapp:base' "$dir/calls" || return 1
   [ "$(tail -n 1 "$dir/calls")" = stop ] || return 1
   case "$out" in *unit-pass*) return 1 ;; esac
   ! grep -q 'unit-pass' "$dir/calls"
@@ -2339,12 +2744,14 @@ EOF
     [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2eapp.git ] || exit 1
     [ "$(git -C "$tmp/app" rev-parse --abbrev-ref HEAD)" = master ] || exit 1
     git -C "$tmp/app" diff --exit-code HEAD -- Dockerfile index.html > /dev/null || exit 1
+    cp "$tmp/app/Dockerfile" "$tmp/Dockerfile.e2eapp" || exit 1
     E2E_CLI_APP=e2ebad configure_git_remote || exit 1
     [ "$(git -C "$tmp/app" remote get-url drycc)" = ssh://git@127.0.0.1:32222/e2ebad.git ] || exit 1
   ) || return 1
   [ "$(grep -c '^generated-key$' "$tmp/calls")" -eq 1 ] || return 1
   [ "$(grep -c "^cli keys add e2e $tmp/id_ed25519.pub$" "$tmp/calls")" -eq 1 ] || return 1
-  cmp "$SCRIPT_DIR/sample-app/Dockerfile" "$tmp/app/Dockerfile" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2eapp/e2eapp:base' "$tmp/Dockerfile.e2eapp" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2ebad/e2ebad:base' "$tmp/app/Dockerfile" || return 1
   grep -q 'drycc platform e2e e2eapp' "$tmp/app/index.html"
 }
 
@@ -2424,6 +2831,7 @@ esac
 EOF
   cat > "$dir/curl" << EOF
 #!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
 if [ "\${FAKE_TAG_MISSING:-0}" = 1 ]; then
   printf '{"name":"e2eapp/e2eapp","tags":["git-other"]}\n'
 else
@@ -2443,6 +2851,7 @@ EOF
   ) || return 1
   grep -qx 'start drycc deployment/drycc-registry 5001 5000' "$tmp/calls" || return 1
   [ "$(grep -c '^stop$' "$tmp/calls")" -eq 2 ] || return 1
+  grep -qx 'curl -k -fsS --max-time 30 --user unit-user:unit-pass https://127.0.0.1:5001/v2/e2eapp/e2eapp/tags/list' "$dir/curl.log" || return 1
   python3 - "$tmp/git-push-build-registry.json" << 'PY'
 import json
 import sys
@@ -2590,7 +2999,7 @@ EOF
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
-    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
     configure_git_remote() { printf 'configure_git_remote\n' >> "$CALL_LOG"; }
     start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
@@ -2599,7 +3008,7 @@ EOF
     scenario_git_push_build || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
-    push_base_image \
+    'push_base_image e2eapp' \
     'http_forward drycc service/drycc-controller-api 38080 80' \
     configure_git_remote \
     'tcp_forward drycc service/drycc-builder 32222 2222' \
@@ -3004,32 +3413,341 @@ EOF
 check "scenario_redeploy retries while the previous deploy pipeline holds the lock" \
   scenario_redeploy_retries_executing_pipeline_lock
 
-quickwit_index_has_hits_accepts_only_positive_num_hits() {
-  local dir="$TEST_TMP/quickwit-hits"
-  mkdir -p "$dir"
+make_quickwit_sandbox() {
+  local dir=$1
+  mkdir -p "$dir/e2e"
   cat > "$dir/curl" << 'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$CURL_LOG"
-[ "${FAKE_QW_EXIT:-0}" -eq 0 ] || exit "$FAKE_QW_EXIT"
-printf '%s\n' "${FAKE_QW_BODY:-{\}}"
+output=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output=$2; shift 2 ;;
+    --data-urlencode) shift 2 ;;
+    -w) shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$output" ]; then
+  if [ -n "${FAKE_QW_BODY_FILE:-}" ]; then
+    cat "$FAKE_QW_BODY_FILE" > "$output"
+  else
+    printf '%s\n' "${FAKE_QW_BODY:-{\}}" > "$output"
+  fi
+elif [ -n "${FAKE_QW_BODY_FILE:-}" ]; then
+  cat "$FAKE_QW_BODY_FILE"
+else
+  printf '%s\n' "${FAKE_QW_BODY:-{\}}"
+fi
+[ -z "${FAKE_QW_STDERR:-}" ] || printf '%s\n' "$FAKE_QW_STDERR" >&2
+printf '%s' "${FAKE_QW_HTTP:-200}"
+exit "${FAKE_QW_EXIT:-0}"
 EOF
   chmod +x "$dir/curl"
+}
+
+quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits() {
+  local dir="$TEST_TMP/quickwit-hits"
+  make_quickwit_sandbox "$dir"
   (
-    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log"
-    # A positive hit count opens the index.
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    # A positive hit count opens the index with the default wildcard query.
     FAKE_QW_BODY='{"num_hits": 2, "hits": [{"log": "INFO release"}]}' \
       quickwit_index_has_hits logs-e2eapp || exit 1
+    # The optional current-run query crosses curl's URL-encoding boundary.
+    local query='drycc run & 100% /?'
+    FAKE_QW_BODY='{"num_hits": 1, "hits": [{"log": "drycc run"}]}' \
+      quickwit_index_has_hits logs-drycc "$query" || exit 1
     # An empty index, an HTTP error (missing index), and a non-JSON body all
     # keep polling instead of passing or aborting.
     if FAKE_QW_BODY='{"num_hits": 0, "hits": []}' quickwit_index_has_hits logs-e2eapp; then
       exit 1
     fi
-    if FAKE_QW_EXIT=22 quickwit_index_has_hits logs-e2eapp; then exit 1; fi
+    [ ! -s "$E2E_TMP/quickwit-last-search-error.txt" ] || exit 1
+    quickwit_last_search_diagnostic > "$dir/empty-diagnostic.out" 2>&1 || exit 1
+    if grep -Fq '"num_hits"' "$dir/empty-diagnostic.out"; then exit 1; fi
+    if FAKE_QW_HTTP=404 FAKE_QW_BODY='{"error":"index not found"}' \
+      quickwit_index_has_hits logs-e2eapp; then
+      exit 1
+    fi
+    if FAKE_QW_EXIT=28 FAKE_QW_HTTP=000 quickwit_index_has_hits logs-e2eapp; then
+      exit 1
+    fi
     if FAKE_QW_BODY='not-json' quickwit_index_has_hits logs-e2eapp; then exit 1; fi
     exit 0
   ) || return 1
   grep -q -- '--data-urlencode query=\*' "$dir/curl.log" || return 1
-  grep -q 'http://127.0.0.1:17280/api/v1/logs-e2eapp/search' "$dir/curl.log"
+  grep -Fq -- '--data-urlencode query=drycc run & 100% /?' "$dir/curl.log" || return 1
+  grep -q 'http://127.0.0.1:17280/api/v1/logs-drycc/search' "$dir/curl.log"
+}
+
+quickwit_marker_predicate_rejects_search_request_hit() {
+  local dir="$TEST_TMP/quickwit-marker-search-request"
+  local marker=6575d28a-8900-4a7f-90d5-908f5ae6629e
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" << 'PY'
+import json
+import sys
+
+path, marker = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": "drycc-quickwit-searcher",
+                "docker_id": "c0ffac755ec081e83b6b9855efa380e4e5f323ea43b29efe254b9e3c7db1d2e3",
+                "namespace_name": "drycc",
+                "pod_name": "drycc-quickwit-searcher-0",
+            },
+            "log": 'INFO root_search query_ast="{\\"field\\":\\"log\\",\\"text\\":\\"' + marker + '\\"}"',
+            "offset": 44059,
+            "stream": "stdout",
+            "time": "2026-12-12T06:18:42.107562355Z",
+            "timestamp": 1797056322,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  )
+}
+
+quickwit_marker_predicate_accepts_exact_pod_and_stripped_stdout() {
+  local dir="$TEST_TMP/quickwit-marker-positive"
+  local marker=94ed5cbf-eabd-409f-b51b-5908498c8b6d
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" "$pod" << 'PY'
+import json
+import sys
+
+path, marker, pod = sys.argv[1:]
+search_hit = {
+    "_p": "F",
+    "kubernetes": {
+        "container_name": "drycc-quickwit-searcher",
+        "docker_id": "c0ffac755ec081e83b6b9855efa380e4e5f323ea43b29efe254b9e3c7db1d2e3",
+        "namespace_name": "drycc",
+        "pod_name": "drycc-quickwit-searcher-0",
+    },
+    "log": 'INFO root_search query_ast="' + marker + '"',
+    "offset": 44059,
+    "stream": "stdout",
+    "time": "2026-12-12T06:18:42.107562355Z",
+    "timestamp": 1797056322,
+    "padding": "x" * 20000,
+}
+marker_hit = {
+    "_p": "F",
+    "kubernetes": {
+        "container_name": pod,
+        "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+        "namespace_name": "drycc",
+        "pod_name": pod,
+    },
+    "log": " \n" + marker + "\n",
+    "offset": 0,
+    "stream": "stdout",
+    "time": "2026-12-12T06:15:22.707577818Z",
+    "timestamp": 1797056122,
+}
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 2,
+        "hits": [search_hit, marker_hit],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker" || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-response.json")" -le 16384 ] || exit 1
+    python3 - "$E2E_TMP/quickwit-last-search-response.json" "$pod" "$marker" << 'PY' || exit 1
+import json
+import sys
+
+path, pod, marker = sys.argv[1:]
+with open(path) as handle:
+    data = json.load(handle)
+if set(data) != {"num_hits", "hits"} or data["num_hits"] != 2:
+    sys.exit(1)
+if len(data["hits"]) != 1:
+    sys.exit(1)
+hit = data["hits"][0]
+if set(hit) != {"kubernetes", "log"}:
+    sys.exit(1)
+if hit["kubernetes"] != {"pod_name": pod}:
+    sys.exit(1)
+if not isinstance(hit["log"], str) or hit["log"].strip() != marker:
+    sys.exit(1)
+PY
+    exit 0
+  ) || return 1
+  # Exact matching examines all returned hits rather than trusting the first
+  # self-generated search-request record or the aggregate count.
+  grep -q -- '--data-urlencode max_hits=100' "$dir/curl.log"
+}
+
+quickwit_marker_predicate_rejects_wrong_pod() {
+  local dir="$TEST_TMP/quickwit-marker-wrong-pod"
+  local marker=11112222-3333-4444-5555-666677778888
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" << 'PY'
+import json
+import sys
+
+path, marker = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": "drycc-fluentbit-marker-other",
+                "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+                "namespace_name": "drycc",
+                "pod_name": "drycc-fluentbit-marker-other",
+            },
+            "log": marker,
+            "offset": 0,
+            "stream": "stdout",
+            "time": "2026-12-12T06:15:22.707577818Z",
+            "timestamp": 1797056122,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  ) || return 1
+  [ ! -s "$dir/e2e/quickwit-last-search-error.txt" ] || return 1
+  (
+    export E2E_TMP="$dir/e2e"
+    quickwit_last_search_diagnostic
+  ) > "$dir/diagnostic.out" 2>&1 || return 1
+  if grep -Fq "$marker" "$dir/diagnostic.out"; then return 1; fi
+}
+
+quickwit_marker_predicate_rejects_wrong_log() {
+  local dir="$TEST_TMP/quickwit-marker-wrong-log"
+  local marker=9999aaaa-bbbb-cccc-dddd-eeeeffff0000
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/response.json" "$marker" "$pod" << 'PY'
+import json
+import sys
+
+path, marker, pod = sys.argv[1:]
+with open(path, "w") as handle:
+    json.dump({
+        "num_hits": 1,
+        "hits": [{
+            "_p": "F",
+            "kubernetes": {
+                "container_name": pod,
+                "docker_id": "470b81b6ef0212e721e4ac181be7e9a0b8eea7826564d8c7d4e196cf27be55bf",
+                "namespace_name": "drycc",
+                "pod_name": pod,
+            },
+            "log": "marker stdout was " + marker,
+            "offset": 0,
+            "stream": "stdout",
+            "time": "2026-12-12T06:15:22.707577818Z",
+            "timestamp": 1797056122,
+        }],
+        "elapsed_time_micros": 1000,
+        "errors": [],
+    }, handle)
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_BODY_FILE="$dir/response.json" \
+      quickwit_index_has_hits logs-drycc "$query" "$pod" "$marker"; then
+      exit 1
+    fi
+    exit 0
+  ) || return 1
+  [ ! -s "$dir/e2e/quickwit-last-search-error.txt" ] || return 1
+  (
+    export E2E_TMP="$dir/e2e"
+    quickwit_last_search_diagnostic
+  ) > "$dir/diagnostic.out" 2>&1 || return 1
+  if grep -Fq "marker stdout was $marker" "$dir/diagnostic.out"; then return 1; fi
+}
+
+quickwit_last_search_diagnostic_retains_bounded_failure_outcome() {
+  local dir="$TEST_TMP/quickwit-diagnostic"
+  make_quickwit_sandbox "$dir"
+  python3 - "$dir/long-error.json" << 'PY'
+import sys
+
+with open(sys.argv[1], "w") as handle:
+    handle.write('{"error":"' + "x" * 20000 + 'UNBOUNDED-END"}')
+PY
+  (
+    export PATH="$dir:$PATH" CURL_LOG="$dir/curl.log" E2E_TMP="$dir/e2e"
+    if FAKE_QW_HTTP=500 FAKE_QW_BODY_FILE="$dir/long-error.json" \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    grep -qx 'curl_exit=0' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    grep -qx 'http_status=500' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-response.json")" -le 16384 ] || exit 1
+    [ "$(wc -c < "$E2E_TMP/quickwit-last-search-error.txt")" -le 4096 ] || exit 1
+    quickwit_last_search_diagnostic > "$dir/http-diagnostic.out" 2>&1 || exit 1
+    # A later transport failure replaces both the status and prior error body.
+    if FAKE_QW_EXIT=28 FAKE_QW_HTTP=000 FAKE_QW_BODY='' \
+      FAKE_QW_STDERR='operation timed out' \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    grep -qx 'curl_exit=28' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    grep -qx 'http_status=000' "$E2E_TMP/quickwit-last-search-outcome.txt" || exit 1
+    quickwit_last_search_diagnostic > "$dir/transport-diagnostic.out" 2>&1 || exit 1
+    # Malformed successful responses retain bounded body diagnostics.
+    if FAKE_QW_BODY='not-json: malformed-response-body' \
+      quickwit_index_has_hits logs-drycc current-run-marker; then
+      exit 1
+    fi
+    quickwit_last_search_diagnostic > "$dir/malformed-diagnostic.out" 2>&1 || exit 1
+    exit 0
+  ) || return 1
+  grep -q 'http_status=500' "$dir/http-diagnostic.out" || return 1
+  grep -q 'curl_exit=0' "$dir/http-diagnostic.out" || return 1
+  grep -q 'xxxx' "$dir/http-diagnostic.out" || return 1
+  if grep -q 'UNBOUNDED-END' "$dir/http-diagnostic.out"; then return 1; fi
+  if grep -q 'current-run-marker' "$dir/http-diagnostic.out"; then return 1; fi
+  grep -q 'curl_exit=28' "$dir/transport-diagnostic.out" || return 1
+  grep -q 'http_status=000' "$dir/transport-diagnostic.out" || return 1
+  grep -q 'operation timed out' "$dir/transport-diagnostic.out" || return 1
+  if grep -q 'xxxx' "$dir/transport-diagnostic.out"; then return 1; fi
+  grep -q 'http_status=200' "$dir/malformed-diagnostic.out" || return 1
+  grep -q 'malformed-response-body' "$dir/malformed-diagnostic.out" || return 1
+  if grep -q 'current-run-marker' "$dir/malformed-diagnostic.out"; then return 1; fi
+  [ "$(wc -c < "$dir/http-diagnostic.out")" -le 4400 ]
 }
 
 app_ready_web_pod_name_selects_only_ready_pods() {
@@ -3103,45 +3821,199 @@ EOF
   grep -q '"num_hits": 1' "$root/e2e/logs-quickwit-search.json"
 }
 
-check "quickwit_index_has_hits accepts only a positive hit count" \
-  quickwit_index_has_hits_accepts_only_positive_num_hits
+check "quickwit_index_has_hits URL-encodes its query and requires positive hits" \
+  quickwit_index_has_hits_encodes_query_and_accepts_only_positive_num_hits
+check "Quickwit marker predicate rejects a self-generated search-request hit" \
+  quickwit_marker_predicate_rejects_search_request_hit
+check "Quickwit marker predicate accepts exact Pod and stripped stdout beyond the first hit" \
+  quickwit_marker_predicate_accepts_exact_pod_and_stripped_stdout
+check "Quickwit marker predicate rejects an exact marker from the wrong Pod" \
+  quickwit_marker_predicate_rejects_wrong_pod
+check "Quickwit marker predicate rejects non-exact stdout from the marker Pod" \
+  quickwit_marker_predicate_rejects_wrong_log
+check "quickwit_last_search_diagnostic retains only the bounded last failure" \
+  quickwit_last_search_diagnostic_retains_bounded_failure_outcome
 check "app_ready_web_pod_name skips unready and deleting Pods" \
   app_ready_web_pod_name_selects_only_ready_pods
 check "scenario_logs streams pod logs and queries the Quickwit searcher" \
   scenario_logs_queries_searcher
 
-scenario_fluentbit_logs_queries_platform_index() {
-  local root="$TEST_TMP/scenario-fluentbit-logs"
+make_fluentbit_scenario_sandbox() {
+  local root=$1
   make_cli_scenario_sandbox "$root"
+  cat > "$root/kubectl" << 'EOF'
+#!/usr/bin/env bash
+expected_pod="drycc-fluentbit-marker-$EXPECTED_MARKER"
+case "$3" in
+  run)
+    [ "$1" = -n ] && [ "$2" = drycc ] || exit 64
+    [ "$4" = "$expected_pod" ] || exit 64
+    [ "$5" = --image=docker.io/library/busybox:1.37 ] || exit 64
+    [ "$6" = --restart=Never ] || exit 64
+    [ "$7" = --image-pull-policy=IfNotPresent ] || exit 64
+    [ "$8" = --command ] && [ "$9" = -- ] || exit 64
+    [ "${10}" = sh ] && [ "${11}" = -c ] || exit 64
+    [ "${12}" = "printf '%s\\n' '$EXPECTED_MARKER'" ] || exit 64
+    [ "$#" -eq 12 ] || exit 64
+    printf 'kubectl_run %s\n' "$4" >> "$CALL_LOG"
+    ;;
+  delete)
+    [ "$1" = -n ] && [ "$2" = drycc ] || exit 64
+    [ "$4" = pod ] && [ "$5" = "$expected_pod" ] || exit 64
+    [ "$6" = --ignore-not-found ] || exit 64
+    [ "$7" = --wait=true ] && [ "$8" = --timeout=180s ] || exit 64
+    [ "$#" -eq 8 ] || exit 64
+    printf 'kubectl_delete %s\n' "$5" >> "$CALL_LOG"
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/kubectl"
+}
+
+scenario_fluentbit_logs_queries_current_marker() {
+  local root="$TEST_TMP/scenario-fluentbit-logs"
+  local marker=00112233-4455-6677-8899-aabbccddeeff
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_fluentbit_scenario_sandbox "$root"
+  printf '{"num_hits": 1, "hits": [{"kubernetes": {"pod_name": "%s"}, "log": "%s"}], "errors": []}\n' \
+    "$pod" "$marker" > "$root/validated-response.json"
   (
     export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
     export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
-    export CALL_LOG="$root/calls"
+    export CALL_LOG="$root/calls" EXPECTED_MARKER="$marker"
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
+    python3() {
+      case "$*" in
+        *uuid.uuid4*) printf '%s\n' "$EXPECTED_MARKER" ;;
+        *) command python3 "$@" ;;
+      esac
+    }
     log() { :; }
     record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
     start_port_forward() { record "http_forward $*"; }
     stop_port_forward() { record stop_forward; }
     wait_for() { record "wait_for $*"; shift; "$@"; }
-    quickwit_index_has_hits() { record "quickwit_poll $*"; }
+    quickwit_index_has_hits() {
+      record "quickwit_poll $*"
+      cat "$root/validated-response.json" > "$E2E_TMP/quickwit-last-search-response.json"
+    }
+    # A post-poll search must not happen or replace the validated response.
     curl() {
-      record "curl $*"
-      printf '{"num_hits": 3, "hits": [{"log": "controller stdout"}]}\n'
+      record "unexpected_curl $*"
+      printf 'malformed-follow-up-response\n'
     }
     scenario_fluentbit_logs || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    "kubectl_run drycc-fluentbit-marker-$marker" \
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
-    'wait_for 600 quickwit_index_has_hits logs-drycc' \
-    'quickwit_poll logs-drycc' \
-    'curl -fsS --max-time 10 --get --data-urlencode query=* --data-urlencode max_hits=1 http://127.0.0.1:17280/api/v1/logs-drycc/search' \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $query $pod $marker" \
+    "quickwit_poll logs-drycc $query $pod $marker" \
+    "kubectl_delete drycc-fluentbit-marker-$marker" \
     stop_forward)" ] || return 1
-  grep -q '"num_hits": 3' "$root/e2e/fluentbit-logs-search.json"
+  cmp -s "$root/e2e/fluentbit-logs-search.json" "$root/validated-response.json"
 }
 
-check "scenario_fluentbit_logs proves FluentBit delivery into Quickwit" \
-  scenario_fluentbit_logs_queries_platform_index
+scenario_fluentbit_logs_reports_last_search_before_timeout() {
+  local root="$TEST_TMP/scenario-fluentbit-timeout"
+  local marker=ffeeddcc-bbaa-9988-7766-554433221100
+  local pod="drycc-fluentbit-marker-$marker"
+  local query="kubernetes.pod_name:\"$pod\" AND \"$marker\""
+  make_fluentbit_scenario_sandbox "$root"
+  local status=0
+  (
+    export PATH="$root:$PATH" E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=fluentbit-logs CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" EXPECTED_MARKER="$marker"
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    python3() { printf '%s\n' "$EXPECTED_MARKER"; }
+    log() { :; }
+    record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
+    start_port_forward() { record "http_forward $*"; }
+    stop_port_forward() { record stop_forward; }
+    wait_for() { record "wait_for $*"; return 1; }
+    quickwit_last_search_diagnostic() { record quickwit_last_search_diagnostic; }
+    fail() { record "fail $*"; exit 1; }
+    scenario_fluentbit_logs
+  ) || status=$?
+  [ "$status" -ne 0 ] || return 1
+  [ "$(cat "$root/calls")" = "$(printf '%s\n' \
+    "kubectl_run drycc-fluentbit-marker-$marker" \
+    'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
+    "wait_for 600 quickwit_index_has_hits logs-drycc $query $pod $marker" \
+    quickwit_last_search_diagnostic \
+    "fail Quickwit index logs-drycc had no FluentBit-delivered record for marker $marker within 600s")" ]
+}
+
+dump_diagnostics_collects_bounded_log_delivery_evidence() {
+  local dir="$TEST_TMP/dump-log-diagnostics"
+  mkdir -p "$dir/e2e"
+  : > "$dir/kubeconfig"
+  cat > "$dir/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+case "$*" in
+  '-n drycc logs -l app=drycc-fluentbit --tail=100 --prefix=true')
+    printf 'fluentbit current line\n'
+    ;;
+  '-n drycc logs -l app=drycc-fluentbit --previous --tail=100 --prefix=true')
+    printf 'previous container is not found\n' >&2
+    exit 1
+    ;;
+  '-n drycc get pods -l app=drycc-fluentbit -o json')
+    cat << 'JSON'
+{"items":[{"metadata":{"name":"drycc-fluentbit-node","namespace":"drycc"},"spec":{"containers":[{"name":"drycc-fluentbit","env":[{"name":"SECRET","value":"credential-must-not-be-printed"}]}]},"status":{"containerStatuses":[{"name":"drycc-fluentbit","ready":false,"restartCount":3,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"OOMKilled","exitCode":137}}}]}}]}
+JSON
+    ;;
+  '-n drycc logs -l app=drycc-quickwit-indexer --tail=100 --prefix=true')
+    printf 'quickwit indexer line\n'
+    ;;
+  '-n drycc logs -l app=drycc-quickwit-searcher --tail=100 --prefix=true')
+    printf 'quickwit searcher line\n'
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$dir/kubectl" "$dir/helm"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e" KUBECTL_LOG="$dir/kubectl.log"
+    export CLUSTER=drycc-platform-e2e-test KUBECONFIG="$dir/kubeconfig"
+    dump_diagnostics > "$dir/ci.out" 2>&1
+  ) || return 1
+  local artifacts="$dir/e2e/diagnostics"
+  grep -q 'logs -l app=drycc-fluentbit --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-fluentbit --previous --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'get pods -l app=drycc-fluentbit -o json' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-quickwit-indexer --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'logs -l app=drycc-quickwit-searcher --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'fluentbit current line' "$artifacts/fluentbit-current.log" || return 1
+  grep -q 'previous container is not found' "$artifacts/fluentbit-previous.log" || return 1
+  grep -q 'OOMKilled' "$artifacts/fluentbit-pods.json" || return 1
+  grep -q 'quickwit indexer line' "$artifacts/quickwit-indexer.log" || return 1
+  grep -q 'quickwit searcher line' "$artifacts/quickwit-searcher.log" || return 1
+  grep -q 'fluentbit current line' "$dir/ci.out" || return 1
+  grep -q 'OOMKilled' "$dir/ci.out" || return 1
+  grep -q 'quickwit indexer line' "$dir/ci.out" || return 1
+  grep -q 'quickwit searcher line' "$dir/ci.out" || return 1
+  if grep -q 'credential-must-not-be-printed' "$dir/ci.out" "$artifacts/fluentbit-pods.json"; then
+    return 1
+  fi
+}
+
+check "scenario_fluentbit_logs requires a UUID from a real BusyBox Pod log" \
+  scenario_fluentbit_logs_queries_current_marker
+check "scenario_fluentbit_logs prints the last Quickwit outcome before timeout" \
+  scenario_fluentbit_logs_reports_last_search_before_timeout
+check "dump_diagnostics collects bounded FluentBit and Quickwit failure evidence" \
+  dump_diagnostics_collects_bounded_log_delivery_evidence
 
 # ------------------------------------------------------ scale, RWX, and destroy
 
@@ -3700,7 +4572,7 @@ EOF
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
-    push_base_image() { printf 'push_base_image\n' >> "$CALL_LOG"; }
+    push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
     start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
     stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
@@ -3711,11 +4583,12 @@ EOF
   ) || return 1
   grep -qx 'cli create Invalid_App --no-remote' "$root/calls" || return 1
   grep -qx 'cli create e2ebad --no-remote' "$root/calls" || return 1
-  grep -qx 'push_base_image' "$root/calls" || return 1
+  grep -qx 'push_base_image e2ebad' "$root/calls" || return 1
   [ "$(grep -c '^cli releases -a e2ebad$' "$root/calls")" -eq 2 ] || return 1
   grep -qx 'cli destroy -a e2ebad --confirm e2ebad' "$root/calls" || return 1
   grep -q '400' "$root/e2e/failure-invalid-create.txt" || return 1
   grep -q 'App name' "$root/e2e/failure-invalid-create.txt" || return 1
+  grep -qx 'FROM 127.0.0.1:5555/e2ebad/e2ebad:base' "$root/e2e/app/Dockerfile" || return 1
   grep -qx 'RUN exit 1' "$root/e2e/app/Dockerfile" || return 1
   grep -q 'error: failed to push some refs' "$root/e2e/failure-git-push.log" || return 1
   grep -q 'build pod exited with code 1' "$root/e2e/failure-git-push.log" || return 1
