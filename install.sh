@@ -524,6 +524,164 @@ function check_metallb {
   fi
 }
 
+# check_juicefs validates that JUICEFS_CONFIG_FILE exists if it is set.
+function check_juicefs {
+  if [[ "${JUICEFS_CONFIG_FILE}" && ! -f "${JUICEFS_CONFIG_FILE}" ]] ; then
+    echo -e "\\033[33m---> The path ${JUICEFS_CONFIG_FILE} does not exist...\\033[0m"
+    exit 1
+  fi
+}
+
+# install_juicefs deploys the JuiceFS CSI driver with a TiKV metadata cluster.
+# Usage: install_juicefs [helm-options...]
+#   JUICEFS_CONFIG_FILE - path to a custom manifest that replaces the generated
+#   metadata cluster, JuiceFS Secret, StorageClass, and bucket creation; when
+#   unset, the installer generates a manifest backed by the platform's RustFS.
+function install_juicefs {
+  options=${1:-""}
+  kubectl create namespace juicefs-system >/dev/null 2>&1 || true
+
+  # JuiceFS CSI driver: no chart-managed StorageClass, no dashboard
+  helm repo add juicefs https://drycc-mirrors.drycc.cc/juicefs-charts
+  helm repo update
+  helm_upgrade juicefs-csi-driver juicefs/juicefs-csi-driver \
+    --set dashboard.enabled=false \
+    --namespace juicefs-system \
+    --create-namespace $options --wait
+
+  # TiDB Operator v2 from the mirrored GitHub release assets
+  version=$(get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$")
+  kubectl apply --server-side -f "https://drycc-mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
+  kubectl apply --server-side -f "https://drycc-mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
+
+  if [[ -n "${JUICEFS_CONFIG_FILE}" ]] ; then
+    kubectl apply --server-side -f "${JUICEFS_CONFIG_FILE}"
+    echo -e "\\033[32m---> JuiceFS install completed (custom manifest)!\\033[0m"
+    return
+  fi
+
+  # Metadata cluster: replicas follow the count of Ready nodes
+  ready_nodes=$(kubectl get nodes --no-headers | awk '$2 ~ /^Ready/ {n++} END {print n+0}')
+  if [[ ${ready_nodes} -ge 3 ]] ; then
+    pd_replicas=3 ; tikv_replicas=3
+  else
+    pd_replicas=1 ; tikv_replicas=1
+  fi
+
+  kubectl apply -f - <<EOF
+apiVersion: core.pingcap.com/v1alpha1
+kind: Cluster
+metadata:
+  name: juicefs-meta
+  namespace: juicefs-system
+spec: {}
+---
+apiVersion: core.pingcap.com/v1alpha1
+kind: PDGroup
+metadata:
+  name: juicefs-meta-pd
+  namespace: juicefs-system
+spec:
+  cluster:
+    name: juicefs-meta
+  replicas: ${pd_replicas}
+  template:
+    spec:
+      version: v8.5.8
+      volumes:
+      - name: data
+        mounts:
+        - type: data
+        storage: 20Gi
+---
+apiVersion: core.pingcap.com/v1alpha1
+kind: TiKVGroup
+metadata:
+  name: juicefs-meta-tikv
+  namespace: juicefs-system
+spec:
+  cluster:
+    name: juicefs-meta
+  replicas: ${tikv_replicas}
+  template:
+    spec:
+      version: v8.5.8
+      volumes:
+      - name: data
+        mounts:
+        - type: data
+        storage: 100Gi
+EOF
+
+  kubectl wait --namespace juicefs-system --for=condition=Ready pod --all --timeout=600s
+
+  # discover the PD service the TiKV metaurl points at
+  pd_service=$(kubectl get svc --namespace juicefs-system -o name | grep -- '-pd' | head -1 | cut -d/ -f2)
+  if [[ -z "${pd_service}" ]] ; then
+    echo -e "\\033[33m---> PD service not found for the JuiceFS metadata cluster...\\033[0m"
+    exit 1
+  fi
+
+  # bucket on the platform's RustFS, credentials read from the live Secret
+  accesskey=$(kubectl --namespace drycc get secret storage-creds -o jsonpath='{.data.accesskey}' | base64 -d)
+  secretkey=$(kubectl --namespace drycc get secret storage-creds -o jsonpath='{.data.secretkey}' | base64 -d)
+  kubectl apply -f - <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: juicefs-create-bucket
+  namespace: juicefs-system
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: mc
+        image: minio/mc
+        command: ["sh", "-c", "mc mb --ignore-existing rustfs/${JUICEFS_BUCKET:-juicefs}"]
+        env:
+        - name: MC_HOST_rustfs
+          value: "http://${accesskey}:${secretkey}@drycc-storage.drycc.svc:9000"
+EOF
+  kubectl wait --namespace juicefs-system --for=condition=complete job/juicefs-create-bucket --timeout=120s
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: juicefs-secret
+  namespace: juicefs-system
+  labels:
+    juicefs.com/validate-secret: "true"
+type: Opaque
+stringData:
+  name: jfs
+  metaurl: tikv://${pd_service}.juicefs-system.svc:2379
+  storage: s3
+  bucket: http://drycc-storage.drycc.svc:9000/${JUICEFS_BUCKET:-juicefs}
+  access-key: ${accesskey}
+  secret-key: ${secretkey}
+  format-options: trash-days=0
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: juicefs
+provisioner: csi.juicefs.com
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+parameters:
+  csi.storage.k8s.io/provisioner-secret-name: juicefs-secret
+  csi.storage.k8s.io/provisioner-secret-namespace: juicefs-system
+  csi.storage.k8s.io/node-publish-secret-name: juicefs-secret
+  csi.storage.k8s.io/node-publish-secret-namespace: juicefs-system
+  pathPattern: "\${.pvc.namespace}-\${.pvc.name}"
+EOF
+  echo -e "\\033[32m---> JuiceFS install completed!\\033[0m"
+}
+
 # install_network deploys Cilium as the CNI with kube-proxy replacement and BPF masquerade.
 # Usage: install_network [helm-options...]
 #
