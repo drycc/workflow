@@ -46,9 +46,18 @@ so it needs additional headroom. Avoid sharing the agent with another E2E or
 build job.
 
 The `e2e-smoke` step runs `PROFILE=core` on push, tag, and cron. The separate
-`e2e-extended` step runs `PROFILE=extended` only on tag and cron; its full
-umbrella, two additional upgrades, TLS, and intentional build failure are too
-heavy for every push. Both steps leave the core scenario order unchanged.
+`e2e-extended` step runs `PROFILE=extended` only on tag and cron, serialized
+after `e2e-smoke` via `depends_on` — two complete kind platforms at once
+exceed a single 16 GiB agent. Its full umbrella, two additional upgrades,
+TLS, and intentional build failure are too heavy for every push. Both steps
+leave the core scenario order unchanged.
+
+The harness journals its kind cluster with the host-side agent-cleanup reaper
+(`/usr/local/lib/agent-cleanup/lib.sh` on Woodpecker e2e agents): when CI
+cancels or times out a run, the SIGKILL to the process group prevents the
+script's own EXIT trap from running, and the reaper reclaims the journaled
+cluster instead of leaving it orphaned on the agent. On machines without the
+library the harness's own EXIT trap remains the only cleanup.
 
 The agent must support nested containers and privileged Kubernetes pods: the
 Imagebuilder build pod and csi-s3 node plugin are privileged. It must also

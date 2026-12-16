@@ -179,8 +179,24 @@ cluster_name_fresh() {
   esac
 }
 
+cluster_name_cleanup_uuid() {
+  local name uuid="11111111-2222-3333-4444-555555555555"
+  name=$(AGENT_CLEANUP_RUN_UUID="$uuid" E2E_REUSE=0 e2e_cluster_name)
+  [ "$name" = "drycc-e2e-$uuid" ]
+}
+
+cluster_name_cleanup_uuid_never_reused() {
+  # The fixed dev name must stay unchanged: a reused cluster is borrowed and
+  # is never journaled for the host-side reaper, UUID or not.
+  local name uuid="11111111-2222-3333-4444-555555555555"
+  name=$(AGENT_CLEANUP_RUN_UUID="$uuid" E2E_REUSE=1 e2e_cluster_name)
+  [ "$name" = "drycc-platform-e2e-dev" ]
+}
+
 check "e2e_cluster_name prints the fixed dev name when E2E_REUSE=1" cluster_name_reuse
 check "e2e_cluster_name prints drycc-platform-e2e-<pid>-<epoch> otherwise" cluster_name_fresh
+check "e2e_cluster_name embeds the agent-cleanup run UUID when journaled" cluster_name_cleanup_uuid
+check "e2e_cluster_name keeps the fixed dev name for reuse runs even when journaled" cluster_name_cleanup_uuid_never_reused
 
 # -------------------------------------------------------------------- wait_for
 

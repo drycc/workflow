@@ -54,9 +54,16 @@ wait_for() {
 }
 
 # e2e_cluster_name: fixed name for reuse runs, unique per-invocation otherwise.
+# When the agent-cleanup journal is active the unique name embeds the run UUID:
+# the host-side reaper reclaims exactly the kind clusters whose names carry
+# the owning run's UUID, so a CI SIGKILL cannot leave the cluster orphaned.
+# The prefix is short because the node container name (<cluster>-control-plane)
+# is also the node hostname and must stay within the kernel's 64-char limit.
 e2e_cluster_name() {
   if [ "${E2E_REUSE:-0}" = "1" ]; then
     printf 'drycc-platform-e2e-dev\n'
+  elif [ -n "${AGENT_CLEANUP_RUN_UUID:-}" ]; then
+    printf 'drycc-e2e-%s\n' "$AGENT_CLEANUP_RUN_UUID"
   else
     printf 'drycc-platform-e2e-%s-%s\n' "$$" "$(date +%s)"
   fi
@@ -2261,6 +2268,17 @@ EOF
   CONTAINERS_CONF="$containers_conf" \
     kind create cluster --name "$CLUSTER" --config "$config" --kubeconfig "$KUBECONFIG" \
     || fail "kind cluster creation failed; check the runner CPU/memory/disk"
+  # Journal the cluster for the host-side reaper. Only the cluster this run
+  # created and owns is registered: a reuse run borrows the fixed dev cluster
+  # and must never journal it. E2E_KEEP journals as kept, which the reaper
+  # preserves instead of reclaiming.
+  if [ -n "${AGENT_CLEANUP_API:-}" ] && [ "${E2E_REUSE:-0}" != "1" ]; then
+    if [ "${E2E_KEEP:-0}" = "1" ]; then
+      agent_cleanup_keep kind-cluster "$CLUSTER"
+    else
+      agent_cleanup_register kind-cluster "$CLUSTER"
+    fi
+  fi
   install_kind_cri_base_spec
   configure_kind_inotify_instances
   kubectl wait --for=condition=Ready nodes --all --timeout=180s

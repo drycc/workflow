@@ -39,6 +39,22 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/e2e_lib.sh"
 
+# Agent-cleanup journaling (Woodpecker e2e agents only): CI cancel/timeout
+# SIGKILLs the whole process group, so the EXIT trap below never runs and a
+# kind cluster would be orphaned on the agent. The host-side reaper reclaims
+# journaled resources of dead runs. Machines without the library keep the
+# harness's own EXIT trap as the only cleanup, so everything here is optional.
+if [ -z "${AGENT_CLEANUP_API:-}" ] && [ -r /usr/local/lib/agent-cleanup/lib.sh ]; then
+  # shellcheck source=/dev/null
+  source /usr/local/lib/agent-cleanup/lib.sh
+fi
+if [ -n "${AGENT_CLEANUP_API:-}" ]; then
+  agent_cleanup_run_begin
+fi
+if ! declare -F agent_cleanup_run_end >/dev/null; then
+  agent_cleanup_run_end() { :; }
+fi
+
 PROFILE=${PROFILE:-core}
 E2E_REUSE=${E2E_REUSE:-0}
 E2E_KEEP=${E2E_KEEP:-0}
@@ -856,7 +872,7 @@ main() {
     export E2E_ONLY
   fi
 
-  trap cleanup EXIT
+  trap 'cleanup; agent_cleanup_run_end' EXIT
   # dump_diagnostics disables errexit while collecting; exit immediately so
   # a failing command cannot let the run continue past the first failure.
   trap 'dump_diagnostics; exit 1' ERR

@@ -1,6 +1,8 @@
 # Workflow platform E2E: kind cluster, assembled umbrella chart, real CLI journey.
 # Requires a nested-kind-capable e2e agent sized for the full platform; see
 # _tests/README.md. Do not share the agent with another E2E or build job.
+# e2e-extended runs after e2e-smoke (depends_on): two complete kind platforms
+# at once exceed a single 16 GiB agent.
 labels:
   type: e2e
 
@@ -18,6 +20,8 @@ steps:
   image: bash
   commands:
   - PROFILE=extended _tests/platform-e2e.sh
+  depends_on:
+  - e2e-smoke
   when:
     event:
     - tag
