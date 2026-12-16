@@ -516,46 +516,6 @@ function install_k3s_agent {
   configure_kubeconfig
 }
 
-# install_longhorn deploys Longhorn distributed block storage via Helm.
-# Usage: install_longhorn [helm-options...]
-#   LONGHORN_CONFIG_FILE - path to a custom Helm values file; uses defaults if unset.
-function install_longhorn {
-  options=${1:-""}
-  helm repo add longhorn https://drycc-mirrors.drycc.cc/longhorn-charts
-  helm repo update
-  if [[ -z "${LONGHORN_CONFIG_FILE}" ]] ; then
-    echo -e "\\033[32m---> Longhorn using the default configuration.\\033[0m"
-    helm_upgrade longhorn longhorn/longhorn \
-      --set csi.attacherReplicaCount=1 \
-      --set csi.provisionerReplicaCount=1 \
-      --set csi.resizerReplicaCount=1 \
-      --set csi.snapshotterReplicaCount=1 \
-      --set persistence.defaultClass=false \
-      --set longhornUI.replicas=1 \
-      --set persistence.defaultClassReplicaCount=1 \
-      --namespace longhorn-system \
-      --create-namespace $options --wait
-  else
-    helm_upgrade longhorn longhorn/longhorn -f "${LONGHORN_CONFIG_FILE}" --wait
-  fi
-  echo -e "\\033[32m---> Longhorn install completed!\\033[0m"
-}
-
-# install_mountpoint deploys the AWS Mountpoint S3 CSI driver via Helm.
-function install_mountpoint {
-  options=${1:-""}
-  helm repo add aws-mountpoint-s3-csi-driver https://drycc-mirrors.drycc.cc/mountpoint-charts
-  helm repo update
-
-  version=$(get_latest_github_release "drycc/mountpoint-s3-csi-driver" "^v[0-9]+\.[0-9]+\.[0-9]+$")
-  helm_upgrade aws-mountpoint-s3-csi-driver aws-mountpoint-s3-csi-driver/aws-mountpoint-s3-csi-driver \
-    --set supportLegacySystemDMounts=false \
-    --set image.repository=registry.drycc.cc/drycc/mountpoint-s3-csi-driver \
-    --set image.tag=${version#v} \
-    --namespace kube-system $options --wait
-  echo -e "\\033[32m---> Mountpoint install completed!\\033[0m"
-}
-
 # check_metallb validates that METALLB_CONFIG_FILE exists if it is set.
 function check_metallb {
   if [[ "${METALLB_CONFIG_FILE}" && ! -f "${METALLB_CONFIG_FILE}" ]] ; then
@@ -848,7 +808,7 @@ controller:
   imageRegistry: ${DRYCC_REGISTRY}
   appRuntimeClass: ${CONTROLLER_APP_RUNTIME_CLASS:-""}
   appGatewayClass: ${CONTROLLER_APP_GATEWAY_CLASS:-$GATEWAY_CLASS}
-  appStorageClass: ${CONTROLLER_APP_STORAGE_CLASS:-"longhorn"}
+  appStorageClass: ${CONTROLLER_APP_STORAGE_CLASS:-"juicefs"}
   filerImage: ${FILER_IMAGE}
   filerImagePullPolicy: ${FILER_IMAGE_PULL_POLICY}
   api:
@@ -967,8 +927,6 @@ function upgrade {
   install_metallb --reset-then-reuse-values
   install_gateway --reset-then-reuse-values
   install_cert_manager --reset-then-reuse-values
-  install_longhorn --reset-then-reuse-values
-  install_mountpoint --reset-then-reuse-values
   install_drycc --reset-then-reuse-values
   echo -e "\\033[32m---> Upgrade complete, enjoy life...\\033[0m"
 }
@@ -981,8 +939,6 @@ if [[ $# -eq 0 ]] ; then
   install_k3s_server
   install_helm
   install_components
-  install_longhorn
-  install_mountpoint
   install_drycc
   echo -e "\\033[32m---> Installation complete, enjoy life...\\033[0m"
 else
