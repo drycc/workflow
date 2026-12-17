@@ -69,6 +69,9 @@ function get_latest_github_release {
   local repo="$1"
   local pattern="$2"
   local base_url
+  local page=1
+  local html tags canonical_tags matches
+  local -A seen_tag_sets=()
 
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]]; then
     base_url="https://drycc-mirrors.drycc.cc/${repo}"
@@ -76,12 +79,31 @@ function get_latest_github_release {
     base_url="https://github.com/${repo}"
   fi
 
-  curl -Ls "${base_url}/releases" \
-    | grep -o "href=\"/${repo}/releases/tag/[^\"]*\"" \
-    | sed "s|href=\"/${repo}/releases/tag/||; s|\"$||" \
-    | grep -E "${pattern}" \
-    | sort -Vr \
-    | head -1
+  while true; do
+    if ! html=$(curl -fLs "${base_url}/releases?page=${page}"); then
+      return 1
+    fi
+    tags=$(printf '%s\n' "${html}" \
+      | grep -o "href=\"/${repo}/releases/tag/[^\"]*\"" \
+      | sed "s|href=\"/${repo}/releases/tag/||; s|\"$||" || true)
+    if [[ -z "${tags}" ]]; then
+      return 1
+    fi
+    canonical_tags=$(printf '%s\n' "${tags}" | sort)
+    if [[ -n "${seen_tag_sets[${canonical_tags}]+seen}" ]]; then
+      return 1
+    fi
+    seen_tag_sets["${canonical_tags}"]=1
+    matches=$(printf '%s\n' "${tags}" \
+      | grep -E "${pattern}" \
+      | sort -Vr \
+      | head -1 || true)
+    if [[ -n "${matches}" ]]; then
+      printf '%s\n' "${matches}"
+      return 0
+    fi
+    page=$((page + 1))
+  done
 }
 
 # install_helm downloads and installs the Helm CLI tool from the latest GitHub release.

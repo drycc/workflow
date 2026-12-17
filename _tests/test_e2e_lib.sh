@@ -1268,6 +1268,169 @@ production_installer_names_envoy_and_limits_shutdown_manager() {
   grep -q 'limits: {cpu: 100m, memory: 64Mi}' "$manifest"
 }
 
+load_release_lookup() {
+  local dir=$1
+  awk '
+    /^function get_latest_github_release \{/ { copying = 1 }
+    copying { print }
+    copying && /^}$/ { exit }
+  ' "$SCRIPT_DIR/../install.sh" > "$dir/release-lookup.sh"
+  # shellcheck source=/dev/null
+  source "$dir/release-lookup.sh"
+}
+
+make_release_lookup_sandbox() {
+  local dir=$1 mode=$2
+  mkdir -p "$dir"
+  : > "$dir/calls"
+  cat > "$dir/curl" << 'EOF'
+#!/usr/bin/env bash
+url="${@: -1}"
+printf '%s\n' "$url" >> "$FAKE_RELEASE_CALLS"
+if [ "$FAKE_RELEASE_MODE" = failure ]; then
+  exit 22
+fi
+case "$url" in
+  */releases\?page=*) page=${url##*page=} ;;
+  */releases) page=1 ;;
+  *) exit 64 ;;
+esac
+tag() {
+  printf 'href="/pingcap/tidb-operator/releases/tag/%s"\n' "$1"
+}
+case "$FAKE_RELEASE_MODE:$page" in
+  paginate:1)
+    tag v2.2.0-alpha.14
+    tag v1.6.6
+    ;;
+  paginate:2)
+    tag v2.2.0-alpha.6
+    ;;
+  paginate:3)
+    tag v2.0.1
+    ;;
+  first:1)
+    tag v3.9.10
+    tag v3.10.0
+    tag v3.9.11
+    ;;
+  empty:1)
+    tag v2.2.0-alpha.14
+    ;;
+  empty:2)
+    ;;
+  repeated:*)
+    tag v2.2.0-alpha.14
+    ;;
+  reordered:1)
+    tag v2.2.0-alpha.14
+    tag v2.2.0-alpha.13
+    ;;
+  reordered:2)
+    tag v2.2.0-alpha.13
+    tag v2.2.0-alpha.14
+    ;;
+  nonconsecutive:1)
+    tag v2.2.0-alpha.14
+    ;;
+  nonconsecutive:2)
+    tag v2.2.0-alpha.13
+    ;;
+  nonconsecutive:3)
+    tag v2.2.0-alpha.14
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$dir/curl"
+}
+
+production_release_lookup_paginates_to_stable_v2() {
+  local dir="$TEST_TMP/release-paginate" out status
+  make_release_lookup_sandbox "$dir" paginate
+  out=$(
+    export PATH="$dir:$PATH" INSTALL_DRYCC_MIRROR=""
+    export FAKE_RELEASE_MODE=paginate FAKE_RELEASE_CALLS="$dir/calls"
+    load_release_lookup "$dir"
+    get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$"
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ "$out" = v2.0.1 ] || return 1
+  [ "$(wc -l < "$dir/calls")" -eq 3 ] || return 1
+  local page
+  for page in 1 2 3; do
+    grep -Fxq "https://github.com/pingcap/tidb-operator/releases?page=$page" "$dir/calls" || return 1
+  done
+}
+
+production_release_lookup_keeps_first_page_match() {
+  local dir="$TEST_TMP/release-first" out status
+  make_release_lookup_sandbox "$dir" first
+  out=$(
+    export PATH="$dir:$PATH" INSTALL_DRYCC_MIRROR=""
+    export FAKE_RELEASE_MODE=first FAKE_RELEASE_CALLS="$dir/calls"
+    load_release_lookup "$dir"
+    get_latest_github_release "pingcap/tidb-operator" "^v[0-9]+\.[0-9]+\.[0-9]+$"
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  [ "$out" = v3.10.0 ] || return 1
+  [ "$(wc -l < "$dir/calls")" -eq 1 ]
+}
+
+production_release_lookup_stops_without_a_match() {
+  local mode dir out status expected
+  for mode in empty repeated failure; do
+    dir="$TEST_TMP/release-stop-$mode"
+    make_release_lookup_sandbox "$dir" "$mode"
+    out=$(
+      export PATH="$dir:$PATH" INSTALL_DRYCC_MIRROR=""
+      export FAKE_RELEASE_MODE="$mode" FAKE_RELEASE_CALLS="$dir/calls"
+      load_release_lookup "$dir"
+      get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$"
+    )
+    status=$?
+    [ "$status" -ne 0 ] || return 1
+    [ -z "$out" ] || return 1
+    expected=2
+    if [ "$mode" = failure ]; then
+      expected=1
+    fi
+    [ "$(wc -l < "$dir/calls")" -eq "$expected" ] || return 1
+  done
+}
+
+production_release_lookup_stops_on_reordered_tags() {
+  local dir="$TEST_TMP/release-stop-reordered" out status
+  make_release_lookup_sandbox "$dir" reordered
+  out=$(
+    export PATH="$dir:$PATH" INSTALL_DRYCC_MIRROR=""
+    export FAKE_RELEASE_MODE=reordered FAKE_RELEASE_CALLS="$dir/calls"
+    load_release_lookup "$dir"
+    get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$"
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  [ -z "$out" ] || return 1
+  [ "$(wc -l < "$dir/calls")" -eq 2 ]
+}
+
+production_release_lookup_stops_on_nonconsecutive_repeat() {
+  local dir="$TEST_TMP/release-stop-nonconsecutive" out status
+  make_release_lookup_sandbox "$dir" nonconsecutive
+  out=$(
+    export PATH="$dir:$PATH" INSTALL_DRYCC_MIRROR=""
+    export FAKE_RELEASE_MODE=nonconsecutive FAKE_RELEASE_CALLS="$dir/calls"
+    load_release_lookup "$dir"
+    get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$"
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  [ -z "$out" ] || return 1
+  [ "$(wc -l < "$dir/calls")" -eq 3 ]
+}
+
 apply_preflight_gateway_uses_fixed_namespace() {
   local dir="$TEST_TMP/eg-preflight-gw"
   make_eg_sandbox "$dir"
@@ -1309,6 +1472,16 @@ check "install_gateway_class applies EnvoyProxy first with a ClusterIP Service" 
   install_gateway_class_orders_envoyproxy_first_with_clusterip
 check "production installer avoids app Service collisions and quota failures" \
   production_installer_names_envoy_and_limits_shutdown_manager
+check "release lookup paginates to a stable v2" \
+  production_release_lookup_paginates_to_stable_v2
+check "release lookup keeps first-page matching and version sorting" \
+  production_release_lookup_keeps_first_page_match
+check "release lookup stops on empty, repeated, and failed pages" \
+  production_release_lookup_stops_without_a_match
+check "release lookup stops when page tags are reordered" \
+  production_release_lookup_stops_on_reordered_tags
+check "release lookup stops on a nonconsecutive repeated page" \
+  production_release_lookup_stops_on_nonconsecutive_repeat
 check "apply_preflight_gateway uses the fixed drycc namespace" \
   apply_preflight_gateway_uses_fixed_namespace
 check "remove_preflight_gateway deletes only the run's throwaway Gateway" \
