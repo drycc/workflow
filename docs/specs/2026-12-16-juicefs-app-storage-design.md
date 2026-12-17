@@ -221,10 +221,12 @@ same position, after `install_drycc`.
    documented as the operator's responsibility. The CSI driver chart
    and the TiDB Operator are installed by the installer in either mode.
    If unset, the installer generates and applies the default manifest:
-   a one-shot `minio/mc` Job that creates bucket `${JUICEFS_BUCKET}`
-   (default `juicefs`) on `http://drycc-storage.drycc.svc:9000` if it
-   does not exist, with credentials read at run time from the
-   `storage-creds` Secret in namespace `drycc` (the Job is idempotent);
+   a one-shot `ghcr.io/rclone/rclone:1.76.1` Job that runs
+    `rclone mkdir rustfs:${JUICEFS_BUCKET:-juicefs}` on
+   `http://drycc-storage.drycc.svc:9000` (default `juicefs`) if the
+   bucket does not exist, with S3 environment configuration and
+   credentials read at run time from the `storage-creds` Secret in
+   namespace `drycc` (the Job is idempotent);
    and a JuiceFS Secret plus the `juicefs` StorageClass:
    - `provisioner: csi.juicefs.com`, dynamic provisioning,
      `reclaimPolicy: Delete`, `allowVolumeExpansion: true`;

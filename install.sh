@@ -432,24 +432,24 @@ function configure_registry {
 mirrors:
   docker.io:
     endpoint:
-    - "https://docker.m.daocloud.io"
     - "https://docker.mirror.drycc.cc"
     - "https://registry-1.docker.io"
   quay.io:
     endpoint:
-    - "https://quay.m.daocloud.io"
     - "https://quay.mirror.drycc.cc"
     - "https://quay.io"
   gcr.io:
     endpoint:
-    - "https://gcr.m.daocloud.io"
     - "https://gcr.mirror.drycc.cc"
     - "https://gcr.io"
   registry.k8s.io:
     endpoint:
-    - "https://k8s.m.daocloud.io"
     - "https://k8s.mirror.drycc.cc"
     - "https://registry.k8s.io"
+  ghcr.io:
+    endpoint:
+    - "https://ghcr.mirror.drycc.cc"
+    - "https://ghcr.io"
 EOF
   fi
 }
@@ -688,12 +688,24 @@ spec:
     spec:
       restartPolicy: Never
       containers:
-      - name: mc
-        image: minio/mc
-        command: ["sh", "-c", "mc mb --ignore-existing rustfs/${JUICEFS_BUCKET:-juicefs}"]
+      - name: rclone
+        image: ghcr.io/rclone/rclone:1.76.1
+        command: ["sh", "-c", "rclone mkdir rustfs:${JUICEFS_BUCKET:-juicefs}"]
         env:
-        - name: MC_HOST_rustfs
-          value: "http://${accesskey}:${secretkey}@drycc-storage.drycc.svc:9000"
+        - name: RCLONE_CONFIG_RUSTFS_TYPE
+          value: s3
+        - name: RCLONE_CONFIG_RUSTFS_PROVIDER
+          value: Other
+        - name: RCLONE_CONFIG_RUSTFS_ENV_AUTH
+          value: "false"
+        - name: RCLONE_CONFIG_RUSTFS_ACCESS_KEY_ID
+          value: "${accesskey}"
+        - name: RCLONE_CONFIG_RUSTFS_SECRET_ACCESS_KEY
+          value: "${secretkey}"
+        - name: RCLONE_CONFIG_RUSTFS_ENDPOINT
+          value: http://drycc-storage.drycc.svc:9000
+        - name: RCLONE_CONFIG_RUSTFS_FORCE_PATH_STYLE
+          value: "true"
 EOF
   kubectl wait --namespace juicefs-system --for=condition=complete job/juicefs-create-bucket --timeout=120s
 
@@ -831,7 +843,7 @@ function install_gateway() {
   # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
   # only affects containerd image pulls), so the China mirror is explicit.
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    eg_charts_url=oci://docker.m.daocloud.io/envoyproxy
+    eg_charts_url=oci://docker.mirror.drycc.cc/envoyproxy
   else
     eg_charts_url=oci://docker.io/envoyproxy
   fi
@@ -1084,7 +1096,7 @@ imagebuilder:
     location = "registry-1.docker.io"
     [[registry.mirror]]
     prefix = "docker.io"
-    location = "hub-mirror.c.163.com"
+    location = "docker.mirror.drycc.cc"
 EOF
   else
     cat << EOF > "/tmp/drycc-mirror-values.yaml"

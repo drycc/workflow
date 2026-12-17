@@ -195,7 +195,7 @@ git commit -m "feat: meter network usage via Envoy dataplane metrics; reserve en
 - Modify: `workflow/install.sh:528-595` (whole `install_gateway` function)
 
 **Interfaces:**
-- Consumes: `helm_upgrade` helper (install.sh:108), official EG charts (docker.io, or daocloud mirror in cn mode), `kubectl` server-side apply.
+- Consumes: `helm_upgrade` helper (install.sh:108), official EG charts (docker.io, or `docker.mirror.drycc.cc` in cn mode), `kubectl` server-side apply.
 - Produces: CRDs (Gateway API standard + EG's own) rendered from the `envoy-gateway-crds` chart and applied via `kubectl apply --server-side` (the chart is not helm-installed — its rendered CRDs exceed the 1MB release Secret limit); one helm release `envoy-gateway` in namespace `envoy-gateway-system`; cluster-scoped `GatewayClass/eg` + `EnvoyProxy/eg`; `GATEWAY_CLASS` still flows into generated values at install.sh:671 and install.sh:694 (unchanged call sites).
 
 - [ ] **Step 1: Rewrite the function** to exactly this shape (removing the istio repo, the three istio releases, `PILOT_*`, the standard-channel detection/deletion block, the GitHub release lookup, and the mirror URL selection):
@@ -316,7 +316,7 @@ git commit -m "docs: Envoy Gateway baseline in chart wiring and design registry"
 
 **Files:** none (verification only).
 
-**Sources:** official charts (`oci://docker.io/envoyproxy/...`, pinned `ENVOY_GATEWAY_VERSION`) and official images (no registry override). On the test cluster, docker.io OCI chart pulls time out, so the daocloud mirror (`oci://docker.m.daocloud.io/envoyproxy/...`, same digest) is used for the live run; container images already resolve through the containerd daocloud mirror.
+**Sources:** official charts (`oci://docker.io/envoyproxy/...`, pinned `ENVOY_GATEWAY_VERSION`) and official images (no registry override). In CN mode, charts and container images use `docker.mirror.drycc.cc`, with official upstream registries as fallbacks.
 
 - [ ] **Step 1: Static suite** — `bash -n install.sh install-cli.sh uninstall.sh`; gateway chart render assertions (Task 1 Step 3); controller test suites (Tasks 2–3).
 

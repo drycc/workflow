@@ -1268,6 +1268,86 @@ production_installer_names_envoy_and_limits_shutdown_manager() {
   grep -q 'limits: {cpu: 100m, memory: 64Mi}' "$manifest"
 }
 
+production_registry_mirrors_prefer_drycc_and_cover_ghcr() {
+  local dir="$TEST_TMP/registry-mirrors"
+  mkdir -p "$dir"
+  awk '
+    /^function configure_registry \{/ { copying = 1 }
+    copying { print }
+    copying && /^}$/ { exit }
+  ' "$SCRIPT_DIR/../install.sh" > "$dir/configure-registry.sh"
+  (
+    export REGISTRY_CONFIG_PATH="$dir"
+    export REGISTRY_CONFIG_FILE="$dir/registries.yaml"
+    export INSTALL_DRYCC_MIRROR=cn
+    source "$dir/configure-registry.sh"
+    configure_registry
+  ) || return 1
+  python3 - "$dir/registries.yaml" << 'PY'
+import sys
+import yaml
+
+with open(sys.argv[1]) as handle:
+    config = yaml.safe_load(handle)
+expected = {
+    "docker.io": ["https://docker.mirror.drycc.cc", "https://registry-1.docker.io"],
+    "quay.io": ["https://quay.mirror.drycc.cc", "https://quay.io"],
+    "gcr.io": ["https://gcr.mirror.drycc.cc", "https://gcr.io"],
+    "registry.k8s.io": ["https://k8s.mirror.drycc.cc", "https://registry.k8s.io"],
+    "ghcr.io": ["https://ghcr.mirror.drycc.cc", "https://ghcr.io"],
+}
+assert set(config["mirrors"]) == set(expected)
+for registry, endpoints in expected.items():
+    assert config["mirrors"][registry]["endpoint"] == endpoints
+for forbidden in ("daocloud", "hub-mirror.c.163.com"):
+    assert forbidden not in str(config)
+PY
+}
+
+production_gateway_uses_drycc_chart_mirror() {
+  local manifest="$TEST_TMP/install-gateway.sh"
+  awk '
+    /^function install_gateway\(\)/ { copying = 1 }
+    copying { print }
+    copying && /^}$/ { exit }
+  ' "$SCRIPT_DIR/../install.sh" > "$manifest"
+  grep -q 'eg_charts_url=oci://docker.mirror.drycc.cc/envoyproxy' "$manifest" || return 1
+  grep -q 'eg_charts_url=oci://docker.io/envoyproxy' "$manifest" || return 1
+  ! grep -q 'daocloud' "$manifest"
+  ! grep -q 'daocloud' "$SCRIPT_DIR/../docs/specs/2026-12-01-envoy-gateway-migration-design.md"
+}
+
+production_imagebuilder_uses_drycc_build_mirror() {
+  local manifest="$TEST_TMP/imagebuilder-mirror-values.yaml"
+  awk '
+    /cat << EOF > "\/tmp\/drycc-mirror-values.yaml"/ { copying = 1 }
+    copying { print }
+    copying && /^EOF$/ { exit }
+  ' "$SCRIPT_DIR/../install.sh" > "$manifest"
+  grep -q 'location = "registry-1.docker.io"' "$manifest" || return 1
+  grep -q 'location = "docker.mirror.drycc.cc"' "$manifest" || return 1
+  ! grep -Eq 'hub-mirror\.c\.163\.com|daocloud' "$manifest"
+}
+
+production_bucket_job_uses_rclone() {
+  local manifest="$TEST_TMP/juicefs-bucket-job.yaml"
+  awk '
+    /^kind: Job$/ { copying = 1 }
+    /^kind: Secret$/ { copying = 0 }
+    copying { print }
+  ' "$SCRIPT_DIR/../install.sh" > "$manifest"
+  grep -q 'image: ghcr.io/rclone/rclone:1.76.1' "$manifest" || return 1
+  grep -q 'rclone mkdir rustfs:' "$manifest" || return 1
+  ! grep -q 'rclone mkdir rustfs/' "$manifest"
+  ! grep -q 'minio/mc' "$SCRIPT_DIR/../docs/specs/2026-12-16-juicefs-app-storage-design.md"
+  ! grep -q 'minio/mc' "$SCRIPT_DIR/../docs/plans/2026-12-16-juicefs-app-storage.md"
+  local key
+  for key in TYPE PROVIDER ENV_AUTH ACCESS_KEY_ID SECRET_ACCESS_KEY ENDPOINT FORCE_PATH_STYLE; do
+    grep -q "RCLONE_CONFIG_RUSTFS_${key}" "$manifest" || return 1
+  done
+  ! grep -Eq 'minio/mc|MC_HOST_|hostPath|curl -fsSL|sha256sum' "$manifest"
+}
+
 load_release_lookup() {
   local dir=$1
   awk '
@@ -1472,6 +1552,14 @@ check "install_gateway_class applies EnvoyProxy first with a ClusterIP Service" 
   install_gateway_class_orders_envoyproxy_first_with_clusterip
 check "production installer avoids app Service collisions and quota failures" \
   production_installer_names_envoy_and_limits_shutdown_manager
+check "registry mirrors prefer Drycc and include GHCR" \
+  production_registry_mirrors_prefer_drycc_and_cover_ghcr
+check "production Gateway uses the Drycc chart mirror" \
+  production_gateway_uses_drycc_chart_mirror
+check "imagebuilder uses the Drycc build mirror" \
+  production_imagebuilder_uses_drycc_build_mirror
+check "JuiceFS bucket Job uses rclone" \
+  production_bucket_job_uses_rclone
 check "release lookup paginates to a stable v2" \
   production_release_lookup_paginates_to_stable_v2
 check "release lookup keeps first-page matching and version sorting" \

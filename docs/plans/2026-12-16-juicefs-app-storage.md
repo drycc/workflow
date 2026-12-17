@@ -243,12 +243,24 @@ spec:
     spec:
       restartPolicy: Never
       containers:
-      - name: mc
-        image: minio/mc
-        command: ["sh", "-c", "mc mb --ignore-existing rustfs/${JUICEFS_BUCKET:-juicefs}"]
+      - name: rclone
+        image: ghcr.io/rclone/rclone:1.76.1
+        command: ["sh", "-c", "rclone mkdir rustfs:${JUICEFS_BUCKET:-juicefs}"]
         env:
-        - name: MC_HOST_rustfs
-          value: "http://${accesskey}:${secretkey}@drycc-storage.drycc.svc:9000"
+        - name: RCLONE_CONFIG_RUSTFS_TYPE
+          value: s3
+        - name: RCLONE_CONFIG_RUSTFS_PROVIDER
+          value: Other
+        - name: RCLONE_CONFIG_RUSTFS_ENV_AUTH
+          value: "false"
+        - name: RCLONE_CONFIG_RUSTFS_ACCESS_KEY_ID
+          value: "${accesskey}"
+        - name: RCLONE_CONFIG_RUSTFS_SECRET_ACCESS_KEY
+          value: "${secretkey}"
+        - name: RCLONE_CONFIG_RUSTFS_ENDPOINT
+          value: http://drycc-storage.drycc.svc:9000
+        - name: RCLONE_CONFIG_RUSTFS_FORCE_PATH_STYLE
+          value: "true"
 EOF
   kubectl wait --namespace juicefs-system --for=condition=complete job/juicefs-create-bucket --timeout=120s
 
