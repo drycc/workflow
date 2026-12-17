@@ -74,7 +74,7 @@ function get_latest_github_release {
   local -A seen_tag_sets=()
 
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]]; then
-    base_url="https://drycc-mirrors.drycc.cc/${repo}"
+    base_url="https://mirrors.drycc.cc/${repo}"
   else
     base_url="https://github.com/${repo}"
   fi
@@ -112,7 +112,7 @@ function install_helm {
   version=$(get_latest_github_release "helm/helm" "^v[0-9]+\.[0-9]+\.[0-9]+$")
   tar_name="helm-${version}-linux-${ARCH}.tar.gz"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    helm_download_url="https://drycc-mirrors.drycc.cc/helm/${tar_name}"
+    helm_download_url="https://mirrors.drycc.cc/helm/${tar_name}"
   else
     helm_download_url="https://get.helm.sh/${tar_name}"
   fi
@@ -329,7 +329,7 @@ EOF
 function install_crun_runtime {
   echo -e "\\033[32m---> Start install crun runtime\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    crun_base_url="https://drycc-mirrors.drycc.cc/containers"
+    crun_base_url="https://mirrors.drycc.cc/containers"
   else
     crun_base_url="https://github.com/containers"
   fi
@@ -347,7 +347,7 @@ function install_crun_runtime {
 function install_kata_runtime {
   echo -e "\\033[32m---> Start install kata runtime\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    kata_base_url="https://drycc-mirrors.drycc.cc/kata-containers"
+    kata_base_url="https://mirrors.drycc.cc/kata-containers"
   else
     kata_base_url="https://github.com/kata-containers"
   fi
@@ -425,31 +425,39 @@ EOF
 
 # configure_registry writes container registry mirror configuration for k3s/containerd.
 # Only applies when INSTALL_DRYCC_MIRROR is set to "cn".
+# One host, m.drycc.cc, serves every upstream through its registry path segment
+# (https://m.drycc.cc/v2/<registry>/...). K3s rewrites never apply to the implicit
+# default endpoint, so the upstream registry remains the untouched fallback.
 function configure_registry {
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]]; then
     mkdir -p "${REGISTRY_CONFIG_PATH}"
-    cat << EOF > "${REGISTRY_CONFIG_FILE}"
+    cat << 'EOF' > "${REGISTRY_CONFIG_FILE}"
 mirrors:
   docker.io:
     endpoint:
-    - "https://docker.mirror.drycc.cc"
-    - "https://registry-1.docker.io"
+    - "https://m.drycc.cc"
+    rewrite:
+      "^(.*)$": "docker.io/$1"
   quay.io:
     endpoint:
-    - "https://quay.mirror.drycc.cc"
-    - "https://quay.io"
+    - "https://m.drycc.cc"
+    rewrite:
+      "^(.*)$": "quay.io/$1"
   gcr.io:
     endpoint:
-    - "https://gcr.mirror.drycc.cc"
-    - "https://gcr.io"
+    - "https://m.drycc.cc"
+    rewrite:
+      "^(.*)$": "gcr.io/$1"
   registry.k8s.io:
     endpoint:
-    - "https://k8s.mirror.drycc.cc"
-    - "https://registry.k8s.io"
+    - "https://m.drycc.cc"
+    rewrite:
+      "^(.*)$": "registry.k8s.io/$1"
   ghcr.io:
     endpoint:
-    - "https://ghcr.mirror.drycc.cc"
-    - "https://ghcr.io"
+    - "https://m.drycc.cc"
+    rewrite:
+      "^(.*)$": "ghcr.io/$1"
 EOF
   fi
 }
@@ -465,7 +473,7 @@ function configure_k3s_mirrors {
   echo -e "\\033[32m---> Start configuring k3s mirrors\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
     INSTALL_K3S_MIRROR="${INSTALL_DRYCC_MIRROR}"
-    k3s_install_url="https://drycc-mirrors.drycc.cc/get-k3s/"
+    k3s_install_url="https://mirrors.drycc.cc/get-k3s/"
     export INSTALL_K3S_MIRROR
   else
     k3s_install_url="https://get.k3s.io"
@@ -566,7 +574,7 @@ function install_juicefs {
   kubectl create namespace juicefs-system >/dev/null 2>&1 || true
 
   # JuiceFS CSI driver: no chart-managed StorageClass, no dashboard
-  helm repo add juicefs https://drycc-mirrors.drycc.cc/juicefs-charts
+  helm repo add juicefs https://mirrors.drycc.cc/juicefs-charts
   helm repo update
   helm_upgrade juicefs-csi-driver juicefs/juicefs-csi-driver \
     --set dashboard.enabled=false \
@@ -575,8 +583,8 @@ function install_juicefs {
 
   # TiDB Operator v2 from the mirrored GitHub release assets
   version=$(get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$")
-  kubectl apply --server-side -f "https://drycc-mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
-  kubectl apply --server-side -f "https://drycc-mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
 
   if [[ -n "${JUICEFS_CONFIG_FILE}" ]] ; then
     kubectl apply --server-side -f "${JUICEFS_CONFIG_FILE}"
@@ -843,7 +851,7 @@ function install_gateway() {
   # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
   # only affects containerd image pulls), so the China mirror is explicit.
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    eg_charts_url=oci://docker.mirror.drycc.cc/envoyproxy
+    eg_charts_url=oci://m.drycc.cc/docker.io/envoyproxy
   else
     eg_charts_url=oci://docker.io/envoyproxy
   fi
@@ -1096,7 +1104,7 @@ imagebuilder:
     location = "registry-1.docker.io"
     [[registry.mirror]]
     prefix = "docker.io"
-    location = "docker.mirror.drycc.cc"
+    location = "m.drycc.cc/docker.io"
 EOF
   else
     cat << EOF > "/tmp/drycc-mirror-values.yaml"

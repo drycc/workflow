@@ -50,7 +50,7 @@ if ($env:INSTALL_DRYCC_VERSION) {
 
 # Support mirror for China users
 if ($env:INSTALL_DRYCC_MIRROR -eq "cn") {
-    $script:DryccBinUrlBase = "https://drycc-mirrors.drycc.cc/drycc/workflow-cli/releases"
+    $script:DryccBinUrlBase = "https://mirrors.drycc.cc/drycc/workflow-cli/releases"
 } else {
     $script:DryccBinUrlBase = "https://github.com/drycc/workflow-cli/releases"
 }

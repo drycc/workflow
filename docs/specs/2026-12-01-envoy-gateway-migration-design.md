@@ -260,7 +260,7 @@ function install_gateway() {
   # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
   # only affects containerd image pulls), so the China mirror is explicit.
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    eg_charts_url=oci://docker.mirror.drycc.cc/envoyproxy
+    eg_charts_url=oci://m.drycc.cc/docker.io/envoyproxy
   else
     eg_charts_url=oci://docker.io/envoyproxy
   fi
@@ -394,10 +394,10 @@ charts from `oci://docker.io/envoyproxy/gateway-helm` and
 `ENVOY_GATEWAY_VERSION`, default `v1.10.0`); images are the chart's
 defaults (`docker.io/envoyproxy/gateway`, `docker.io/envoyproxy/envoy`),
 with no `global.imageRegistry` override. In CN mode `install_gateway`
-uses `oci://docker.mirror.drycc.cc/envoyproxy/...`, and containerd uses
-`docker.mirror.drycc.cc` before `registry-1.docker.io`; outside CN mode
-the official Docker Hub endpoints are used directly. Component publication
-remains on `registry.drycc.cc`.
+uses `oci://m.drycc.cc/docker.io/envoyproxy/...`, and K3s pulls containerd
+images through `https://m.drycc.cc/v2/<registry>/...` before falling back to
+the upstream registry; outside CN mode the official Docker Hub endpoints are
+used directly. Component publication remains on `registry.drycc.cc`.
 
 ## 5. Install and Upgrade Semantics
 
@@ -479,7 +479,7 @@ Live acceptance (on the target cluster, with the user's approval):
 | Gateway chart (Gateway API objects) | §4.2 of this document; `gateway/charts/gateway` | `implemented` | route.yaml renders every route at `v1` (verified by helm template, default and cert-manager-enabled); chart release `v1.1.0`. |
 | Controller Gateway API manifests | §4.3 of this document; `controller` repository | `implemented` | TCPRoute/UDPRoute `v1alpha2` → `v1` in the scheduler with new apiVersion assertions (RED→GREEN); scheduler gateway suite 15/15 and API gateway suite 30/30 green. |
 | Controller network-usage metering | §4.3 of this document; `controller` repository | `partially implemented` | promql template and metrics.json now use Envoy dataplane byte counters (HTTP/TCP/UDP), with metric names verified against a live dataplane's `/stats/prometheus`. The full VictoriaMetrics billing loop is pending until the platform is installed. |
-| Envoy Gateway chart and image sources | §4.4 of this document | `implemented` | CN mode uses `oci://docker.mirror.drycc.cc/envoyproxy/...` and the Drycc containerd mirror, with official upstreams as fallbacks. Verified by rendering both OCI charts through the Drycc mirror. |
+| Envoy Gateway chart and image sources | §4.4 of this document | `implemented` | CN mode uses `oci://m.drycc.cc/docker.io/envoyproxy/...` and the Drycc containerd mirror, with official upstreams as fallbacks. Verified by rendering both OCI charts through the Drycc mirror. |
 | Cilium CNI | §3 of this document; no separate component design required | `no change required` | Remains CNI-only with `envoy.enabled=false`; its Gateway API implementation stays disabled. |
 | Gateway API CRD and k3s packaging | §3 of this document; no separate component design required | `implemented` | Both CRD sets are rendered from the `envoy-gateway-crds` chart and applied with kubectl SSA (the chart is not helm-installed due to the release Secret size limit, verified live). k3s `--disable=gateway-api-crd` in place. Standard channel v1.6.1 installed and serving traffic on the test cluster. |
 

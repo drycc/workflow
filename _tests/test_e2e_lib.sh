@@ -1290,16 +1290,26 @@ import yaml
 with open(sys.argv[1]) as handle:
     config = yaml.safe_load(handle)
 expected = {
-    "docker.io": ["https://docker.mirror.drycc.cc", "https://registry-1.docker.io"],
-    "quay.io": ["https://quay.mirror.drycc.cc", "https://quay.io"],
-    "gcr.io": ["https://gcr.mirror.drycc.cc", "https://gcr.io"],
-    "registry.k8s.io": ["https://k8s.mirror.drycc.cc", "https://registry.k8s.io"],
-    "ghcr.io": ["https://ghcr.mirror.drycc.cc", "https://ghcr.io"],
+    "docker.io": "docker.io/$1",
+    "quay.io": "quay.io/$1",
+    "gcr.io": "gcr.io/$1",
+    "registry.k8s.io": "registry.k8s.io/$1",
+    "ghcr.io": "ghcr.io/$1",
 }
 assert set(config["mirrors"]) == set(expected)
-for registry, endpoints in expected.items():
-    assert config["mirrors"][registry]["endpoint"] == endpoints
-for forbidden in ("daocloud", "hub-mirror.c.163.com"):
+for registry, rewrite in expected.items():
+    mirror = config["mirrors"][registry]
+    assert mirror["endpoint"] == ["https://m.drycc.cc"]
+    assert mirror["rewrite"] == {"^(.*)$": rewrite}
+for forbidden in (
+    "daocloud",
+    "hub-mirror.c.163.com",
+    "docker.m.drycc.cc",
+    "quay.m.drycc.cc",
+    "gcr.m.drycc.cc",
+    "k8s.m.drycc.cc",
+    "ghcr.m.drycc.cc",
+):
     assert forbidden not in str(config)
 PY
 }
@@ -1311,7 +1321,7 @@ production_gateway_uses_drycc_chart_mirror() {
     copying { print }
     copying && /^}$/ { exit }
   ' "$SCRIPT_DIR/../install.sh" > "$manifest"
-  grep -q 'eg_charts_url=oci://docker.mirror.drycc.cc/envoyproxy' "$manifest" || return 1
+  grep -q 'eg_charts_url=oci://m.drycc.cc/docker.io/envoyproxy' "$manifest" || return 1
   grep -q 'eg_charts_url=oci://docker.io/envoyproxy' "$manifest" || return 1
   ! grep -q 'daocloud' "$manifest"
   ! grep -q 'daocloud' "$SCRIPT_DIR/../docs/specs/2026-12-01-envoy-gateway-migration-design.md"
@@ -1325,7 +1335,7 @@ production_imagebuilder_uses_drycc_build_mirror() {
     copying && /^EOF$/ { exit }
   ' "$SCRIPT_DIR/../install.sh" > "$manifest"
   grep -q 'location = "registry-1.docker.io"' "$manifest" || return 1
-  grep -q 'location = "docker.mirror.drycc.cc"' "$manifest" || return 1
+  grep -q 'location = "m.drycc.cc/docker.io"' "$manifest" || return 1
   ! grep -Eq 'hub-mirror\.c\.163\.com|daocloud' "$manifest"
 }
 
