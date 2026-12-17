@@ -22,6 +22,106 @@ git history, not in tracked documents. When removing a component, remove
 its references; when writing a process document, derive the rules without
 citing where they came from.
 
+## AGENTS.md Maintenance
+
+AGENTS.md files contain rules only. Do not record modification
+history, change logs, session records, dated decisions, or evaluation
+narratives in any AGENTS.md; that context belongs in git history.
+
+When a change alters code patterns, conventions, or architecture,
+update the affected AGENTS.md in the same commit. Every family
+repository keeps an AGENTS.md whose reference block points to this
+file as the source of the platform-wide rules; sub-repo files add
+repository-specific rules only and never duplicate the common ones.
+
+## Commit Message Format
+
+Commit subjects use `type(scope): subject` with the domain as scope,
+for example `feat(gateways): add gateway list and apply methods`.
+One commit per feature per repository. Commit messages are English
+(see Language).
+
+## Design Discipline
+
+Before designing, inspect the closest existing implementation in the
+target repository and name it as the reference. Treat external projects
+as semantic references, not local style guides. Satisfy the requirement
+with the smallest design and the fewest file changes: no schema
+versions, lifecycle states, compatibility envelopes, or extension
+points without a current requirement, and no defensive abstractions for
+hypothetical callers. Keep changes minimal: no unrelated refactoring,
+dependency upgrades, or drive-by fixes in a feature change.
+
+## Test Discipline
+
+Every new feature ships with tests at the layer it changes: unit tests
+are mandatory for new logic, and end-to-end tests are mandatory when
+the feature changes real cluster behavior or chart wiring. The full
+test profile must pass before a feature is claimed complete; never
+commit code without tests or report completion without running the
+tests locally. Tests are hermetic: they never reach the network, the
+package manager, or a real external service — replace external
+dependencies with stubs or fakes and keep them deterministic.
+
+## Verification Honesty
+
+Report every skipped, blocked, or impossible verification explicitly.
+Never silently skip a check, and never claim a verification passed when
+it did not run or did not pass.
+
+## Controller API Contract
+
+The Controller REST API is the single source of truth for the platform
+resource API. JSON field names are snake_case; Kubernetes camelCase is
+translated at the Controller serializer boundary (`CamelCaseJSONField`).
+Every client — controller-sdk-go, workflow-cli, dashboard, TOML
+payloads, and documentation examples — mirrors the Controller's
+serializer output exactly and never invents field names. CLI command
+fields and documentation examples use snake_case (`liveness_probe`,
+`http_get`, `backend_refs`); Kubernetes camelCase appears only in prose
+about the underlying resources.
+
+## Downstream Synchronization
+
+A change to a repository that sibling repositories consume is not
+complete until every consumer pins the new revision and its builds and
+tests pass within the same delivery. Check references before starting
+and again before claiming completion. Canonical cases:
+`controller-sdk-go` changes propagate to `builder` and `workflow-cli`
+via commit-hash pinning; `pkg` follows the same rule. Never claim
+downstream verification passed when it did not.
+
+## No Committed Local State
+
+Never commit generated artifacts (`vendor/`, `coverage.txt`) or leave a
+temporary `go.mod` `replace` directive or `go.work` file in a change.
+
+## CLI Output Fidelity
+
+The TOML printed by `<domain> info` must be re-usable verbatim as
+`<domain> apply` input. Documentation examples must mirror real CLI
+output, omitting only fields the command context supplies.
+
+## Helm Chart Hygiene
+
+`Chart.yaml` must not contain `engine: gotpl`; Helm v4's strict parser
+rejects it. Document chart values with `## @param` blocks.
+
+## Build and Test Command Conventions
+
+Component repositories expose the shared Makefile targets `test-style`,
+`test-unit`, and `test`, run inside the `${DEV_REGISTRY}/drycc/go-dev`
+or `python-dev` image with `DEV_REGISTRY` and `CODENAME` exported (see
+CI-Injected Build Variables). Keep these target names when adding or
+changing Makefiles so CI and humans share one interface.
+
+## Local Development Dependencies
+
+Prefer already-running local PostgreSQL and Valkey/Redis services over
+starting containers: probe Unix sockets and `127.0.0.1:5432/6379`, and
+check `podman ps` and local processes before spawning containerized
+dependencies. Containers and SQLite are fallbacks only.
+
 ## Project Purpose
 
 Drycc Workflow packages and documents the open-source CaaS platform. Individual
@@ -100,6 +200,20 @@ Read each project's own `AGENTS.md` before modifying it.
 | `../database`, `../valkey` | Persistence and cache infrastructure. |
 | `../registry`, `../storage` | Registry and object storage components. |
 | `../grafana`, `../victoriametrics`, `../fluentbit`, `../quickwit` | Metrics, logging, and observability components. |
+| `../base` | Debian base container image shared by all component images (`FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}`). |
+| `../common` | Shared Helm library chart, forked from Bitnami, that groups common logic across drycc charts. |
+| `../filer` | File/object service image consumed by the Controller for per-app file storage. |
+| `../go-dev`, `../python-dev` | Go and Python development toolbox images used as standard build and test environments. |
+| `../pack-images` | Builds and publishes the Cloud Native Buildpacks base images for buildpack app builds. |
+| `../stacks` | Compiles binary stack packages on demand; a `<stack>@<version>` git tag is a build request. |
+| `../samples` | Sample implementations of core components for learning and testing. |
+| `../status` | Uptime monitor and status page for drycc.cc, powered by Upptime. |
+| `../website` | Documentation website (Hugo/Docsy); content is bilingual English and Chinese by design. |
+| `../resources` | Standalone Kubernetes Service Catalog (svcat) resource manager extracted from the Controller. |
+| `../containers` | Drycc Addons containerized application images. |
+| `../drycc-addons/addons` | Addon catalog consumed by the Helm Broker; charts follow the Bitnami chart structure. |
+| `../drycc-addons/charts` | Helm charts for the drycc addons platform (Crossplane + Helm backends). |
+| `../drycc-devops` | Collection of drycc building tools; a simple, extensible CI engine. |
 
 ## Global Organization Invariants
 
@@ -132,9 +246,12 @@ The target global design requires an explicit architecture review to change:
   or ambiguous Usage.
 - Organization archival, Workspace unbinding, and local Workspace deletion do
   not cascade to other Clusters. There is no global Workspace finalizer.
-- Dashboard v2 uses the current Dashboard UI as its product baseline and
-  references Manager v1's existing Cluster registration, persistent
-  current-Cluster UI state, and URL-path Controller proxying for Dashboard Web.
+- Dashboard v2 uses the current Dashboard UI as its product baseline.
+  Manager v1 is a multi-cluster reference for Cluster registration and
+  URL-path Controller proxying for Dashboard Web, not a runtime
+  dependency. Dashboard keeps session-scoped cluster context with
+  page-level selectors; there is no persistent current-Cluster topbar
+  switcher.
 - workflow-cli and controller-sdk-go connect directly to the selected
   Controller, not through Dashboard. Existing Controller authentication,
   resource APIs, WebSockets, and Builder behavior remain unchanged. Dashboard
@@ -262,6 +379,18 @@ umbrella chart resolves its `x.x.x` dependency wildcards at workflow tag time
 (component charts must be fully published first, and no unrelated version may
 land in between), and a failed tag pipeline must be caught by the runbook's
 verification steps rather than silently skipping the release.
+
+Component e2e pipelines that need nested kind run only on the dedicated
+e2e agent: label the workflow `type: e2e` so Woodpecker schedules it
+there (agent fleet details in `../drycc-devops/AGENTS.md`). kind is not
+installed on normal build agents, and normal `type: exec` workloads
+must not require it.
+
+A Woodpecker workflow timeout is a per-project setting in the Woodpecker
+project configuration, not a pipeline-YAML key; Woodpecker rejects an
+unknown `timeout:` at lint time. Set it for workflows with hard
+run-time bounds so a hung run is killed instead of leaking agent
+resources.
 
 ## CI-Injected Build Variables
 
@@ -394,9 +523,8 @@ API. It is minimal, read-only, and documented here on purpose.
 
 ### Why the remaining operator benefits do not outweigh this
 
-The decision was evaluated against CloudNativePG as the reference
-operator (CNCF Incubating, Apache 2.0, about 9.7k stars as of
-December 2026), including its single-namespace mode. Conclusions:
+Compared with CloudNativePG as the reference operator (including its
+single-namespace mode):
 
 - Physical backup and PITR are already covered. The database component
   runs wal-g for base backups and WAL archiving to object storage.
@@ -411,7 +539,7 @@ December 2026), including its single-namespace mode. Conclusions:
   Woodpecker), at a cost comparable to tracking operator releases,
   without coupling the platform to a six-month upstream support
   window per minor line.
-- Community hardening was the strongest argument for an operator, but
+- Community hardening is the strongest argument for an operator, but
   it does not differentiate the product: users choose Drycc for
   controller, builder, and gateway, not for its PostgreSQL chart.
 
