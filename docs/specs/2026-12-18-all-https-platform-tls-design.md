@@ -1,8 +1,7 @@
 # All-HTTPS Platform TLS with Self-Signed Fallback Design
 
 **Date:** 2026-12-18
-**Status:** Implemented in component charts; integration verification pending
-chart publication and the platform E2E run.
+**Status:** Implemented
 
 ## 1. Decision
 
@@ -37,11 +36,15 @@ Change `certificateIssuer` only; the TLS data plane itself has no off switch.
   component host on the ListenerSet `http-80-<app>` listener. Port 80 carries
   no backendRefs for component hosts.
 - **No HSTS.** A self-signed certificate with HSTS cannot be bypassed in
-  browsers; users would be locked out. HSTS is out of scope for both issuer
+  browsers; users would be locked out. HSTS is out of scope for all issuer
   modes.
-- **Application-domain TLS is unchanged.** The Controller's per-app
-  certificates, app HTTPS enforcement, and custom app certificates remain a
-  separate model and are not covered by this design.
+- **Application-domain TLS follows `global.certificateIssuer`.** In `acme`
+  mode the Controller creates the per-app ACME Issuer and automatic
+  Certificate. In `selfSigned` mode it creates a per-app `selfSigned` Issuer
+  and automatic Certificate. In `external` mode it creates neither; each
+  domain references the Secret uploaded and attached through the existing
+  certificate API and CLI. App HTTPS enforcement and the `auto-issuer` CLI
+  commands are unchanged.
 
 ## 3. In-cluster trust
 
@@ -94,14 +97,15 @@ ACME clusters need neither.
 | Platform E2E harness | `workflow/_tests` | `implemented` | The CoreDNS rewrite targets the `drycc-envoy` data-plane Service so the internal Passport URL reaches the TLS listener; the install scenario asserts Certificate/Secret/listener readiness, HTTPS answers, the 301 redirect, and an https OIDC issuer. Static tests and the CI platform E2E user journey passed. |
 | Website documentation | `website` repository | `implemented` | Installation, DNS, and CLI examples use https platform endpoints; the quickstart documents `CERTIFICATE_ISSUER` and the self-signed `--ssl-verify=false` login. The Hugo container build was not run; changes are Markdown text only. |
 | External certificate mode | §1/§2; `gateway/charts/gateway`, `install.sh` | `implemented` | `certificateIssuer: external` renders no Issuer/Certificate and requires Secret `drycc-tls` (leaf plus intermediates); the installer validates the Secret before install. The gateway component E2E covers the mode; no live cluster used it in this delivery. |
-| Application-domain TLS | Controller app TLS model | `no change required` | Per-app certificates and HTTPS enforcement are a separate model and keep their current behavior. |
+| Application-domain TLS | §2; Controller app TLS model and chart | `implemented` | The Controller chart passes `global.certificateIssuer` to per-app reconciliation; `acme` uses the existing ACME Issuer, `selfSigned` uses a per-app self-signed Issuer, and `external` skips automatic Issuer/Certificate creation in favor of attached domain Secrets. The full Controller unit suite, chart render gate, and self-signed and external kind scenarios passed. |
 
 ## 6. Verification
 
 Component verification: gateway render gate (self-signed, ACME, external) and
 the extended kind E2E (self-signed, ACME test issuer, external certificate);
 passport backend suite; controller, builder, and grafana chart render gates;
-controller scheduler suite including the Kubernetes CA trust regression test;
+controller unit suite (957 tests) including the Kubernetes CA trust regression
+test, plus the per-app self-signed and external issuer kind scenarios;
 workflow static E2E unit tests and `bash -n` over the installer and harness
 scripts; website CI.
 
