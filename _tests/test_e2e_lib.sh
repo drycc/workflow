@@ -1560,6 +1560,18 @@ check "install_envoy_gateway preloads and installs in GatewayNamespace mode" \
   install_envoy_gateway_uses_gateway_namespace_mode
 check "install_gateway_class applies EnvoyProxy first with a ClusterIP Service" \
   install_gateway_class_orders_envoyproxy_first_with_clusterip
+production_installer_supports_external_certificate() {
+  grep -q 'CERTIFICATE_ISSUER must be acme, selfSigned, or external' \
+    "$SCRIPT_DIR/../install.sh" || return 1
+  grep -q 'certificateIssuer: ${CERTIFICATE_ISSUER}' \
+    "$SCRIPT_DIR/../install.sh" || return 1
+  grep -q 'Secret/drycc-tls' "$SCRIPT_DIR/../install.sh" || return 1
+  grep -q 'create secret tls drycc-tls' \
+    "$SCRIPT_DIR/../install.sh"
+}
+
+check "the installer validates the issuer and preflights the external Secret" \
+  production_installer_supports_external_certificate
 check "production installer avoids app Service collisions and quota failures" \
   production_installer_names_envoy_and_limits_shutdown_manager
 check "registry mirrors prefer Drycc and include GHCR" \
@@ -1721,6 +1733,8 @@ platform_values_match_library() {
   grep -qx '  gatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  appGatewayClass: eg' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  certificateIssuer: selfSigned' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  certificateIssuer: selfSigned' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
@@ -1922,7 +1936,7 @@ import sys
 
 corefile = json.load(open(sys.argv[1]))["data"]["Corefile"]
 lines = [line.strip() for line in corefile.splitlines()]
-rewrite = "rewrite name exact drycc-passport.example.test drycc-passport.drycc.svc.cluster.local"
+rewrite = "rewrite name exact drycc-passport.example.test drycc-envoy.drycc.svc.cluster.local"
 position = lines.index(rewrite)
 if not lines[position + 1].startswith("kubernetes "):
     sys.exit("rewrite is not immediately before the kubernetes line")
@@ -2454,6 +2468,10 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     wait_for() { shift; "$@"; }
     gatewayclass_accepted() { record gatewayclass_accepted; }
     platform_gateway_programmed() { record platform_gateway_programmed; }
+    certificate_ready() { record certificate_ready; }
+    tls_secret_present() { record tls_secret_present; }
+    gateway_https_listener_programmed() { record gateway_https_listener_programmed; }
+    assert_platform_https_endpoints() { record assert_platform_https_endpoints; }
     platform_passport_creds_ok() { record platform_passport_creds_ok; }
     registry_requires_auth() { record registry_requires_auth; }
     assert_passport_name_resolves() { record assert_passport_name_resolves; }
@@ -2473,6 +2491,10 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
     install_rwx_storage \
     gatewayclass_accepted \
     platform_gateway_programmed \
+    certificate_ready \
+    tls_secret_present \
+    gateway_https_listener_programmed \
+    assert_platform_https_endpoints \
     platform_passport_creds_ok \
     registry_requires_auth \
     assert_passport_name_resolves \
@@ -4470,7 +4492,7 @@ upgrade_umbrella_reuses_the_generated_chart_and_runtime_values() {
   make_platform_sandbox "$dir"
   mkdir -p "$tmp/umbrella"
   : > "$tmp/umbrella/Chart.yaml"
-  printf 'global:\n  certManagerEnabled: false\npassport:\n  adminPassword: "unit-runtime-password"\n' \
+  printf 'global:\n  certificateIssuer: selfSigned\npassport:\n  adminPassword: "unit-runtime-password"\n' \
     > "$tmp/values.yaml"
   chmod 600 "$tmp/values.yaml"
   (
@@ -4656,11 +4678,11 @@ EOF
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 case "\$*" in
-  '-n drycc get certificate drycc-auto-tls -o jsonpath='*'Ready'*)
+  '-n drycc get certificate drycc-tls -o jsonpath='*'Ready'*)
     printf '%s' "\${FAKE_CERTIFICATE_READY:-True}" ;;
-  '-n drycc get secret drycc-auto-tls -o jsonpath={.data.tls\.crt}')
+  '-n drycc get secret drycc-tls -o jsonpath={.data.tls\.crt}')
     printf '%s' "\${FAKE_TLS_CRT-dGVzdC1jcnQ=}" ;;
-  '-n drycc get secret drycc-auto-tls -o jsonpath={.data.tls\.key}')
+  '-n drycc get secret drycc-tls -o jsonpath={.data.tls\.key}')
     printf '%s' "\${FAKE_TLS_KEY-dGVzdC1rZXk=}" ;;
   '-n drycc get gateway drycc-gateway -o json') cat "$dir/gateway.json" ;;
   'apply -f -') cat > "$dir/issuer.yaml" ;;
@@ -4676,22 +4698,22 @@ enable_tls_preserves_credentials_and_uses_the_chart_issuer_wiring() {
   make_tls_sandbox "$dir"
   mkdir -p "$tmp/umbrella"
   : > "$tmp/umbrella/Chart.yaml"
-  printf 'global:\n  certManagerEnabled: false\npassport:\n  adminPassword: "unit-runtime-password"\n' \
+  printf 'global:\n  certificateIssuer: selfSigned\npassport:\n  adminPassword: "unit-runtime-password"\n' \
     > "$tmp/values.yaml"
   chmod 600 "$tmp/values.yaml"
   (
     export PATH="$dir" E2E_TMP="$tmp" PROFILE=extended
     enable_tls
   ) > /dev/null 2>&1 || return 1
-  grep -qx '  certManagerEnabled: true' "$tmp/values.yaml" || return 1
-  ! grep -q 'certManagerEnabled: false' "$tmp/values.yaml" || return 1
+  grep -qx '  certificateIssuer: acme' "$tmp/values.yaml" || return 1
+  ! grep -q 'certificateIssuer: selfSigned' "$tmp/values.yaml" || return 1
   grep -qx '  adminPassword: "unit-runtime-password"' "$tmp/values.yaml" || return 1
   [ "$(stat -c %a "$tmp/values.yaml")" = 600 ] || return 1
   # Public ACME cannot become Ready on kind. The TLS upgrade must return after
   # applying the chart and running hooks so the test issuer can replace it.
   grep -q "^helm upgrade drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --timeout 30m$" "$dir/helm.log" || return 1
   grep -qx 'kubectl -n drycc delete issuer drycc-issuer --ignore-not-found' "$dir/kubectl.log" || return 1
-  grep -qx 'kubectl -n drycc delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found' "$dir/kubectl.log" || return 1
+  grep -qx 'kubectl -n drycc delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-tls --ignore-not-found' "$dir/kubectl.log" || return 1
   grep -qx 'kind: Issuer' "$dir/issuer.yaml" || return 1
   grep -qx '  name: drycc-issuer' "$dir/issuer.yaml" || return 1
   grep -qx '  selfSigned: {}' "$dir/issuer.yaml"

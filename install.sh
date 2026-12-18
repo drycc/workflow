@@ -8,7 +8,7 @@ GATEWAY_CLASS="eg"
 ENVOY_GATEWAY_VERSION="${ENVOY_GATEWAY_VERSION:-v1.10.0}"
 CLUSTER_CIDR=${CLUSTER_CIDR:-"10.42.0.0/16"}
 SERVICE_CIDR=${SERVICE_CIDR:-"10.43.0.0/16"}
-CERT_MANAGER_ENABLED="${CERT_MANAGER_ENABLED:-false}"
+CERTIFICATE_ISSUER="${CERTIFICATE_ISSUER:-selfSigned}"
 DRYCC_REGISTRY="${DRYCC_REGISTRY:-registry.drycc.cc}"
 PROXY_CHARTS_URL=oci://registry.drycc.cc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
 DRYCC_CHARTS_URL=oci://registry.drycc.cc/drycc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
@@ -972,6 +972,14 @@ function check_drycc {
     exit 1
   fi
 
+  case "${CERTIFICATE_ISSUER}" in
+    acme|selfSigned|external) ;;
+    *)
+      echo -e "\\033[33m---> CERTIFICATE_ISSUER must be acme, selfSigned, or external.\\033[0m"
+      exit 1
+      ;;
+  esac
+
   if [[ -z "${DRYCC_ADMIN_USERNAME}" || -z "${DRYCC_ADMIN_PASSWORD}" ]] ; then
     echo -e "\\033[33m---> Please set the DRYCC_ADMIN_USERNAME and DRYCC_ADMIN_PASSWORD variable.\\033[0m"
     echo -e "\\033[33m---> For example:\\033[0m"
@@ -990,6 +998,15 @@ function check_drycc {
 function install_drycc {
   check_drycc
   options=${1:-""}
+  if [[ "${CERTIFICATE_ISSUER}" == "external" ]] ; then
+    if ! kubectl get namespace drycc >/dev/null 2>&1 \
+      || ! kubectl -n drycc get secret drycc-tls >/dev/null 2>&1 ; then
+      echo -e "\\033[33m---> External certificate mode requires Secret/drycc-tls in namespace drycc.\\033[0m"
+      echo -e "\\033[33m---> kubectl create namespace drycc --dry-run=client -o yaml | kubectl apply -f -\\033[0m"
+      echo -e "\\033[33m---> kubectl -n drycc create secret tls drycc-tls --cert=fullchain.crt --key=private.key\\033[0m"
+      exit 1
+    fi
+  fi
   echo -e "\\033[32m---> Start install workflow...\\033[0m"
   if [[ "$CHANNEL" == "stable" ]]; then
     FILER_VERSION=$(get_latest_github_release "drycc/filer" "^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$")
@@ -1003,7 +1020,7 @@ function install_drycc {
 cat << EOF > "/tmp/drycc-values.yaml"
 global:
   platformDomain: ${PLATFORM_DOMAIN}
-  certManagerEnabled: ${CERT_MANAGER_ENABLED}
+  certificateIssuer: ${CERTIFICATE_ISSUER}
 
 builder:
   replicas: ${BUILDER_REPLICAS:-1}
@@ -1147,6 +1164,13 @@ EOF
     --values ${VICTORIAMETRICS_CONFIG_FILE} \
     --create-namespace --wait --timeout 30m0s $options
   echo -e "\\033[32m---> Workflow install completed!\\033[0m"
+  if [[ "${CERTIFICATE_ISSUER}" == "selfSigned" ]] ; then
+    echo -e "\\033[33m---> The platform uses self-signed certificates. Browsers warn; log in with:\\033[0m"
+    echo -e "\\033[33m--->   drycc login https://drycc.${PLATFORM_DOMAIN} --ssl-verify=false\\033[0m"
+  elif [[ "${CERTIFICATE_ISSUER}" == "external" ]] ; then
+    echo -e "\\033[33m---> The platform serves the operator-provided Secret/drycc-tls.\\033[0m"
+    echo -e "\\033[33m---> On renewal, replace that Secret and restart the Controller, Builder, and Grafana Pods.\\033[0m"
+  fi
 }
 
 # upgrade upgrades all installed components using --reset-then-reuse-values to preserve

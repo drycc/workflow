@@ -1,0 +1,116 @@
+# All-HTTPS Platform TLS with Self-Signed Fallback Design
+
+**Date:** 2026-12-18
+**Status:** Implemented in component charts; integration verification pending
+chart publication and the platform E2E run.
+
+## 1. Decision
+
+Every platform component endpoint serves HTTPS. `global.certManagerEnabled`
+(boolean, "TLS on/off") is replaced by `global.certificateIssuer`, an enum
+that selects how the platform certificate is issued:
+
+- `acme` — publicly trusted certificate from the configured ACME server; the
+  platform domain must be reachable for HTTP-01 validation.
+- `selfSigned` — cert-manager issues a self-signed certificate; used by
+  clusters whose domain cannot complete a public ACME challenge, such as
+  private IP names under `ip.drycc.cc`.
+- `external` — the operator supplies a certificate from a traditional CA
+  (for example GeoTrust or DigiCert) as Secret `drycc-tls`; the chart
+  renders no Issuer or Certificate. `tls.crt` must contain the leaf
+  certificate and its intermediates.
+
+The default is `selfSigned`. cert-manager is a core dependency in every
+profile; self-signed issuance uses cert-manager's `selfSigned` issuer.
+Change `certificateIssuer` only; the TLS data plane itself has no off switch.
+
+## 2. Data plane
+
+- **Port 443 is the only component data plane.** Platform HTTPRoutes attach
+  their backendRefs to the `https-443-<app>` listener. The Gateway-level
+  `https-443` listener and the ListenerSet listener both carry the
+  `drycc-tls` certificateRef (in `external` mode the Secret is
+  operator-provided; the reference is unchanged).
+- **Port 80 exists for two jobs:** ACME HTTP-01 challenges (the
+  `gatewayHTTPRoute` solver on the Gateway-level `http-80` listener) and a
+  `RequestRedirect {scheme: https, port: 443, statusCode: 301}` route per
+  component host on the ListenerSet `http-80-<app>` listener. Port 80 carries
+  no backendRefs for component hosts.
+- **No HSTS.** A self-signed certificate with HSTS cannot be bypassed in
+  browsers; users would be locked out. HSTS is out of scope for both issuer
+  modes.
+- **Application-domain TLS is unchanged.** The Controller's per-app
+  certificates, app HTTPS enforcement, and custom app certificates remain a
+  separate model and are not covered by this design.
+
+## 3. In-cluster trust
+
+Components that call Passport's external hostname (Controller API, Celery, and
+the usage-upload CronJob; Builder and its token-refresher CronJob; Grafana and
+its OAuth2 proxy and token-refresher CronJob) must trust the platform
+certificate whenever the issuer is not `acme` (the bundle also contains the
+system roots, so a publicly trusted operator certificate is harmless). Each chart mounts the `drycc-tls` Secret and an empty
+directory; an init container concatenates the image's public CA store with
+`tls.crt` into one bundle, which the process loads through
+`REQUESTS_CA_BUNDLE` (Controller, Python) or `SSL_CERT_FILE` (Builder and
+Grafana, Go; the Grafana OAuth2 proxy's httpx also honors `SSL_CERT_FILE`).
+
+The bundle is merged on purpose: both variables select the trust file rather
+than appending to the default store, so pointing them at the leaf alone would
+drop public CA trust for other HTTPS calls. ACME mode injects nothing because
+the certificate is publicly trusted.
+
+Users on private clusters accept the browser certificate warning; the CLI
+logs in with `drycc login https://drycc.<domain> --ssl-verify=false`. Public
+ACME clusters need neither.
+
+## 4. Naming
+
+- Platform certificate Secret and Certificate name: `drycc-tls`
+  (the name describes the platform certificate, not the issuance method).
+- Helm value: `global.certificateIssuer` (was `global.certManagerEnabled`).
+  Every component chart, the umbrella `charts/workflow/values.yaml`, and the
+  installer carry the new key in the same delivery.
+- Installer variable: `CERTIFICATE_ISSUER` (was `CERT_MANAGER_ENABLED`),
+  default `selfSigned`.
+- Passport's container env `CERT_MANAGER_ENABLED` is deleted: internal OAuth
+  applications always register `https://` callbacks.
+- The injected `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` are standard runtime
+  names and are not renamed.
+- Existing values files must rename the key: `true` → `acme`; absent/false →
+  `selfSigned`. Helm ignores unknown keys, so release notes must call this
+  out.
+
+## 5. Subsystem Design Registry
+
+| Subsystem | Authoritative design | Implementation status | Notes |
+| --- | --- | --- | --- |
+| Gateway chart (issuer, listeners, redirect) | §2 of this document; `gateway/charts/gateway` | `implemented` | `certificateIssuer` enum (`acme`, `selfSigned`, `external`) with render failure on unknown values; HTTPS listeners render unconditionally; the `Certificate`/Issuer render only for the cert-manager modes; service routes on `https-443-<app>`, redirect routes on `http-80-<app>`. Render gate covers all three modes; component E2E on kind covers self-signed, ACME test-issuer, and operator-provided certificate scenarios. |
+| Passport OAuth callbacks | §4; `passport` repository | `implemented` | `create_oauth2_application` always registers `https://` callbacks; the `CERT_MANAGER_ENABLED` env is removed from the chart. Full backend suite passed (201 tests). |
+| Controller chart (Passport URL, CA injection) | §3; `controller` repository | `partially implemented` | `DRYCC_PASSPORT_URL` is always https; API, Celery, and the usage-upload CronJob carry the merged CA bundle only in self-signed mode. Chart render gate passed; cluster verification is pending component chart publication. |
+| Builder chart (Passport URL, CA injection) | §3; `builder` repository | `partially implemented` | `DRYCC_PASSPORT_URL` is always https; the builder and its token-refresher CronJob load the merged bundle via `SSL_CERT_FILE`. Chart render gate passed; cluster verification is pending publication. |
+| Grafana chart (Passport URL, root URL, CA injection) | §3; `grafana` repository | `partially implemented` | Passport and root URLs are always https; Grafana, the OAuth2 proxy, and the token-refresher CronJob load the merged bundle. Chart render gate passed; cluster verification is pending publication. |
+| Workflow umbrella and installer | §4; `charts/workflow/values.yaml`, `install.sh` | `partially implemented` | `certificateIssuer: selfSigned` in the umbrella and `CERTIFICATE_ISSUER` in the installer; the installer validates the enum, requires the pre-created Secret in `external` mode, and prints the self-signed CLI or external renewal hints. Static E2E unit tests passed; the platform E2E run is blocked until the component charts are published to `charts-testing`. |
+| Platform E2E harness | `workflow/_tests` | `partially implemented` | The CoreDNS rewrite targets the `drycc-envoy` data-plane Service so the internal Passport URL reaches the TLS listener; the install scenario asserts Certificate/Secret/listener readiness, HTTPS answers, the 301 redirect, and an https OIDC issuer. Static tests passed; the live run is blocked on publication. |
+| Website documentation | `website` repository | `implemented` | Installation, DNS, and CLI examples use https platform endpoints; the quickstart documents `CERTIFICATE_ISSUER` and the self-signed `--ssl-verify=false` login. The Hugo container build was not run; changes are Markdown text only. |
+| External certificate mode | §1/§2; `gateway/charts/gateway`, `install.sh` | `partially implemented` | `certificateIssuer: external` renders no Issuer/Certificate and requires Secret `drycc-tls` (leaf plus intermediates); the installer validates the Secret before install. Component E2E covers the mode; live verification is pending publication. |
+| Application-domain TLS | Controller app TLS model | `no change required` | Per-app certificates and HTTPS enforcement are a separate model and keep their current behavior. |
+
+## 6. Verification
+
+Component verification completed locally: gateway render gate and both kind
+E2E profiles; passport backend suite; controller, builder, and grafana chart
+render gates; workflow static E2E unit tests and `bash -n` over the installer
+and harness scripts.
+
+A local umbrella render of the five changed charts with
+`certificateIssuer: selfSigned` and `acme` succeeded: Passport URLs are https
+everywhere (33 occurrences), the merged CA bundle is present only in
+self-signed mode (4 `REQUESTS_CA_BUNDLE`, 7 `SSL_CERT_FILE`, 0 in ACME mode),
+and the ACME mode renders no `selfSigned` issuer.
+
+Platform integration verification is **blocked** until the component charts
+are published to `oci://registry.drycc.cc/drycc/charts-testing` (the platform
+E2E resolves dependencies and images from the registry, not from local
+worktrees). This block must be resolved, and the registry rows above updated
+to `implemented`, before the delivery is claimed complete.

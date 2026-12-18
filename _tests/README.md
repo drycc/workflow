@@ -159,15 +159,22 @@ The `install` scenario creates the cluster, installs the Gateway API standard
 CRDs, the Envoy Gateway controller in `GatewayNamespace` mode,
 `GatewayClass/eg` and `EnvoyProxy/eg` (ClusterIP data plane), then installs the
 complete cert-manager chart with CRDs and Gateway API support. App creation
-requires this even when `certManagerEnabled=false`. The scenario adds the
-CoreDNS rewrite that resolves
-`drycc-passport.<platformDomain>`, generates the installable umbrella chart
-from `charts/workflow`, and installs it into `drycc`. Once every workload and
-upgrade Job is Ready, it installs `csi-s3`, creates StorageClass `s3-rwx`, and
-runs a busybox Pod that writes and reads a marker through a real GeeseFS
-ReadWriteMany mount before checking PV cleanup. Finally it asserts the Gateway
-is `Accepted` and `Programmed`, the Registry answers 401 on HTTPS `/v2/`, Passport
-DNS resolves, and `s3-rwx` exists. `preflight` remains the smaller harness-only
+requires this even with the self-signed issuer. The platform always serves
+HTTPS: the umbrella wires Passport as `https://drycc-passport.<platformDomain>`,
+and the CoreDNS rewrite resolves that name to the platform data-plane Service
+(`drycc-envoy`), which terminates the platform TLS. The scenario generates the
+installable umbrella chart from `charts/workflow` and installs it into `drycc`.
+Once every workload and upgrade Job is Ready, it installs `csi-s3`, creates
+StorageClass `s3-rwx`, and runs a busybox Pod that writes and reads a marker
+through a real GeeseFS ReadWriteMany mount before checking PV cleanup. Finally
+it asserts the Gateway is `Accepted` and `Programmed`, the platform certificate
+is Ready with both Secret PEM fields, the `https-443` listener is Programmed,
+the data plane answers HTTPS and redirects plaintext component hosts to HTTPS,
+Passport OIDC discovery publishes an https issuer, the Registry answers 401 on
+HTTPS `/v2/`, Passport DNS resolves, and `s3-rwx` exists. The CLI reaches the
+Controller through a port-forward to its in-cluster Service over HTTP: TLS
+terminates at Envoy, so the headless CLI path does not depend on the platform
+certificate. `preflight` remains the smaller harness-only
 smoke test for debugging (`--only preflight`).
 
 After the route proof, `redeploy` pushes a second commit from the same sample
@@ -205,8 +212,8 @@ The extended scenarios then run in this order:
 3. `upgrade` runs `helm upgrade` again with exactly the same chart and values,
    waits for every component, and proves `whoami` and `apps list` still succeed.
    It deliberately requires no app because the core journey destroyed `e2eapp`.
-4. `tls` changes only `global.certManagerEnabled` to true and upgrades. The
-   gateway chart first creates `Certificate/drycc-auto-tls` and its ACME Issuer;
+4. `tls` changes only `global.certificateIssuer` from `selfSigned` to `acme` and upgrades. The
+   gateway chart first creates `Certificate/drycc-tls` and its ACME Issuer;
    the harness then replaces that Issuer with a same-name selfSigned Issuer for
    kind, which has no public HTTP01 ingress. The scenario asserts Certificate
    Ready, both Secret PEM fields, and a Programmed `https-443` Gateway listener.

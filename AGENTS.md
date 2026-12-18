@@ -338,7 +338,7 @@ it. Keep these constraints when changing the suite or the wiring it covers:
 
 - cert-manager and quickwit are core dependencies, not optional observability.
   App creation reconciles a cert-manager Issuer even with
-  `certManagerEnabled=false`, and the release pipeline writes app logs to
+  the self-signed issuer, and the release pipeline writes app logs to
   `drycc-quickwit-indexer:7280`. Do not strip them from the core profile; only
   grafana, victoriametrics, and fluentbit are extended-only.
 - Do not install Cilium, MetalLB, or Mountpoint on kind. kindnet plus
@@ -355,9 +355,10 @@ it. Keep these constraints when changing the suite or the wiring it covers:
   the registry-proxy DaemonSet hostPort. kind's containerd treats
   `127.0.0.1:5555` as HTTP. The Controller's authenticated Builder hook must
   accept that address; loopback rejection belongs only on user-supplied images.
-- The umbrella wires Passport as `http://drycc-passport.<platformDomain>`,
-  which has no DNS on kind; the harness adds a CoreDNS rewrite instead of
-  overriding the production wiring.
+- The umbrella wires Passport as `https://drycc-passport.<platformDomain>`,
+  which has no DNS on kind; the harness adds a CoreDNS rewrite to the platform
+  data-plane Service (`drycc-envoy`), which terminates the platform TLS,
+  instead of overriding the production wiring.
 - workflow-cli requires a workspace (`DRYCC_WORKSPACE`), and the Controller
   does not assign a default app domain, so the journey must call
   `drycc domains add`.

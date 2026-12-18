@@ -9,7 +9,7 @@
 global:
   platformDomain: example.test
   email: e2e@example.test
-  certManagerEnabled: false
+  certificateIssuer: selfSigned
 
 builder:
   imagePullPolicy: IfNotPresent

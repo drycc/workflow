@@ -11,7 +11,7 @@
 global:
   platformDomain: example.test
   email: e2e@example.test
-  certManagerEnabled: false
+  certificateIssuer: selfSigned
 
 builder:
   # Preloaded into kind by the harness, so pods never need registry egress.

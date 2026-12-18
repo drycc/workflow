@@ -11,8 +11,20 @@ global:
   #
   # This will be the hostname that is used to build endpoints such as "drycc.$HOSTNAME"
   platformDomain: ""
-  # Whether certManagerEnabled is true to automatically generate drycc certificates
-  certManagerEnabled: false
+  # How the platform certificate is issued. Every platform endpoint serves
+  # HTTPS; port 80 only redirects to it and carries ACME challenges.
+  #   acme       publicly trusted certificate; the platform domain must be
+  #              reachable for HTTP-01 validation
+  #   selfSigned cert-manager self-signed certificate for clusters whose
+  #              domain cannot complete a public ACME challenge (for example
+  #              private IP names); browsers warn unless the certificate is
+  #              trusted, and the CLI needs --ssl-verify=false
+  #   external   an operator-provided certificate for a traditional CA (for
+  #              example GeoTrust or DigiCert); create Secret drycc-tls
+  #              with tls.crt (leaf plus intermediates) and tls.key before
+  #              installing; renew by replacing the Secret and restarting the
+  #              Controller, Builder, and Grafana Pods
+  certificateIssuer: selfSigned
 
 builder:
   service:
@@ -27,7 +39,7 @@ builder:
 gateway:
   # GatewayClass is cluster-scoped resource defined by the infrastructure provider.
   gatewayClass: ""
-  # acme configuration takes effect if and only if certManagerEnabled is true
+  # acme configuration takes effect if and only if certificateIssuer is acme
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
     #  EAB credentials

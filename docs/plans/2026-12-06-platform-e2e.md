@@ -18,7 +18,7 @@
   Controller release pipeline fails without `drycc-quickwit-indexer:7280`.
 - Install the complete cert-manager chart in core and extended after Envoy
   Gateway and before the umbrella, matching `install.sh`. The suite discovered
-  that app creation reconciles an Issuer even with `certManagerEnabled=false`.
+  that app creation reconciles an Issuer even with the self-signed issuer.
   TLS enablement remains extended.
 - Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (chart 0.43.7, GeeseFS mounter) backed by the platform's RustFS, with a `s3-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. NFS (`csi-driver-nfs`, in-tree `nfs`) cannot mount on rootless kind; the platform's own `s3.csi.drycc.cc` has no provisioner. Do not use Longhorn on kind.
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
@@ -179,7 +179,7 @@
 - Modify: `_tests/platform-e2e.sh` (register `tls`, `failure`)
 
 **Interfaces:**
-- `tls`: reuse the cert-manager installation already required by core; upgrade with `global.certManagerEnabled=true`, let the gateway chart create its Certificate/Issuer, then substitute a same-name selfSigned test Issuer; assert Certificate/drycc-auto-tls Ready, both Secret PEM fields, and a Programmed Gateway https-443 listener. No app is required.
+- `tls`: reuse the cert-manager installation already required by core; switch `global.certificateIssuer` from `selfSigned` to `acme` and upgrade, then substitute a same-name selfSigned test Issuer; assert Certificate/drycc-tls Ready, both Secret PEM fields, and a Programmed Gateway https-443 listener. No app is required.
 - `failure`: `drycc create Invalid_App` fails with a clear 4xx API error; throwaway app `e2ebad` reuses the registered SSH key and pushes `RUN exit 1`; the imagebuilder Job reaches Failed=True, the push reports an error, the Release list stays unchanged from its pre-push baseline (an initial app-creation Release may exist), and the app is destroyed.
 
 - [ ] **Step 1: Failing assertions (RED).**

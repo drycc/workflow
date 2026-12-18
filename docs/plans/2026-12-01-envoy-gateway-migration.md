@@ -70,7 +70,7 @@ assert routes and all(d['apiVersion']=='gateway.networking.k8s.io/v1' for d in r
 print('OK:', [(d['kind'], d['metadata']['name']) for d in routes])
 EOF
 ```
-Expected: `OK:` list including TCPRoute drycc-builder and HTTPRoutes, all v1. Also render once with `--set global.certManagerEnabled=true` to confirm no regression.
+Expected: `OK:` list including TCPRoute drycc-builder and HTTPRoutes, all v1. Also render once with `--set global.certificateIssuer=acme` to confirm no regression.
 
 - [ ] **Step 4: Docs + version bump** — README prerequisite becomes "Gateway API standard channel v1.6+ with Envoy Gateway (GatewayNamespace mode)"; Chart.yaml `version: v1.1.0`.
 

@@ -113,6 +113,16 @@ scenario_install() {
   wait_for 300 platform_gateway_programmed \
     || fail "Gateway/drycc-gateway did not reach Accepted=True and Programmed=True within 300s"
   log "Gateway/drycc-gateway Accepted=True Programmed=True"
+  wait_for 300 certificate_ready \
+    || fail "Certificate/drycc-tls did not reach Ready=True within 300s"
+  log "Certificate/drycc-tls Ready=True"
+  wait_for 60 tls_secret_present \
+    || fail "Secret/drycc-tls did not contain tls.crt and tls.key within 60s"
+  log "Secret/drycc-tls contains both TLS PEM fields"
+  wait_for 300 gateway_https_listener_programmed \
+    || fail "Gateway/drycc-gateway listener https-443 was not Programmed within 300s"
+  log "Gateway/drycc-gateway listener https-443 is Programmed"
+  assert_platform_https_endpoints
 
   wait_for 120 platform_passport_creds_ok \
     || fail "secret/passport-creds is missing the Builder OAuth client with the controller:hook scope"
@@ -689,17 +699,18 @@ scenario_upgrade() {
   log "helm upgrade preserved platform readiness, whoami, and apps list"
 }
 
-# scenario_tls: reuse core's complete cert-manager installation. enable_tls runs
-# the chart upgrade first (creating its Certificate/ACME Issuer), then substitutes
-# a same-name selfSigned Issuer because kind cannot satisfy public ACME HTTP01.
+# scenario_tls: reuse core's complete cert-manager installation. Core installs
+# with the selfSigned issuer; enable_tls switches the issuer to acme and upgrades,
+# then substitutes a same-name selfSigned Issuer because kind cannot satisfy
+# public ACME HTTP01.
 scenario_tls() {
   enable_tls
   wait_for 300 certificate_ready \
-    || fail "Certificate/drycc-auto-tls did not reach Ready=True within 300s"
-  log "Certificate/drycc-auto-tls Ready=True"
+    || fail "Certificate/drycc-tls did not reach Ready=True within 300s"
+  log "Certificate/drycc-tls Ready=True"
   wait_for 60 tls_secret_present \
-    || fail "Secret/drycc-auto-tls did not contain tls.crt and tls.key within 60s"
-  log "Secret/drycc-auto-tls contains both TLS PEM fields"
+    || fail "Secret/drycc-tls did not contain tls.crt and tls.key within 60s"
+  log "Secret/drycc-tls contains both TLS PEM fields"
   wait_for 300 platform_gateway_programmed \
     || fail "Gateway/drycc-gateway was not Accepted/Programmed after enabling TLS within 300s"
   wait_for 300 gateway_https_listener_programmed \
@@ -707,7 +718,7 @@ scenario_tls() {
   kubectl -n "$PLATFORM_NAMESPACE" get gateway drycc-gateway -o json \
     > "$E2E_TMP/tls-gateway.json" \
     || fail "could not record Gateway/drycc-gateway after enabling TLS"
-  log "Gateway/drycc-gateway listener https-443 is Programmed with drycc-auto-tls"
+  log "Gateway/drycc-gateway listener https-443 is Programmed with drycc-tls"
 }
 
 # scenario_failure: prove user-facing API validation and the failing-build path.

@@ -91,7 +91,7 @@ EG_NAMESPACE=envoy-gateway-system
 EG_CONTROLLER_IMAGE=${EG_CONTROLLER_IMAGE:-docker.io/envoyproxy/gateway:$ENVOY_GATEWAY_VERSION}
 EG_ENVOY_IMAGE=${EG_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:distroless-v1.40.2}
 
-# App creation reconciles an Issuer even when certManagerEnabled=false, so both
+# App creation reconciles an Issuer even with the self-signed issuer, so both
 # profiles need the complete cert-manager chart before the umbrella install.
 CERT_MANAGER_CHART_URL=${CERT_MANAGER_CHART_URL:-oci://registry.drycc.cc/charts-testing/cert-manager}
 
@@ -601,8 +601,8 @@ use_test_issuer() {
   kubectl -n "$PLATFORM_NAMESPACE" delete issuer drycc-issuer --ignore-not-found \
     || fail "could not remove the chart's ACME Issuer/drycc-issuer"
   kubectl -n "$PLATFORM_NAMESPACE" delete certificaterequest,order \
-    -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found \
-    || fail "could not remove stale ACME requests for Certificate/drycc-auto-tls"
+    -l cert-manager.io/certificate-name=drycc-tls --ignore-not-found \
+    || fail "could not remove stale ACME requests for Certificate/drycc-tls"
   kubectl apply -f - << EOF
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -614,26 +614,27 @@ spec:
 EOF
 }
 
-# enable_tls: preserve the run's generated credentials, change only the global
-# TLS toggle, and let the gateway chart render its own Certificate and Issuer.
-# The test issuer is substituted only after Helm has created that chart wiring.
+# enable_tls: preserve the run's generated credentials, switch the issuer from
+# the default selfSigned to acme, and let the gateway chart render its own
+# Certificate and Issuer. The test issuer is substituted only after Helm has
+# created that chart wiring.
 enable_tls() {
   local values="$E2E_TMP/values.yaml"
   [ -f "$values" ] || fail "runtime values are missing; install before enabling TLS"
-  python3 - "$values" << 'PY' || fail "could not enable global.certManagerEnabled in $values"
+  python3 - "$values" << 'PY' || fail "could not switch global.certificateIssuer to acme in $values"
 import sys
 
 path = sys.argv[1]
 lines = open(path).read().splitlines(True)
 out, replaced = [], 0
 for line in lines:
-    if line.rstrip("\n") == "  certManagerEnabled: false":
-        out.append("  certManagerEnabled: true\n")
+    if line.rstrip("\n") == "  certificateIssuer: selfSigned":
+        out.append("  certificateIssuer: acme\n")
         replaced += 1
     else:
         out.append(line)
 if replaced != 1:
-    sys.exit("expected exactly one certManagerEnabled: false entry, found %d" % replaced)
+    sys.exit("expected exactly one certificateIssuer: selfSigned entry, found %d" % replaced)
 open(path, "w").writelines(out)
 PY
   # Waiting for all resources here would wait forever for public ACME on kind.
@@ -813,6 +814,57 @@ EOF
   fi
 }
 
+# assert_platform_https_endpoints: prove the platform data plane (the
+# drycc-envoy Service pinned by the harness EnvoyProxy) terminates TLS with the
+# platform certificate, redirects plaintext component hosts to HTTPS, and
+# publishes an https OIDC issuer. Uses one port-forward at a time.
+assert_platform_https_endpoints() {
+  local domain="drycc.$PLATFORM_DOMAIN"
+  local passport="drycc-passport.$PLATFORM_DOMAIN"
+  local tls_port=${PLATFORM_TLS_LOCAL_PORT:-18443}
+  local http_port=${PLATFORM_HTTP_LOCAL_PORT:-18081}
+  local code location issuer
+  # A TLS listener cannot answer the plaintext HTTP readiness probe
+  # start_port_forward uses; wait for the TCP port, then speak TLS.
+  start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-envoy "$tls_port" 443
+  code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 \
+    --resolve "$domain:$tls_port:127.0.0.1" "https://$domain:$tls_port/v2/") || code=000
+  case "$code" in
+    200 | 401 | 403) ;;
+    *) fail "https://$domain/ expected HTTP 200/401/403 through the platform data plane, got $code" ;;
+  esac
+  log "https://$domain/ answered $code through the platform data plane"
+  issuer=$(curl -sk --max-time 10 \
+    --resolve "$passport:$tls_port:127.0.0.1" \
+    "https://$passport:$tls_port/oauth/.well-known/openid-configuration") \
+    || fail "Passport OIDC discovery did not answer over HTTPS"
+  python3 -c '
+import json
+import sys
+from urllib.parse import urlsplit
+
+document = json.loads(sys.argv[1])
+issuer = urlsplit(document.get("issuer", ""))
+if issuer.scheme != "https" or issuer.hostname != sys.argv[2]:
+    sys.exit("issuer is not https for the requested host")
+' "$issuer" "$passport" \
+    || fail "Passport OIDC discovery did not publish an https issuer for $passport: $issuer"
+  log "Passport OIDC discovery publishes an https issuer"
+  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-envoy "$http_port" 80 \
+    || fail "could not forward the platform data plane HTTP port"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H "Host: $domain" "http://127.0.0.1:$http_port/") || code=000
+  [ "$code" = "301" ] || fail "plaintext $domain expected HTTP 301, got $code"
+  location=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 10 \
+    -H "Host: $domain" "http://127.0.0.1:$http_port/") || location=
+  case "$location" in
+    "https://$domain" | "https://$domain/"*) ;;
+    *) fail "plaintext $domain expected a redirect to https://$domain/, got '$location'" ;;
+  esac
+  log "plaintext $domain redirects to $location"
+  stop_port_forward
+}
+
 # add_passport_dns: rewrite drycc-passport.<platformDomain> to the in-cluster
 # Service in the CoreDNS Corefile, restart CoreDNS, and prove the name resolves
 # from a pod. The umbrella wires the Controller and Builder to the public name,
@@ -820,7 +872,11 @@ EOF
 # overriding the service URLs.
 add_passport_dns() {
   local fqdn="drycc-passport.$PLATFORM_DOMAIN"
-  local rewrite="rewrite name exact $fqdn drycc-passport.$PLATFORM_NAMESPACE.svc.cluster.local"
+  # Components call the public name over HTTPS, so the name must resolve to the
+  # platform Gateway's data-plane Service (the harness EnvoyProxy pins the name
+  # drycc-envoy), which terminates the platform TLS. Pointing it at the
+  # Passport Service would send TLS to a plaintext port.
+  local rewrite="rewrite name exact $fqdn drycc-envoy.$PLATFORM_NAMESPACE.svc.cluster.local"
   local state
   log "add the CoreDNS rewrite for $fqdn"
   kubectl -n kube-system get configmap coredns -o json > "$E2E_TMP/coredns.json" \
@@ -1058,7 +1114,7 @@ platform_gateway_programmed() {
 
 # certificate_ready: the chart-owned Certificate has issued successfully.
 certificate_ready() {
-  [ "$(kubectl -n "$PLATFORM_NAMESPACE" get certificate drycc-auto-tls \
+  [ "$(kubectl -n "$PLATFORM_NAMESPACE" get certificate drycc-tls \
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
 }
 
@@ -1066,9 +1122,9 @@ certificate_ready() {
 # HTTPS listener. Only the presence of base64 values is checked, never logged.
 tls_secret_present() {
   local crt key
-  crt=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-auto-tls \
+  crt=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-tls \
     -o jsonpath='{.data.tls\.crt}' 2> /dev/null) || return 1
-  key=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-auto-tls \
+  key=$(kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-tls \
     -o jsonpath='{.data.tls\.key}' 2> /dev/null) || return 1
   [ -n "$crt" ] && [ -n "$key" ]
 }

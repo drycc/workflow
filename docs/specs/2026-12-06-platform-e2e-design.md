@@ -104,9 +104,10 @@ removed; this suite replaces it inside the repository that owns integration.
 - The complete cert-manager chart is installed outside the umbrella in both
   profiles, with the same settings as `install.sh` (`clusterResourceNamespace`
   `drycc`, Gateway API support, and CRDs enabled). The suite discovered that app
-  creation reconciles a cert-manager Issuer even when `certManagerEnabled=false`;
-  installing only CRDs is insufficient, and `certManagerEnabled` remains false
-  until the extended TLS scenario.
+  creation reconciles a cert-manager Issuer even with the self-signed issuer;
+  installing only CRDs is insufficient. The platform installs with the
+  self-signed issuer in every profile; the extended TLS scenario switches the
+  issuer to ACME.
 - Envoy Gateway is installed outside the umbrella, mirroring `install_gateway`
   (Gateway API standard CRDs + EG controller in `GatewayNamespace` mode +
   `GatewayClass/eg` + `EnvoyProxy/eg` with a ClusterIP data-plane Service).
@@ -229,7 +230,7 @@ Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
 | Cilium CNI | kind's default kindnet | Cilium's BPF/kube-proxy replacement is privileged node plumbing and does not change the platform journey |
 | MetalLB | none; port-forward the Envoy Services | the `eg` GatewayClass's `EnvoyProxy` sets `envoyService.type=ClusterIP`, so every data-plane Service (including the Controller-generated per-app Gateways) is ClusterIP; kind has no node IP pool |
 | Envoy Gateway | installed identically | required for app routing |
-| cert-manager | installed identically in core and extended | app creation reconciles an Issuer even with `certManagerEnabled=false`; only TLS enablement is extended |
+| cert-manager | installed identically in core and extended | every profile serves HTTPS; app creation reconciles an Issuer even with the self-signed issuer; the extended profile covers the ACME issuer |
 | Longhorn (RWX `csi` volumes) | `yandex-cloud/k8s-csi-s3` (GeeseFS) + the platform's RustFS, StorageClass `s3-rwx` | dynamic RWX CSI over FUSE; works on rootless kind |
 | Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.cc` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.cc`; Mountpoint is not referenced |
 
@@ -402,11 +403,11 @@ does not expose (for example the app's HTTP response).
    - Assert `_tests/cli.sh whoami` and `apps list` still work. No app is needed:
      `scale-destroy-rwx` has already destroyed the core app.
 12. `tls`
-   - Enable `global.certManagerEnabled=true` against the cert-manager
+   - Switch `global.certificateIssuer` to `acme` against the cert-manager
      installation shared with core, allowing the gateway chart to create its
      Certificate and ACME Issuer before substituting a same-name test-only
      selfSigned Issuer (kind cannot satisfy public ACME HTTP01).
-   - Assert `Certificate/drycc-auto-tls` is Ready, its Secret has both PEM
+   - Assert `Certificate/drycc-tls` is Ready, its Secret has both PEM
      fields, and `Gateway/drycc-gateway` has a Programmed `https-443` listener.
      No app or live application HTTPS request is required.
 13. `failure`
