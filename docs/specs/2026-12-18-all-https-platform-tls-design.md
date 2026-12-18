@@ -87,30 +87,35 @@ ACME clusters need neither.
 | --- | --- | --- | --- |
 | Gateway chart (issuer, listeners, redirect) | §2 of this document; `gateway/charts/gateway` | `implemented` | `certificateIssuer` enum (`acme`, `selfSigned`, `external`) with render failure on unknown values; HTTPS listeners render unconditionally; the `Certificate`/Issuer render only for the cert-manager modes; service routes on `https-443-<app>`, redirect routes on `http-80-<app>`. Render gate covers all three modes; component E2E on kind covers self-signed, ACME test-issuer, and operator-provided certificate scenarios. |
 | Passport OAuth callbacks | §4; `passport` repository | `implemented` | `create_oauth2_application` always registers `https://` callbacks; the `CERT_MANAGER_ENABLED` env is removed from the chart. Full backend suite passed (201 tests). |
-| Controller chart (Passport URL, CA injection) | §3; `controller` repository | `partially implemented` | `DRYCC_PASSPORT_URL` is always https; API, Celery, and the usage-upload CronJob carry the merged CA bundle only in self-signed mode. Chart render gate passed; cluster verification is pending component chart publication. |
-| Builder chart (Passport URL, CA injection) | §3; `builder` repository | `partially implemented` | `DRYCC_PASSPORT_URL` is always https; the builder and its token-refresher CronJob load the merged bundle via `SSL_CERT_FILE`. Chart render gate passed; cluster verification is pending publication. |
-| Grafana chart (Passport URL, root URL, CA injection) | §3; `grafana` repository | `partially implemented` | Passport and root URLs are always https; Grafana, the OAuth2 proxy, and the token-refresher CronJob load the merged bundle. Chart render gate passed; cluster verification is pending publication. |
-| Workflow umbrella and installer | §4; `charts/workflow/values.yaml`, `install.sh` | `partially implemented` | `certificateIssuer: selfSigned` in the umbrella and `CERTIFICATE_ISSUER` in the installer; the installer validates the enum, requires the pre-created Secret in `external` mode, and prints the self-signed CLI or external renewal hints. Static E2E unit tests passed; the platform E2E run is blocked until the component charts are published to `charts-testing`. |
-| Platform E2E harness | `workflow/_tests` | `partially implemented` | The CoreDNS rewrite targets the `drycc-envoy` data-plane Service so the internal Passport URL reaches the TLS listener; the install scenario asserts Certificate/Secret/listener readiness, HTTPS answers, the 301 redirect, and an https OIDC issuer. Static tests passed; the live run is blocked on publication. |
+| Controller chart (Passport URL, CA injection) | §3; `controller` repository | `implemented` | `DRYCC_PASSPORT_URL` is always https; API, Celery, and the usage-upload CronJob carry the merged CA bundle only in self-signed mode; the Kubernetes client ignores the injected CA environment so the service-account CA still verifies the API server (`_create_k8s_session` sets `trust_env = False`, regression test added). Chart render gate and the platform E2E user journey passed. |
+| Builder chart (Passport URL, CA injection) | §3; `builder` repository | `implemented` | `DRYCC_PASSPORT_URL` is always https; the builder and its token-refresher CronJob load the merged bundle via `SSL_CERT_FILE`. Chart render gate and platform E2E (builder Ready) passed. |
+| Grafana chart (Passport URL, root URL, CA injection) | §3; `grafana` repository | `implemented` | Passport and root URLs are always https; Grafana, the OAuth2 proxy, and the token-refresher CronJob load the merged bundle. Chart render gate passed. |
+| Workflow umbrella and installer | §4; `charts/workflow/values.yaml`, `install.sh` | `implemented` | `certificateIssuer: selfSigned` in the umbrella and `CERTIFICATE_ISSUER` in the installer; the installer validates the enum, requires the pre-created Secret in `external` mode, and prints the self-signed CLI or external renewal hints. Static E2E unit tests and the platform E2E user journey passed; the private cluster upgraded through the published umbrella. |
+| Platform E2E harness | `workflow/_tests` | `implemented` | The CoreDNS rewrite targets the `drycc-envoy` data-plane Service so the internal Passport URL reaches the TLS listener; the install scenario asserts Certificate/Secret/listener readiness, HTTPS answers, the 301 redirect, and an https OIDC issuer. Static tests and the CI platform E2E user journey passed. |
 | Website documentation | `website` repository | `implemented` | Installation, DNS, and CLI examples use https platform endpoints; the quickstart documents `CERTIFICATE_ISSUER` and the self-signed `--ssl-verify=false` login. The Hugo container build was not run; changes are Markdown text only. |
-| External certificate mode | §1/§2; `gateway/charts/gateway`, `install.sh` | `partially implemented` | `certificateIssuer: external` renders no Issuer/Certificate and requires Secret `drycc-tls` (leaf plus intermediates); the installer validates the Secret before install. Component E2E covers the mode; live verification is pending publication. |
+| External certificate mode | §1/§2; `gateway/charts/gateway`, `install.sh` | `implemented` | `certificateIssuer: external` renders no Issuer/Certificate and requires Secret `drycc-tls` (leaf plus intermediates); the installer validates the Secret before install. The gateway component E2E covers the mode; no live cluster used it in this delivery. |
 | Application-domain TLS | Controller app TLS model | `no change required` | Per-app certificates and HTTPS enforcement are a separate model and keep their current behavior. |
 
 ## 6. Verification
 
-Component verification completed locally: gateway render gate and both kind
-E2E profiles; passport backend suite; controller, builder, and grafana chart
-render gates; workflow static E2E unit tests and `bash -n` over the installer
-and harness scripts.
+Component verification: gateway render gate (self-signed, ACME, external) and
+the extended kind E2E (self-signed, ACME test issuer, external certificate);
+passport backend suite; controller, builder, and grafana chart render gates;
+controller scheduler suite including the Kubernetes CA trust regression test;
+workflow static E2E unit tests and `bash -n` over the installer and harness
+scripts; website CI.
 
-A local umbrella render of the five changed charts with
-`certificateIssuer: selfSigned` and `acme` succeeded: Passport URLs are https
-everywhere (33 occurrences), the merged CA bundle is present only in
-self-signed mode (4 `REQUESTS_CA_BUNDLE`, 7 `SSL_CERT_FILE`, 0 in ACME mode),
-and the ACME mode renders no `selfSigned` issuer.
+Integration verification: the CI platform E2E (`make test-e2e`, workflow
+pipeline 938) passed the complete user journey on kind with the published
+component charts, including the TLS assertions (Certificate/Secret Ready,
+HTTPS answers, 301 redirect, https OIDC issuer) and a real git push build over
+the new data plane. The private cluster was upgraded through the published
+umbrella chart: Certificate/Issuer/Secret Ready, `drycc-envoy` exposes
+2222/80/443, HTTPS answers, plaintext redirects, OIDC publishes an https
+issuer, and Controller/Builder/Passport/Grafana are Ready.
 
-Platform integration verification is **blocked** until the component charts
-are published to `oci://registry.drycc.cc/drycc/charts-testing` (the platform
-E2E resolves dependencies and images from the registry, not from local
-worktrees). This block must be resolved, and the registry rows above updated
-to `implemented`, before the delivery is claimed complete.
+The local workstation could not complete the imagebuilder build (rootless
+podman `newuidmap` limitation); that journey is covered by the CI e2e agent.
+Full controller unit tests were not completed locally (the run exceeded the
+900-second local budget; the scheduler suite and app suite passed, and CI
+`test-linux` is green).
