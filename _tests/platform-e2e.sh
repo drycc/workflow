@@ -141,13 +141,11 @@ scenario_install() {
   log "StorageClass/$RWX_STORAGE_CLASS present"
 }
 
-# scenario_seed_cli: acquire the CLI, reach the Controller through a local
-# port-forward, seed a headless token, and create/select the shared workspace.
+# scenario_seed_cli: acquire the CLI, reach the Controller through the platform
+# HTTPS data plane, seed a headless token, and create/select the shared workspace.
 scenario_seed_cli() {
   acquire_cli
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
-  DRYCC_ENDPOINT=http://127.0.0.1:38080
-  export DRYCC_ENDPOINT
+  platform_cli_endpoint
   seed_admin_token
   cli_env
 
@@ -239,7 +237,7 @@ scenario_git_push_build() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
   push_base_image "$app"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
   configure_git_remote
   start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-builder 32222 2222
 
@@ -274,7 +272,7 @@ scenario_ps_route() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
   local domain="$app.$PLATFORM_DOMAIN" marker="drycc platform e2e $app"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
 
   local ps_output
   if ! ps_output=$("$cli" ps -a "$app" 2>&1); then
@@ -431,7 +429,7 @@ scenario_redeploy() {
 scenario_logs() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
   local pod
   pod=$(app_ready_web_pod_name "$app") \
     || fail "no Ready web Pod found for $app to stream logs from"
@@ -547,7 +545,7 @@ app_destroyed() {
 scenario_scale_destroy_rwx() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app="$E2E_CLI_APP"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
 
   local scale_output
   if ! scale_output=$("$cli" scale web=2 -a "$app" 2>&1); then
@@ -682,7 +680,7 @@ scenario_upgrade() {
   upgrade_umbrella
   wait_platform_ready --allow-missing-controller-job
   cli_env
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" whoami_output apps_output
   if ! whoami_output=$("$cli" whoami 2>&1); then
     printf '%s\n' "$whoami_output" >&2
@@ -728,7 +726,7 @@ scenario_tls() {
 scenario_failure() {
   cli_env
   local cli="$E2E_REPO_ROOT/_tests/cli.sh" app=e2ebad
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
 
   local invalid_output invalid_status=0
   invalid_output=$("$cli" create Invalid_App --no-remote 2>&1) || invalid_status=$?
@@ -752,7 +750,7 @@ scenario_failure() {
   fi
   printf '%s\n' "$releases_before" > "$E2E_TMP/failure-releases-before.txt"
   push_base_image "$app"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
   E2E_CLI_APP="$app" configure_git_remote
   cat > "$E2E_TMP/app/Dockerfile" << EOF
 FROM 127.0.0.1:5555/$app/$app:base
@@ -793,7 +791,7 @@ EOF
   dump_imagebuild_pod_logs "$app" "$shortsha"
   log "imagebuilder Job $job is Failed=True for the intentional RUN exit 1"
 
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
   local releases_output
   if ! releases_output=$("$cli" releases -a "$app" 2>&1); then
     printf '%s\n' "$releases_output" >&2

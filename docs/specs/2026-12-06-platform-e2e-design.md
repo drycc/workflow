@@ -181,8 +181,8 @@ removed; this suite replaces it inside the repository that owns integration.
   `drycc-database-replica`; Valkey runs a single replica because the
   multi-replica HAProxy proxy answers `<NOSRV>` (a Valkey chart bug found by
   this suite); Storage keeps its four RustFS replicas.
-- CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, and
-  `DRYCC_WORKSPACE` (the CLI's documented environment path); the admin token
+- CLI headless auth uses `DRYCC_ENDPOINT`, `DRYCC_TOKEN`, `DRYCC_WORKSPACE`,
+  and `DRYCC_CA_CERT` (the CLI's documented environment path); the admin token
   is seeded in the Controller and the workspace is created through the CLI.
 - Each sample app is container-mode with a `Dockerfile` whose base image is
   pushed into the in-cluster Registry by the harness (the kind node cannot
@@ -278,6 +278,14 @@ does not expose (for example the app's HTTP response).
   `drycc workspaces create <workspace> --email ...` and exports
   `DRYCC_WORKSPACE`; `DRYCC_ENDPOINT` and `DRYCC_TOKEN` come from the seeded
   Controller token.
+- The CLI reaches the platform over HTTPS only: `DRYCC_ENDPOINT` is
+  `https://drycc.<platformDomain>:<local port>`, one port-forward of the
+  `drycc-envoy` data-plane Service carries the platform TLS listener, the name
+  is mapped to `127.0.0.1` in the hosts file because the Gateway routes by
+  hostname and the CLI cannot pin a Host header, and `DRYCC_CA_CERT` is Secret
+  `drycc-tls` so certificate verification stays on. Every CLI scenario sets
+  this endpoint before its first command, which also re-reads the certificate
+  after an umbrella upgrade re-issues it.
 - `drycc create <app> --no-remote` is used, and the git remote is configured
   directly to the port-forwarded Builder (`ssh://git@127.0.0.1:<port>/<app>.git`).
   The CLI's derived Builder hostname (`<controller-host>-builder.<domain>`)
@@ -475,9 +483,10 @@ These are my calls, open to correction:
   path with a real dynamically provisioning CSI driver that works on rootless
   kind. Cilium, MetalLB, and Mountpoint are production choices that do not
   change this journey.
-- CLI auth uses the headless `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`
-  path; the token is seeded in the Controller and the workspace is created
-  through the CLI. The browser login is out of scope.
+- CLI auth uses the headless
+  `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`/`DRYCC_CA_CERT` path; the
+  token is seeded in the Controller and the workspace is created through the
+  CLI. The browser login is out of scope.
 - The CLI binary is obtained from `CLI_BIN`, a local sibling build when Go is
   available, or the published `workflow-cli` image in CI. CI does not have
   sibling checkouts.

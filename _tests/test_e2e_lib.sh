@@ -73,7 +73,12 @@
 #   - acquire_cli honors CLI_BIN, builds a sibling checkout, or extracts the
 #     published image and records the selected source and binary sha256.
 #   - cli.sh supplies the headless locale/profile environment and fails clearly
-#     when its binary or endpoint/token inputs are absent.
+#     when its binary or endpoint/token inputs are absent, and forwards
+#     DRYCC_CA_CERT when the harness supplies the platform certificate.
+#   - platform_cli_endpoint forwards the platform TLS data plane through the
+#     public hostname, maps that hostname in the hosts file exactly once and
+#     cleans it up, trusts Secret drycc-tls as DRYCC_CA_CERT, and fails without
+#     an API answer or a CA certificate.
 #   - seed_admin_token exports the Controller token without printing it, and
 #     create_workspace is idempotent for reuse runs.
 #   - pvc_csi_rwx_bound requires Bound, ReadWriteMany, and s3-rwx together.
@@ -2637,6 +2642,7 @@ LANG=$LANG
 LC_ALL=$LC_ALL
 DRYCC_PROFILE=$DRYCC_PROFILE
 DRYCC_ENDPOINT=$DRYCC_ENDPOINT
+DRYCC_CA_CERT=${DRYCC_CA_CERT:-}
 DRYCC_WORKSPACE=$DRYCC_WORKSPACE
 EOF
 CLI_FAKE
@@ -2644,6 +2650,7 @@ CLI_FAKE
   (
     export E2E_TMP="$tmp" DRYCC_ENDPOINT=http://127.0.0.1:38080
     export DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    export DRYCC_CA_CERT="$tmp/platform-ca.crt"
     bash "$SCRIPT_DIR/cli.sh" whoami
   ) > /dev/null 2>&1 || return 1
   [ "$(cat "$tmp/cli-invocation")" = "$(printf '%s\n' \
@@ -2652,6 +2659,7 @@ CLI_FAKE
     'LC_ALL=C' \
     "DRYCC_PROFILE=$tmp/client.json" \
     'DRYCC_ENDPOINT=http://127.0.0.1:38080' \
+    "DRYCC_CA_CERT=$tmp/platform-ca.crt" \
     'DRYCC_WORKSPACE=e2e01')" ]
 }
 
@@ -2693,6 +2701,151 @@ check "cli.sh exports locale, profile, endpoint, token, and workspace" \
   cli_wrapper_sets_headless_environment
 check "cli.sh fails clearly without its binary or endpoint/token" \
   cli_wrapper_rejects_missing_binary_or_auth_env
+
+# ------------------------------------------------- CLI platform endpoint
+
+# make_platform_endpoint_sandbox <dir>: fake kubectl/curl for the CLI endpoint
+# helpers. kubectl serves the platform certificate Secret; curl answers the
+# Controller API status the assertions accept unless FAKE_API_STATUS overrides.
+make_platform_endpoint_sandbox() {
+  local dir=$1
+  mkdir -p "$dir/bin"
+  cat > "$dir/bin/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  '-n drycc get secret drycc-tls -o jsonpath={.data.tls\.crt}')
+    printf '%s' "\${FAKE_TLS_CRT-dGVzdC1jcnQ=}" ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$dir/bin/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
+printf '%s' "\${FAKE_API_STATUS:-401}"
+EOF
+  chmod +x "$dir/bin/kubectl" "$dir/bin/curl"
+}
+
+platform_hostname_is_added_once_and_removed_again() {
+  local dir="$TEST_TMP/platform-hosts"
+  mkdir -p "$dir"
+  printf '127.0.0.1 localhost\n' > "$dir/hosts"
+  (
+    export PATH="$dir/bin:$PATH" PLATFORM_HOSTS_FILE="$dir/hosts"
+    export PLATFORM_HOSTNAME_ADDED=
+    log() { :; }
+    ensure_platform_hostname drycc.example.test || exit 1
+    ensure_platform_hostname drycc.example.test || exit 1
+    [ -n "$PLATFORM_HOSTNAME_ADDED" ] || exit 1
+    remove_platform_hostnames
+    [ -z "$PLATFORM_HOSTNAME_ADDED" ]
+  ) || return 1
+  grep -qx '127.0.0.1 localhost' "$dir/hosts" || return 1
+  ! grep -q 'drycc.example.test' "$dir/hosts"
+}
+
+platform_hostname_reuses_an_existing_mapping() {
+  local dir="$TEST_TMP/platform-hosts-existing"
+  mkdir -p "$dir"
+  printf '127.0.0.1 localhost drycc.example.test\n' > "$dir/hosts"
+  cp "$dir/hosts" "$dir/before"
+  (
+    export PATH="$dir/bin:$PATH" PLATFORM_HOSTS_FILE="$dir/hosts"
+    export PLATFORM_HOSTNAME_ADDED=
+    log() { :; }
+    ensure_platform_hostname drycc.example.test || exit 1
+    [ -z "$PLATFORM_HOSTNAME_ADDED" ] || exit 1
+    remove_platform_hostnames
+    [ -z "$PLATFORM_HOSTNAME_ADDED" ]
+  ) || return 1
+  cmp -s "$dir/hosts" "$dir/before"
+}
+
+platform_cli_endpoint_wires_forward_hostname_and_ca() {
+  local dir="$TEST_TMP/platform-endpoint"
+  local hosts="$dir/hosts"
+  make_platform_endpoint_sandbox "$dir"
+  mkdir -p "$dir/e2e"
+  printf '127.0.0.1 localhost\n' > "$hosts"
+  (
+    export PATH="$dir/bin:$PATH" E2E_TMP="$dir/e2e"
+    export PLATFORM_HOSTS_FILE="$hosts" PLATFORM_HOSTNAME_ADDED=
+    export DRYCC_CA_CERT=
+    export DRYCC_ENDPOINT=
+    log() { :; }
+    start_tcp_port_forward() { printf 'forward %s\n' "$*" >> "$dir/calls"; }
+    platform_cli_endpoint || exit 1
+    [ "$DRYCC_ENDPOINT" = "https://drycc.example.test:18443" ] || exit 1
+    [ "$DRYCC_CA_CERT" = "$dir/e2e/platform-ca.crt" ] || exit 1
+  ) || return 1
+  grep -qx 'forward drycc service/drycc-envoy 18443 443' "$dir/calls" || return 1
+  grep -qx '127.0.0.1 drycc.example.test # drycc-platform-e2e' "$hosts" || return 1
+  grep -qx 'test-crt' "$dir/e2e/platform-ca.crt" || return 1
+  grep -q -- '--cacert .*platform-ca.crt https://drycc.example.test:18443/v2/' "$dir/curl.log"
+}
+
+platform_cli_endpoint_requires_the_api_and_the_ca() {
+  local dir="$TEST_TMP/platform-endpoint-failures"
+  make_platform_endpoint_sandbox "$dir"
+  mkdir -p "$dir/e2e"
+  printf '127.0.0.1 localhost\n' > "$dir/hosts"
+  local out status
+  out=$(
+    export PATH="$dir/bin:$PATH" E2E_TMP="$dir/e2e"
+    export PLATFORM_HOSTS_FILE="$dir/hosts" PLATFORM_HOSTNAME_ADDED=
+    export DRYCC_CA_CERT=
+    export DRYCC_ENDPOINT=
+    log() { :; }
+    fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+    wait_for() { shift; "$@"; }
+    start_tcp_port_forward() { :; }
+    FAKE_API_STATUS=404 platform_cli_endpoint 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'did not answer the Controller API' || return 1
+
+  out=$(
+    export PATH="$dir/bin:$PATH" E2E_TMP="$dir/e2e"
+    export PLATFORM_HOSTS_FILE="$dir/hosts" PLATFORM_HOSTNAME_ADDED=
+    export DRYCC_CA_CERT=
+    export DRYCC_ENDPOINT=
+    log() { :; }
+    fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+    start_tcp_port_forward() { :; }
+    FAKE_TLS_CRT='' trust_platform_ca 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'no tls.crt' 
+}
+
+platform_hostname_write_failure_is_actionable() {
+  local dir="$TEST_TMP/platform-hosts-blocked"
+  mkdir -p "$dir"
+  local out status
+  out=$(
+    export PLATFORM_HOSTS_FILE="$dir/missing/hosts" PLATFORM_HOSTNAME_ADDED=
+    log() { :; }
+    fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+    ensure_platform_hostname drycc.example.test 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'could not map drycc.example.test'
+}
+
+check "ensure_platform_hostname maps once and cleanup removes only its line" \
+  platform_hostname_is_added_once_and_removed_again
+check "ensure_platform_hostname fails with guidance when the hosts file is unwritable" \
+  platform_hostname_write_failure_is_actionable
+check "ensure_platform_hostname keeps an existing mapping untouched" \
+  platform_hostname_reuses_an_existing_mapping
+check "platform_cli_endpoint forwards the TLS data plane and trusts the platform CA" \
+  platform_cli_endpoint_wires_forward_hostname_and_ca
+check "platform_cli_endpoint fails without an API answer or a platform CA" \
+  platform_cli_endpoint_requires_the_api_and_the_ca
 
 # ------------------------------------------------------- CLI token/workspace
 
@@ -2839,7 +2992,7 @@ if [ "${E2E_TMP:-missing}" != "$EXPECTED_E2E_TMP" ]; then
 fi
 printf 'cli %s\n' "$*" >> "$CALL_LOG"
 case "$*" in
-  whoami) printf 'You are e2e at http://127.0.0.1:38080\n' ;;
+  whoami) printf 'You are e2e at https://drycc.example.test:18443\n' ;;
   'workspaces info e2e01') [ -f "$WORKSPACE_STATE" ] ;;
   'workspaces create e2e01 --email e2e@example.test')
     : > "$WORKSPACE_STATE"
@@ -2863,21 +3016,25 @@ EOF
     log() { :; }
     record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
     acquire_cli() { record acquire_cli; }
-    start_port_forward() { record "start_port_forward $*"; }
+    platform_cli_endpoint() {
+      record platform_cli_endpoint
+      DRYCC_ENDPOINT=https://drycc.example.test:18443
+      export DRYCC_ENDPOINT
+    }
     seed_admin_token() {
       record seed_admin_token
       DRYCC_TOKEN=unit-token
       export DRYCC_TOKEN
     }
     scenario_seed_cli
-    [ "$DRYCC_ENDPOINT" = http://127.0.0.1:38080 ] || exit 1
+    [ "$DRYCC_ENDPOINT" = https://drycc.example.test:18443 ] || exit 1
     [ "$DRYCC_TOKEN" = unit-token ] || exit 1
     [ "$DRYCC_WORKSPACE" = e2e01 ] || exit 1
     [ "$DRYCC_PROFILE" = "$E2E_TMP/client.json" ] || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     acquire_cli \
-    'start_port_forward drycc service/drycc-controller-api 38080 80' \
+    platform_cli_endpoint \
     seed_admin_token \
     'cli whoami' \
     'cli workspaces info e2e01' \
@@ -3246,12 +3403,12 @@ EOF
     imagebuild_job_name() { printf 'imagebuild-e2eapp-abc12345-deadbeef\n'; }
     dump_imagebuild_pod_logs() { return 1; }
     assert_registry_tag() { printf 'registry %s\n' "$*" >> "$CALL_LOG"; }
-    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
     wait_build_and_release e2eapp abc12345 || exit 1
   ) || return 1
   grep -qx 'wait imagebuild_job_complete' "$tmp/calls" || return 1
   grep -qx 'registry e2eapp abc12345' "$tmp/calls" || return 1
-  grep -qx 'forward drycc service/drycc-controller-api 38080 80' "$tmp/calls" || return 1
+  grep -qx 'platform_cli_endpoint' "$tmp/calls" || return 1
   grep -qx 'cli builds -a e2eapp' "$tmp/calls" || return 1
   grep -qx 'cli releases -a e2eapp' "$tmp/calls" || return 1
   grep -qx 'wait app_release_ready' "$tmp/calls" || return 1
@@ -3310,7 +3467,7 @@ EOF
     log() { :; }
     push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
     configure_git_remote() { printf 'configure_git_remote\n' >> "$CALL_LOG"; }
-    start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
     stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
     wait_build_and_release() { printf 'wait_build_and_release %s\n' "$*" >> "$CALL_LOG"; }
@@ -3318,7 +3475,7 @@ EOF
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     'push_base_image e2eapp' \
-    'http_forward drycc service/drycc-controller-api 38080 80' \
+    platform_cli_endpoint \
     configure_git_remote \
     'tcp_forward drycc service/drycc-builder 32222 2222' \
     "git -C $root/e2e/app push drycc HEAD:master" \
@@ -3528,7 +3685,7 @@ EOF
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
     record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
-    start_port_forward() { record "http_forward $*"; }
+    platform_cli_endpoint() { record platform_cli_endpoint; }
     stop_port_forward() { record stop_forward; }
     wait_for() { shift; "$@"; }
     app_web_pod_data_ready() { record "mounted $*"; }
@@ -4109,6 +4266,7 @@ EOF
     log() { :; }
     record() { printf '%s\n' "$1" >> "$CALL_LOG"; }
     app_ready_web_pod_name() { printf 'e2eapp-web-1\n'; }
+    platform_cli_endpoint() { record platform_cli_endpoint; }
     start_port_forward() { record "http_forward $*"; }
     stop_port_forward() { record stop_forward; }
     wait_for() { shift; "$@"; }
@@ -4120,7 +4278,7 @@ EOF
     scenario_logs || exit 1
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
-    'http_forward drycc service/drycc-controller-api 38080 80' \
+    platform_cli_endpoint \
     'cli ps logs e2eapp-web-1 --lines 50 -a e2eapp' \
     'http_forward drycc service/drycc-quickwit-searcher 17280 7280' \
     'quickwit_poll logs-e2eapp' \
@@ -4442,7 +4600,7 @@ scenario_scale_destroy_rwx_proves_cross_pod_io_and_cleanup() {
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
-    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
     stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
     scenario_scale_destroy_rwx || exit 1
   ) || return 1
@@ -4642,12 +4800,12 @@ EOF
     log() { :; }
     upgrade_umbrella() { printf 'upgrade_umbrella\n' >> "$CALL_LOG"; }
     wait_platform_ready() { printf 'wait_platform_ready %s\n' "$*" >> "$CALL_LOG"; }
-    start_port_forward() { printf 'forward %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
     scenario_upgrade
   ) || return 1
   [ "$(cat "$root/calls")" = "$(printf '%s\n' \
     upgrade_umbrella 'wait_platform_ready --allow-missing-controller-job' \
-    'forward drycc service/drycc-controller-api 38080 80' \
+    platform_cli_endpoint \
     'cli whoami' 'cli apps list')" ] || return 1
   grep -q 'You are e2e ' "$root/e2e/upgrade-whoami.txt" || return 1
   grep -q 'ID WORKSPACE' "$root/e2e/upgrade-apps.txt"
@@ -4882,7 +5040,7 @@ EOF
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
     push_base_image() { printf 'push_base_image %s\n' "$*" >> "$CALL_LOG"; }
-    start_port_forward() { printf 'http_forward %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
     start_tcp_port_forward() { printf 'tcp_forward %s\n' "$*" >> "$CALL_LOG"; }
     stop_port_forward() { printf 'stop_forward\n' >> "$CALL_LOG"; }
     dump_imagebuild_pod_logs() { printf 'dump_logs %s\n' "$*" >> "$CALL_LOG"; }

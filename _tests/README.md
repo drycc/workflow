@@ -89,7 +89,13 @@ uid, exhausting `kernel.keys.maxkeys` (200 by default). The disposable kind
 node's containerd config sets `NoNewKeyring = true`, so test containers share
 keyrings instead of consuming one per container. The harness still checks the
 quota before creating the outer Podman node and warns when it is tight. The
-harness itself never requires root.
+harness never needs root for podman or kind; its only host write is the
+hosts-file mapping for the CLI's platform hostname (`PLATFORM_HOSTS_FILE`,
+`/etc/hosts` by default), which it removes again on cleanup. CI runs its
+pipeline steps as root, so that write always succeeds there; a rootless
+developer host needs passwordless `sudo` for that file or must already map
+`127.0.0.1 drycc.example.test`, and the harness fails with that guidance
+rather than skipping the mapping.
 
 The full platform requires larger PID and nofile limits than Podman's defaults.
 Following kind's rootless guidance, the harness writes a run-local
@@ -172,10 +178,12 @@ is Ready with both Secret PEM fields, the `https-443` listener is Programmed,
 the data plane answers HTTPS and redirects plaintext component hosts to HTTPS,
 Passport OIDC discovery publishes an https issuer, the Registry answers 401 on
 HTTPS `/v2/`, Passport DNS resolves, and `s3-rwx` exists. The CLI reaches the
-Controller through a port-forward to its in-cluster Service over HTTP: TLS
-terminates at Envoy, so the headless CLI path does not depend on the platform
-certificate. `preflight` remains the smaller harness-only
-smoke test for debugging (`--only preflight`).
+platform by its public hostname through a port-forward of the `drycc-envoy`
+data-plane Service: `DRYCC_ENDPOINT` is `https://drycc.<platformDomain>:<port>`,
+that name is mapped to `127.0.0.1` in the hosts file, and `DRYCC_CA_CERT`
+carries Secret `drycc-tls` so the headless CLI path verifies the platform
+certificate instead of disabling verification. `preflight` remains the smaller
+harness-only smoke test for debugging (`--only preflight`).
 
 After the route proof, `redeploy` pushes a second commit from the same sample
 repository (it never recreates the repository or re-registers the SSH key),
@@ -241,6 +249,8 @@ failover.
 | `E2E_ONLY` | Comma-separated scenario names to run instead of the profile list. |
 | `E2E_PRELOAD` | `0` skips preloading the chart images into kind (the node then needs registry egress). |
 | `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.cc/drycc/charts-testing`). |
+| `PLATFORM_HOSTS_FILE` | Hosts file the CLI resolves `drycc.<platformDomain>` through (default `/etc/hosts`); the harness appends the mapping and removes it on cleanup. |
+| `PLATFORM_TLS_LOCAL_PORT` | Local port for the platform data-plane port-forward the CLI uses (default `18443`). |
 | `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://registry.drycc.cc/charts-testing/cert-manager`). |
 | `CLI_BIN` / `CLI_IMAGE` | Existing CLI binary override / published image fallback. |
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |

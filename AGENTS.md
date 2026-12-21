@@ -362,6 +362,14 @@ it. Keep these constraints when changing the suite or the wiring it covers:
 - workflow-cli requires a workspace (`DRYCC_WORKSPACE`), and the Controller
   does not assign a default app domain, so the journey must call
   `drycc domains add`.
+- workflow-cli accepts only HTTPS, so the journey reaches the platform through
+  its data plane, never through a plaintext Controller Service port-forward:
+  port-forward `drycc-envoy` 443, set
+  `DRYCC_ENDPOINT=https://drycc.<platformDomain>:<port>`, map that hostname to
+  `127.0.0.1` in the hosts file (the Gateway routes by hostname and the CLI
+  cannot pin a Host header), and pass Secret `drycc-tls` as `DRYCC_CA_CERT` so
+  verification stays on. Re-read the certificate after an umbrella upgrade
+  re-issues it.
 - A volume can only be mounted after the first build: the Controller rejects a
   mount for a process type that does not exist yet.
 

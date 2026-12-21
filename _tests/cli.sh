@@ -27,5 +27,10 @@ export LANG LC_ALL DRYCC_PROFILE DRYCC_ENDPOINT DRYCC_TOKEN
 if [ -n "${DRYCC_WORKSPACE:-}" ]; then
   export DRYCC_WORKSPACE
 fi
+# The platform certificate is the CLI's trust anchor; the harness writes it on
+# every platform_cli_endpoint call because upgrades can re-issue it.
+if [ -n "${DRYCC_CA_CERT:-}" ]; then
+  export DRYCC_CA_CERT
+fi
 
 exec "$CLI_BINARY" "$@"

@@ -360,9 +360,22 @@ sys.exit(1)
 
 # Test domain the umbrella is installed with. It must match
 # global.platformDomain in _tests/values-core.yaml and values-extended.yaml
-# (the unit tests assert the files stay in sync); nothing outside the cluster
-# resolves it.
+# (the unit tests assert the files stay in sync). Nothing outside the cluster
+# resolves it, so the harness maps the public platform hostname to its local
+# port-forward in the hosts file the CLI resolver reads.
 PLATFORM_DOMAIN=${PLATFORM_DOMAIN:-example.test}
+
+# Local ports the harness forwards the platform data-plane Service to: the TLS
+# listener and the plaintext listener that only redirects.
+PLATFORM_TLS_LOCAL_PORT=${PLATFORM_TLS_LOCAL_PORT:-18443}
+PLATFORM_HTTP_LOCAL_PORT=${PLATFORM_HTTP_LOCAL_PORT:-18081}
+
+# Hosts file the CLI resolves the platform hostname through; override it so the
+# harness unit tests never touch the developer's /etc/hosts.
+PLATFORM_HOSTS_FILE=${PLATFORM_HOSTS_FILE:-/etc/hosts}
+
+# Hostnames this run appended to PLATFORM_HOSTS_FILE, removed again by cleanup.
+PLATFORM_HOSTNAME_ADDED=
 
 # Component charts come from the publish pipeline's testing channel, exactly
 # as install.sh resolves them. DRYCC_CHARTS_URL points at a mirror when
@@ -821,8 +834,8 @@ EOF
 assert_platform_https_endpoints() {
   local domain="drycc.$PLATFORM_DOMAIN"
   local passport="drycc-passport.$PLATFORM_DOMAIN"
-  local tls_port=${PLATFORM_TLS_LOCAL_PORT:-18443}
-  local http_port=${PLATFORM_HTTP_LOCAL_PORT:-18081}
+  local tls_port=$PLATFORM_TLS_LOCAL_PORT
+  local http_port=$PLATFORM_HTTP_LOCAL_PORT
   local code location issuer
   # A TLS listener cannot answer the plaintext HTTP readiness probe
   # start_port_forward uses; wait for the TCP port, then speak TLS.
@@ -1344,6 +1357,117 @@ create_workspace() {
   export DRYCC_WORKSPACE
 }
 
+# ------------------------------------------------ CLI platform endpoint
+
+# platform_hosts_write <hosts-file>: replace that file with stdin. CI pipeline
+# steps run as root; a rootless host may only allow passwordless sudo for the
+# hosts file, so both paths are tried before giving up.
+platform_hosts_write() {
+  local target=$1 tmp
+  tmp=$(mktemp) || return 1
+  cat > "$tmp" || { rm -f "$tmp"; return 1; }
+  if ( cat "$tmp" > "$target" ) 2> /dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  # The input redirect reads a run-local temp file; only the write needs root.
+  # shellcheck disable=SC2024
+  if command -v sudo > /dev/null 2>&1 && sudo -n true 2> /dev/null \
+    && ( sudo -n tee "$target" < "$tmp" > /dev/null ) 2> /dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# ensure_platform_hostname <hostname>: map the public platform hostname to the
+# local port-forward. The Gateway routes by hostname and the CLI has no way to
+# pin a Host header, while the Go resolver reads only the hosts file and DNS, so
+# the name the Gateway routes on must resolve on the host that runs the CLI.
+ensure_platform_hostname() {
+  local hostname=$1
+  case " $PLATFORM_HOSTNAME_ADDED " in
+    *" $hostname "*) return 0 ;;
+  esac
+  if awk -v hostname="$hostname" '
+    $1 == "127.0.0.1" {
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^#/) break
+        if ($i == hostname) found = 1
+      }
+    }
+    END { exit found ? 0 : 1 }
+  ' "$PLATFORM_HOSTS_FILE" 2> /dev/null; then
+    log "$PLATFORM_HOSTS_FILE already maps $hostname to 127.0.0.1"
+    return 0
+  fi
+  { cat "$PLATFORM_HOSTS_FILE" 2> /dev/null
+    printf '127.0.0.1 %s # drycc-platform-e2e\n' "$hostname"
+  } | platform_hosts_write "$PLATFORM_HOSTS_FILE" \
+    || fail "could not map $hostname to 127.0.0.1 in $PLATFORM_HOSTS_FILE; allow writing that file (root or passwordless sudo) or add the mapping yourself"
+  PLATFORM_HOSTNAME_ADDED=${PLATFORM_HOSTNAME_ADDED:+"$PLATFORM_HOSTNAME_ADDED "}$hostname
+  log "mapped $hostname to 127.0.0.1 in $PLATFORM_HOSTS_FILE"
+}
+
+# remove_platform_hostnames: drop exactly the hosts lines this run appended, so
+# a reused development machine is left as it was found. Cleanup runs it with
+# errexit off, so it never fails a run.
+remove_platform_hostnames() {
+  local hostname
+  for hostname in $PLATFORM_HOSTNAME_ADDED; do
+    awk -v line="127.0.0.1 $hostname # drycc-platform-e2e" '$0 != line' \
+      "$PLATFORM_HOSTS_FILE" 2> /dev/null \
+      | platform_hosts_write "$PLATFORM_HOSTS_FILE"
+  done
+  PLATFORM_HOSTNAME_ADDED=
+}
+
+# trust_platform_ca: hand the CLI the platform certificate as its trust anchor
+# (DRYCC_CA_CERT) instead of disabling verification. The Secret is re-read on
+# every call because an umbrella upgrade can re-issue the Certificate.
+trust_platform_ca() {
+  require_cmd base64
+  local dst="$E2E_TMP/platform-ca.crt"
+  kubectl -n "$PLATFORM_NAMESPACE" get secret drycc-tls \
+    -o jsonpath='{.data.tls\.crt}' 2> /dev/null | base64 -d > "$dst"
+  [ -s "$dst" ] \
+    || fail "secret/drycc-tls has no tls.crt to trust for the CLI"
+  DRYCC_CA_CERT=$dst
+  export DRYCC_CA_CERT
+}
+
+# platform_api_answering <hostname> <port>: the platform TLS listener answers
+# the Controller API with a client-error status, proving the forwarded data
+# plane is live, routed, and verified by the platform CA. Silent poll step.
+platform_api_answering() {
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+    --cacert "${DRYCC_CA_CERT:?DRYCC_CA_CERT must be set for the CLI endpoint}" \
+    "https://$1:$2/v2/") || code=000
+  case "$code" in
+    200 | 401 | 403) return 0 ;;
+  esac
+  return 1
+}
+
+# platform_cli_endpoint: point the CLI at the platform HTTPS data plane. The
+# Gateway terminates the platform certificate and routes by hostname, so the CLI
+# talks to https://drycc.<platformDomain> through one local port-forward of the
+# data-plane Service, verifying Secret/drycc-tls. It owns the harness's single
+# forward, so no scenario can inherit a stale one.
+platform_cli_endpoint() {
+  local domain="drycc.$PLATFORM_DOMAIN"
+  ensure_platform_hostname "$domain"
+  trust_platform_ca
+  start_tcp_port_forward "$PLATFORM_NAMESPACE" service/drycc-envoy "$PLATFORM_TLS_LOCAL_PORT" 443
+  DRYCC_ENDPOINT="https://$domain:$PLATFORM_TLS_LOCAL_PORT"
+  export DRYCC_ENDPOINT
+  wait_for 120 platform_api_answering "$domain" "$PLATFORM_TLS_LOCAL_PORT" \
+    || fail "https://$domain:$PLATFORM_TLS_LOCAL_PORT did not answer the Controller API within 120s"
+  log "CLI endpoint $DRYCC_ENDPOINT verifies Secret/drycc-tls"
+}
+
 # pvc_csi_rwx_bound <namespace> <name>: silent poll step requiring the complete
 # Controller csi-volume contract, not merely a claim with phase Bound.
 pvc_csi_rwx_bound() {
@@ -1609,10 +1733,10 @@ start_tcp_port_forward() {
   stop_port_forward
   log "port-forward $target $local_port:$remote_port in $namespace (TCP probe)"
   kubectl -n "$namespace" port-forward "$target" \
-    "$local_port:$remote_port" > "$E2E_TMP/builder-port-forward.log" 2>&1 &
+    "$local_port:$remote_port" > "$E2E_TMP/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   if ! wait_for 60 tcp_port_open "$local_port"; then
-    cat "$E2E_TMP/builder-port-forward.log" >&2 || true
+    cat "$E2E_TMP/port-forward.log" >&2 || true
     fail "TCP port-forward to $target did not open 127.0.0.1:$local_port within 60s"
   fi
 }
@@ -1881,7 +2005,7 @@ wait_build_and_release() {
 
   assert_registry_tag "$app" "$shortsha" \
     || fail "the built image was not present in the Registry"
-  start_port_forward "$PLATFORM_NAMESPACE" service/drycc-controller-api 38080 80
+  platform_cli_endpoint
 
   local builds_output releases_output
   if ! builds_output=$("$cli" builds -a "$app" 2>&1); then
@@ -2437,6 +2561,7 @@ sys.stdout.write("\n")
 cleanup() {
   set +e
   stop_port_forward
+  remove_platform_hostnames
   if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null
