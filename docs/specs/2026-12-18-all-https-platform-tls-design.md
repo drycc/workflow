@@ -64,7 +64,7 @@ drop public CA trust for other HTTPS calls. ACME mode injects nothing because
 the certificate is publicly trusted.
 
 Users on private clusters accept the browser certificate warning; the CLI
-logs in with `drycc login https://drycc.<domain> --ssl-verify=false`. Public
+logs in with `drycc login https://drycc.<domain> --insecure`. Public
 ACME clusters need neither.
 
 ## 4. Naming
@@ -95,7 +95,7 @@ ACME clusters need neither.
 | Grafana chart (Passport URL, root URL, CA injection) | §3; `grafana` repository | `implemented` | Passport and root URLs are always https; Grafana, the OAuth2 proxy, and the token-refresher CronJob load the merged bundle. Chart render gate passed. |
 | Workflow umbrella and installer | §4; `charts/workflow/values.yaml`, `install.sh` | `implemented` | `certificateIssuer: selfSigned` in the umbrella and `CERTIFICATE_ISSUER` in the installer; the installer validates the enum, requires the pre-created Secret in `external` mode, and prints the self-signed CLI or external renewal hints. Static E2E unit tests and the platform E2E user journey passed; the private cluster upgraded through the published umbrella. |
 | Platform E2E harness | `workflow/_tests` | `implemented` | The CoreDNS rewrite targets the `drycc-envoy` data-plane Service so the internal Passport URL reaches the TLS listener; the install scenario asserts Certificate/Secret/listener readiness, HTTPS answers, the 301 redirect, and an https OIDC issuer. Static tests and the CI platform E2E user journey passed. |
-| Website documentation | `website` repository | `implemented` | Installation, DNS, and CLI examples use https platform endpoints; the quickstart documents `CERTIFICATE_ISSUER` and the self-signed `--ssl-verify=false` login. The Hugo container build was not run; changes are Markdown text only. |
+| Website documentation | `website` repository | `implemented` | Installation, DNS, and CLI examples use https platform endpoints; the quickstart documents `CERTIFICATE_ISSUER` and the self-signed `--insecure` login. The Hugo container build was not run; changes are Markdown text only. |
 | External certificate mode | §1/§2; `gateway/charts/gateway`, `install.sh` | `implemented` | `certificateIssuer: external` renders no Issuer/Certificate and requires Secret `drycc-tls` (leaf plus intermediates); the installer validates the Secret before install. The gateway component E2E covers the mode; no live cluster used it in this delivery. |
 | Application-domain TLS | §2; Controller app TLS model and chart | `implemented` | The Controller chart passes `global.certificateIssuer` to per-app reconciliation; `acme` uses the existing ACME Issuer, `selfSigned` uses a per-app self-signed Issuer, and `external` skips automatic Issuer/Certificate creation in favor of attached domain Secrets. The full Controller unit suite, chart render gate, and self-signed and external kind scenarios passed. |
 

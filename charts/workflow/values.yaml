@@ -18,7 +18,7 @@ global:
   #   selfSigned cert-manager self-signed certificate for clusters whose
   #              domain cannot complete a public ACME challenge (for example
   #              private IP names); browsers warn unless the certificate is
-  #              trusted, and the CLI needs --ssl-verify=false
+  #              trusted, and the CLI needs --insecure
   #   external   an operator-provided certificate for a traditional CA (for
   #              example GeoTrust or DigiCert); create Secret drycc-tls
   #              with tls.crt (leaf plus intermediates) and tls.key before

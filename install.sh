@@ -1166,7 +1166,7 @@ EOF
   echo -e "\\033[32m---> Workflow install completed!\\033[0m"
   if [[ "${CERTIFICATE_ISSUER}" == "selfSigned" ]] ; then
     echo -e "\\033[33m---> The platform uses self-signed certificates. Browsers warn; log in with:\\033[0m"
-    echo -e "\\033[33m--->   drycc login https://drycc.${PLATFORM_DOMAIN} --ssl-verify=false\\033[0m"
+    echo -e "\\033[33m--->   drycc login https://drycc.${PLATFORM_DOMAIN} --insecure\\033[0m"
   elif [[ "${CERTIFICATE_ISSUER}" == "external" ]] ; then
     echo -e "\\033[33m---> The platform serves the operator-provided Secret/drycc-tls.\\033[0m"
     echo -e "\\033[33m---> On renewal, replace that Secret and restart the Controller, Builder, and Grafana Pods.\\033[0m"
