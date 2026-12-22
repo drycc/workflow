@@ -378,7 +378,12 @@ it. Keep these constraints when changing the suite or the wiring it covers:
 Pushing to GitHub triggers automatic builds via Woodpecker
 (https://woodpecker.drycc.cc). Every component repository builds and publishes
 its own chart on push; tag builds publish versioned charts to
-`oci://registry.drycc.cc/charts/{name}` and release assets to GitHub.
+`oci://registry.drycc.cc/drycc/charts/{name}` (non-tag builds use
+`drycc/charts-testing`) and release assets to GitHub. Infrastructure charts
+(Cilium, MetalLB, cert-manager, Envoy Gateway) are not mirrored into the Drycc
+registry: the installer pulls them from their upstream OCI registries at a
+pinned version, using `oci://m.drycc.cc/quay.io/...` when
+`INSTALL_DRYCC_MIRROR=cn`.
 
 The formal stable-release process — version matrix derivation, component
 releases, umbrella verification, release notes, and the GitHub Discussions

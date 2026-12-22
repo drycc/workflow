@@ -113,10 +113,14 @@ curl -s "https://woodpecker.drycc.cc/api/repos/{id}/pipelines?per_page=50" \
 Condition 2 — the chart exists in the registry:
 
 ```bash
-helm show chart oci://registry.drycc.cc/charts/{name} --version X.Y.Z
+helm show chart oci://registry.drycc.cc/drycc/charts/{name} --version X.Y.Z
 ```
 
-Note the OCI path: Harbor project `charts`, not `drycc/charts`.
+Note the OCI path: Harbor project `drycc`, repository `charts` (or
+`charts-testing` for non-tag builds). Only Drycc component charts are
+published there; infrastructure charts such as Cilium, MetalLB, and
+cert-manager are consumed from their upstream OCI registries at install
+time.
 
 If a pipeline is stuck, see the pitfall list in section 11 before
 re-triggering anything.
@@ -141,7 +145,7 @@ and `publish` pipelines to succeed, then verify all of:
    show chart` is useless here — pull the package and read the lock:
 
    ```bash
-   helm pull oci://registry.drycc.cc/charts/workflow --version X.Y.Z \
+   helm pull oci://registry.drycc.cc/drycc/charts/workflow --version X.Y.Z \
      --destination /tmp/opencode/umbrella
    tar xzf /tmp/opencode/umbrella/workflow-X.Y.Z.tgz -C /tmp/opencode/umbrella
    grep -E '^- name|^  version' /tmp/opencode/umbrella/workflow/Chart.lock

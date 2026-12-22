@@ -93,7 +93,9 @@ EG_ENVOY_IMAGE=${EG_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:distroless-v1.40.2}
 
 # App creation reconciles an Issuer even with the self-signed issuer, so both
 # profiles need the complete cert-manager chart before the umbrella install.
-CERT_MANAGER_CHART_URL=${CERT_MANAGER_CHART_URL:-oci://registry.drycc.cc/charts-testing/cert-manager}
+# The chart is the upstream OCI release, matching install.sh's pin.
+CERT_MANAGER_CHART_URL=${CERT_MANAGER_CHART_URL:-oci://quay.io/jetstack/charts/cert-manager}
+CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.22.0}
 
 # Throwaway Gateway the preflight scenario applies to prove EG programs a data
 # plane in the platform namespace. The umbrella chart owns the real
@@ -252,6 +254,7 @@ EOF
 install_cert_manager() {
   log "install cert-manager with Gateway API support"
   helm template cert-manager "$CERT_MANAGER_CHART_URL" \
+    --version "$CERT_MANAGER_VERSION" \
     --namespace cert-manager \
     --set clusterResourceNamespace=drycc \
     --set config.gatewayAPI.enabled=true \
@@ -271,6 +274,7 @@ install_cert_manager() {
     done <<< "$images"
   fi
   helm upgrade --install cert-manager "$CERT_MANAGER_CHART_URL" \
+    --version "$CERT_MANAGER_VERSION" \
     --namespace cert-manager \
     --create-namespace \
     --set clusterResourceNamespace=drycc \

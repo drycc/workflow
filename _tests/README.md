@@ -20,8 +20,10 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
 - The `csi-s3` chart comes from
   `https://yandex-cloud.github.io/k8s-csi-s3/charts`; the repo is added with
   `--force-update` (set `CSI_S3_REPO_URL` to a mirror).
-- cert-manager comes from `oci://registry.drycc.cc/charts-testing/cert-manager`
-  and is installed with the same settings as `install.sh`; set
+- cert-manager comes from the upstream OCI release
+  `oci://quay.io/jetstack/charts/cert-manager` (CN installs use
+  `oci://m.drycc.cc/quay.io/jetstack/charts/cert-manager`) and is installed
+  with the same settings and pinned version as `install.sh`; set
   `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
 ### Image freshness
@@ -251,7 +253,8 @@ failover.
 | `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.cc/drycc/charts-testing`). |
 | `PLATFORM_HOSTS_FILE` | Hosts file the CLI resolves `drycc.<platformDomain>` through (default `/etc/hosts`); the harness appends the mapping and removes it on cleanup. |
 | `PLATFORM_TLS_LOCAL_PORT` | Local port for the platform data-plane port-forward the CLI uses (default `18443`). |
-| `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://registry.drycc.cc/charts-testing/cert-manager`). |
+| `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://quay.io/jetstack/charts/cert-manager`). |
+| `CERT_MANAGER_VERSION` | cert-manager chart version (default `v1.22.0`, the `install.sh` pin). |
 | `CLI_BIN` / `CLI_IMAGE` | Existing CLI binary override / published image fallback. |
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
 | `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |

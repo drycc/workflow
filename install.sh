@@ -10,8 +10,23 @@ CLUSTER_CIDR=${CLUSTER_CIDR:-"10.42.0.0/16"}
 SERVICE_CIDR=${SERVICE_CIDR:-"10.43.0.0/16"}
 CERTIFICATE_ISSUER="${CERTIFICATE_ISSUER:-selfSigned}"
 DRYCC_REGISTRY="${DRYCC_REGISTRY:-registry.drycc.cc}"
-PROXY_CHARTS_URL=oci://registry.drycc.cc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
 DRYCC_CHARTS_URL=oci://registry.drycc.cc/drycc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
+
+# Infrastructure charts come from their upstream OCI registries, pinned to an
+# exact version so installs are reproducible. Helm has no registry-mirror
+# mechanism (registries.yaml only affects containerd image pulls), so the China
+# mirror is explicit, matching the Envoy Gateway chart selection below.
+CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"
+METALLB_VERSION="${METALLB_VERSION:-0.16.2}"
+CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"
+if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
+  quay_charts_url=oci://m.drycc.cc/quay.io
+else
+  quay_charts_url=oci://quay.io
+fi
+CILIUM_CHARTS_URL="${CILIUM_CHARTS_URL:-${quay_charts_url}/cilium/charts}"
+METALLB_CHARTS_URL="${METALLB_CHARTS_URL:-${quay_charts_url}/metallb/chart}"
+CERT_MANAGER_CHARTS_URL="${CERT_MANAGER_CHARTS_URL:-${quay_charts_url}/jetstack/charts}"
 CONTAINERD_RUNTIMES="${CONTAINERD_RUNTIMES:-runc}"
 CONTAINERD_CONFIG_PATH="${CONTAINERD_CONFIG_PATH:-/var/lib/rancher/k3s/agent/etc/containerd}"
 CONTAINERD_CONFIG_FILE="${CONTAINERD_CONFIG_PATH}/config.toml.tmpl"
@@ -778,7 +793,7 @@ function install_network() {
   if [[ -z "$kubernetes_service_host" ]]; then
     kubernetes_service_host=$(ip -o route get default 2>/dev/null | sed -n 's/.*src \([0-9.]\+\).*/\1/p')
   fi
-  helm_upgrade cilium $PROXY_CHARTS_URL/cilium \
+  helm_upgrade cilium "$CILIUM_CHARTS_URL/cilium" --version "$CILIUM_VERSION" \
     --set endpointHealthChecking.enabled=false \
     --set healthChecking=false \
     --set operator.replicas=1 \
@@ -808,7 +823,7 @@ function install_metallb() {
   check_metallb
   options=${1:-""}
   echo -e "\\033[32m---> Start install metallb...\\033[0m"
-  helm_upgrade metallb $PROXY_CHARTS_URL/metallb \
+  helm_upgrade metallb "$METALLB_CHARTS_URL/metallb" --version "$METALLB_VERSION" \
     --namespace metallb \
     --create-namespace $options --wait
 
@@ -941,7 +956,7 @@ EOF
 function install_cert_manager() {
   options=${1:-""}
   echo -e "\\033[32m---> Start install cert-manager...\\033[0m"
-  helm_upgrade cert-manager $PROXY_CHARTS_URL/cert-manager \
+  helm_upgrade cert-manager "$CERT_MANAGER_CHARTS_URL/cert-manager" --version "$CERT_MANAGER_VERSION" \
     --namespace cert-manager \
     --create-namespace \
     --set clusterResourceNamespace=drycc \

@@ -2158,10 +2158,10 @@ install_cert_manager_preloads_full_chart() {
 printf 'helm %s\n' "\$*" >> "$dir/helm.log"
 if [ "\$1" = template ]; then
   cat <<'YAML'
-      image: quay.io/jetstack/cert-manager-controller:v1.21.3
-      image: quay.io/jetstack/cert-manager-webhook:v1.21.3
-      image: quay.io/jetstack/cert-manager-cainjector:v1.21.3
-      image: quay.io/jetstack/cert-manager-startupapicheck:v1.21.3
+      image: quay.io/jetstack/cert-manager-controller:v1.22.0
+      image: quay.io/jetstack/cert-manager-webhook:v1.22.0
+      image: quay.io/jetstack/cert-manager-cainjector:v1.22.0
+      image: quay.io/jetstack/cert-manager-startupapicheck:v1.22.0
 YAML
 fi
 EOF
@@ -2172,13 +2172,13 @@ EOF
     CLUSTER=drycc-platform-e2e-test
     install_cert_manager
   ) > /dev/null 2>&1 || return 1
-  local chart=oci://registry.drycc.cc/charts-testing/cert-manager
-  grep -q "^helm template cert-manager $chart --namespace cert-manager --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true$" "$dir/helm.log" || return 1
-  grep -q "^helm upgrade --install cert-manager $chart --namespace cert-manager --create-namespace --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true --wait$" "$dir/helm.log" || return 1
+  local chart=oci://quay.io/jetstack/charts/cert-manager
+  grep -q "^helm template cert-manager $chart --version v1.22.0 --namespace cert-manager --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade --install cert-manager $chart --version v1.22.0 --namespace cert-manager --create-namespace --set clusterResourceNamespace=drycc --set config.gatewayAPI.enabled=true --set crds.enabled=true --wait$" "$dir/helm.log" || return 1
   local image
   for image in cert-manager-controller cert-manager-webhook cert-manager-cainjector cert-manager-startupapicheck; do
-    grep -qx "quay.io/jetstack/$image:v1.21.3" "$tmp/cert-manager-images.txt" || return 1
-    grep -q "^kind load image-archive .*quay.io_jetstack_${image}_v1.21.3.tar --name drycc-platform-e2e-test$" "$dir/kind.log" || return 1
+    grep -qx "quay.io/jetstack/$image:v1.22.0" "$tmp/cert-manager-images.txt" || return 1
+    grep -q "^kind load image-archive .*quay.io_jetstack_${image}_v1.22.0.tar --name drycc-platform-e2e-test$" "$dir/kind.log" || return 1
   done
 }
 
@@ -5075,6 +5075,42 @@ check "imagebuild_job_failed requires a terminal Failed condition" \
   imagebuild_job_failed_requires_a_terminal_failed_condition
 check "scenario_failure covers API validation, build failure, no Release, and cleanup" \
   scenario_failure_rejects_bad_names_and_cleans_up_failed_build_app
+
+# --------------------------------------------------- infrastructure chart sources
+
+# The infrastructure charts (Cilium, MetalLB, cert-manager) come from their
+# upstream OCI registries, not from a cached copy in the Drycc registry. Each
+# installer pins its chart version, honors an environment override, and routes
+# through the Drycc path-style OCI mirror when INSTALL_DRYCC_MIRROR=cn.
+production_infrastructure_chart_sources() {
+  local install="$SCRIPT_DIR/../install.sh"
+  grep -q 'CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"' "$install" || return 1
+  grep -q 'METALLB_VERSION="${METALLB_VERSION:-0.16.2}"' "$install" || return 1
+  grep -q 'CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"' "$install" || return 1
+  grep -q 'quay_charts_url=oci://m.drycc.cc/quay.io' "$install" || return 1
+  grep -q 'quay_charts_url=oci://quay.io' "$install" || return 1
+  grep -q 'helm_upgrade cilium "$CILIUM_CHARTS_URL/cilium" --version "$CILIUM_VERSION"' "$install" || return 1
+  grep -q 'helm_upgrade metallb "$METALLB_CHARTS_URL/metallb" --version "$METALLB_VERSION"' "$install" || return 1
+  grep -q 'helm_upgrade cert-manager "$CERT_MANAGER_CHARTS_URL/cert-manager" --version "$CERT_MANAGER_VERSION"' "$install" || return 1
+  grep -q 'CILIUM_CHARTS_URL="${CILIUM_CHARTS_URL:-${quay_charts_url}/cilium/charts}"' "$install" || return 1
+  grep -q 'METALLB_CHARTS_URL="${METALLB_CHARTS_URL:-${quay_charts_url}/metallb/chart}"' "$install" || return 1
+  grep -q 'CERT_MANAGER_CHARTS_URL="${CERT_MANAGER_CHARTS_URL:-${quay_charts_url}/jetstack/charts}"' "$install" || return 1
+  ! grep -q 'PROXY_CHARTS_URL' "$install"
+}
+
+# The component chart path is always the drycc Harbor project; no chart may be
+# read from or pushed to the ownerless legacy charts/charts-testing project.
+production_charts_never_use_the_legacy_project() {
+  local install="$SCRIPT_DIR/../install.sh"
+  grep -q 'DRYCC_CHARTS_URL=oci://registry.drycc.cc/drycc/' "$install" || return 1
+  [ ! -f "$SCRIPT_DIR/../_scripts/generate_cache.sh" ] || return 1
+  ! grep -q 'generate_cache.sh' "$SCRIPT_DIR/../.woodpecker/publish.yml"
+}
+
+check "infrastructure charts use pinned upstream OCI sources with the Drycc mirror" \
+  production_infrastructure_chart_sources
+check "no chart uses the ownerless legacy Harbor project" \
+  production_charts_never_use_the_legacy_project
 
 # --------------------------------------------------------------- extended CI
 
