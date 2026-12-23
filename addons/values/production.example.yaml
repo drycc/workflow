@@ -1,0 +1,19 @@
+# Production runtime baseline for the reference Helm provider.
+# Review the exact packages and activation against the selected provider release
+# before installation. Wildcard managed-resource activation is not permitted.
+function:
+  name: function-patch-and-transform
+  package: xpkg.crossplane.io/crossplane-contrib/function-patch-and-transform:v0.11.3
+
+providers:
+  - name: provider-helm
+    package: xpkg.crossplane.io/crossplane-contrib/provider-helm:v1.2.0
+    runtimeConfig:
+      serviceAccountTemplate:
+        metadata:
+          name: provider-helm
+
+crossplane:
+  provider:
+    defaultActivations:
+      - releases.helm.m.crossplane.io

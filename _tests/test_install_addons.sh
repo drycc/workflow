@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# Hermetic contract tests for install-addons.sh.
+#
+# Fake Helm and kubectl executables record one ordered line per invocation.
+# They never contact a registry or cluster. Health and command failures are
+# injected at the external-process boundary so the real installer control flow
+# is exercised.
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+INSTALLER="$REPO_ROOT/install-addons.sh"
+VERSIONS="$REPO_ROOT/addons/versions.env"
+QUICKSTART="$REPO_ROOT/addons/values/quickstart.yaml"
+PRODUCTION="$REPO_ROOT/addons/values/production.example.yaml"
+DEFAULT_CHARTS="oci://registry.drycc.cc/drycc-addons/charts"
+
+PASS=0
+FAILED=0
+TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/install-addons-test.XXXXXX")
+trap 'rm -rf "$TEST_TMP"' EXIT
+
+check() {
+  local description=$1
+  shift
+  (set -e; "$@")
+  local status=$?
+  if [ "$status" -eq 0 ]; then
+    printf 'ok - %s\n' "$description"
+    PASS=$((PASS + 1))
+  else
+    printf 'not ok - %s\n' "$description" >&2
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+new_case() {
+  CASE_DIR=$(mktemp -d "$TEST_TMP/case.XXXXXX")
+  FAKE_BIN="$CASE_DIR/bin"
+  CALL_LOG="$CASE_DIR/calls.log"
+  STDOUT_LOG="$CASE_DIR/stdout.log"
+  STDERR_LOG="$CASE_DIR/stderr.log"
+  EXPECTED_LOG="$CASE_DIR/expected.log"
+  mkdir -p "$FAKE_BIN"
+  : > "$CALL_LOG"
+
+  cat > "$FAKE_BIN/helm" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'helm'
+  for argument in "$@"; do
+    printf ' %s' "$argument"
+  done
+  printf '\n'
+} >> "$FAKE_CALL_LOG"
+if [[ -n ${FAKE_HELM_FAIL_MATCH:-} && " $* " == *"${FAKE_HELM_FAIL_MATCH}"* ]]; then
+  printf 'Error: simulated Helm failure at %s\n' "$FAKE_HELM_FAIL_MATCH" >&2
+  exit 41
+fi
+EOF
+
+  cat > "$FAKE_BIN/kubectl" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'kubectl'
+  for argument in "$@"; do
+    printf ' %s' "$argument"
+  done
+  printf '\n'
+} >> "$FAKE_CALL_LOG"
+if [[ " $* " == *' provider --all '* && ${FAKE_PROVIDER_HEALTH:-healthy} != healthy ]]; then
+  printf 'error: provider/provider-helm is %s: Healthy condition is False\n' \
+    "$FAKE_PROVIDER_HEALTH" >&2
+  exit 42
+fi
+if [[ -n ${FAKE_KUBECTL_FAIL_MATCH:-} && " $* " == *"${FAKE_KUBECTL_FAIL_MATCH}"* ]]; then
+  printf 'error: simulated kubectl failure at %s\n' "$FAKE_KUBECTL_FAIL_MATCH" >&2
+  exit 43
+fi
+EOF
+  chmod +x "$FAKE_BIN/helm" "$FAKE_BIN/kubectl"
+}
+
+run_installer() {
+  set +e
+  PATH="$FAKE_BIN:$PATH" \
+    FAKE_CALL_LOG="$CALL_LOG" \
+    FAKE_HELM_FAIL_MATCH="${HELM_FAIL_MATCH:-}" \
+    FAKE_KUBECTL_FAIL_MATCH="${KUBECTL_FAIL_MATCH:-}" \
+    FAKE_PROVIDER_HEALTH="${PROVIDER_HEALTH:-healthy}" \
+    ADDONS_CHARTS_URL="${CHARTS_URL:-$DEFAULT_CHARTS}" \
+    ADDONS_PLAIN_HTTP="${PLAIN_HTTP:-0}" \
+    ADDONS_VERSIONS_FILE="${VERSIONS_FILE:-$VERSIONS}" \
+    bash "$INSTALLER" "$@" > "$STDOUT_LOG" 2> "$STDERR_LOG"
+  STATUS=$?
+  set -e
+  return 0
+}
+
+assert_stderr_contains() {
+  local expected=$1
+  if ! grep -q -- "$expected" "$STDERR_LOG"; then
+    printf 'expected stderr to contain: %s\nactual stderr:\n' "$expected" >&2
+    cat "$STDERR_LOG" >&2
+    return 1
+  fi
+}
+
+assert_log_empty() {
+  if [ -s "$CALL_LOG" ]; then
+    printf 'expected no Helm or kubectl calls, got:\n' >&2
+    cat "$CALL_LOG" >&2
+    return 1
+  fi
+}
+
+write_all_versions() {
+  VERSIONS_FILE="$CASE_DIR/versions.env"
+  cat > "$VERSIONS_FILE" <<'EOF'
+RUNTIME_VERSION=1.2.3
+API_VERSION=2.3.4
+PROVIDER_HELM_VERSION=3.4.5
+PROVIDER_AWS_VERSION=4.5.6
+PROVIDER_ALIYUN_VERSION=5.6.7
+EOF
+}
+
+expected_helm_success_log() {
+  cat > "$EXPECTED_LOG" <<EOF
+helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
+kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
+kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
+kubectl wait --for=condition=Healthy provider --all --timeout 10m
+kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io --timeout 10m
+helm upgrade --install drycc-addons-api $DEFAULT_CHARTS/api --version 0.1.0 --namespace crossplane-system --create-namespace --wait --timeout 15m
+kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.cc --timeout 10m
+helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 0.1.0 --namespace crossplane-system --create-namespace --set-string addon= --set repository=$DEFAULT_CHARTS --set plainHTTP=false --wait --timeout 15m
+EOF
+}
+
+test_installer_is_executable() {
+  [ -x "$INSTALLER" ]
+}
+
+test_helm_order_versions_values_and_health_gates() {
+  new_case
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ] || {
+    cat "$STDERR_LOG" >&2
+    return 1
+  }
+  expected_helm_success_log
+  diff -u "$EXPECTED_LOG" "$CALL_LOG"
+}
+
+test_provider_order_and_native_catalog_only_installation() {
+  new_case
+  write_all_versions
+  run_installer --providers aws,helm,aliyun --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ] || {
+    cat "$STDERR_LOG" >&2
+    return 1
+  }
+
+  grep 'drycc-addons-provider-' "$CALL_LOG" > "$CASE_DIR/catalogs.log"
+  cat > "$EXPECTED_LOG" <<EOF
+helm upgrade --install drycc-addons-provider-aws $DEFAULT_CHARTS/provider-aws --version 4.5.6 --namespace crossplane-system --create-namespace --wait --timeout 15m
+helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 3.4.5 --namespace crossplane-system --create-namespace --set-string addon= --set repository=$DEFAULT_CHARTS --set plainHTTP=false --wait --timeout 15m
+helm upgrade --install drycc-addons-provider-aliyun $DEFAULT_CHARTS/provider-aliyun --version 5.6.7 --namespace crossplane-system --create-namespace --wait --timeout 15m
+EOF
+  diff -u "$EXPECTED_LOG" "$CASE_DIR/catalogs.log"
+  grep -q "drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 1.2.3" "$CALL_LOG"
+  grep -q "drycc-addons-api $DEFAULT_CHARTS/api --version 2.3.4" "$CALL_LOG"
+  if grep 'drycc-addons-provider-\(aws\|aliyun\)' "$CALL_LOG" \
+    | grep -Eq 'addon=|instance=|repository=|plainHTTP='; then
+    printf 'native catalogs received Helm dispatch values\n' >&2
+    return 1
+  fi
+}
+
+test_plain_http_option_and_custom_channel_root() {
+  new_case
+  CHARTS_URL="oci://127.0.0.1:5555/drycc-addons/charts-testing"
+  PLAIN_HTTP=1
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ] || {
+    cat "$STDERR_LOG" >&2
+    return 1
+  }
+  [ "$(grep -c '^helm ' "$CALL_LOG")" -eq 3 ]
+  [ "$(grep -c -- '--plain-http' "$CALL_LOG")" -eq 3 ]
+  grep -q "drycc-addons-runtime $CHARTS_URL/runtime --version 0.1.0" "$CALL_LOG"
+  grep -q "drycc-addons-api $CHARTS_URL/api --version 0.1.0" "$CALL_LOG"
+  grep -q -- "--set repository=$CHARTS_URL --set plainHTTP=true" "$CALL_LOG"
+}
+
+test_idempotent_reinstall_uses_the_same_ordered_upgrade_commands() {
+  new_case
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ]
+  cp "$CALL_LOG" "$CASE_DIR/first.log"
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ]
+  cat "$CASE_DIR/first.log" "$CASE_DIR/first.log" > "$EXPECTED_LOG"
+  diff -u "$EXPECTED_LOG" "$CALL_LOG"
+  [ "$(grep -c '^helm upgrade --install ' "$CALL_LOG")" -eq 6 ]
+  if grep -Eq '^helm (install|template|show|pull)( |$)' "$CALL_LOG"; then
+    printf 'reinstall used a non-idempotent or auxiliary Helm operation\n' >&2
+    return 1
+  fi
+}
+
+test_unknown_provider_fails_before_any_change() {
+  new_case
+  run_installer --providers helm,unknown --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains "unknown provider 'unknown'"
+  assert_log_empty
+}
+
+test_unimplemented_native_providers_fail_before_any_change() {
+  local provider variable
+  for provider in aws aliyun; do
+    case "$provider" in
+      aws) variable=PROVIDER_AWS_VERSION ;;
+      aliyun) variable=PROVIDER_ALIYUN_VERSION ;;
+    esac
+    new_case
+    run_installer --providers "$provider" --values "$QUICKSTART"
+    [ "$STATUS" -ne 0 ]
+    assert_stderr_contains "provider $provider is not implemented"
+    assert_stderr_contains "$variable"
+    assert_log_empty
+  done
+}
+
+test_missing_values_arguments_and_file_fail_before_any_change() {
+  new_case
+  run_installer --providers helm --values "$CASE_DIR/absent.yaml"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains 'values file not found'
+  assert_log_empty
+
+  run_installer --providers helm
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains '--values is required'
+  assert_log_empty
+
+  run_installer --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains '--providers is required'
+  assert_log_empty
+}
+
+test_missing_versions_file_or_entry_fails_before_any_change() {
+  new_case
+  VERSIONS_FILE="$CASE_DIR/absent.env"
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains 'versions file not found'
+  assert_log_empty
+
+  VERSIONS_FILE="$CASE_DIR/incomplete.env"
+  cat > "$VERSIONS_FILE" <<'EOF'
+RUNTIME_VERSION=0.1.0
+API_VERSION=
+PROVIDER_HELM_VERSION=0.1.0
+EOF
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains 'API_VERSION'
+  assert_log_empty
+}
+
+test_runtime_helm_failure_stops_before_health_checks() {
+  new_case
+  HELM_FAIL_MATCH=drycc-addons-runtime
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  [ "$(wc -l < "$CALL_LOG")" -eq 1 ]
+  grep -q '^helm upgrade --install drycc-addons-runtime ' "$CALL_LOG"
+}
+
+test_crossplane_health_failure_blocks_api_and_catalog() {
+  new_case
+  KUBECTL_FAIL_MATCH=deployment/crossplane
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  [ "$(wc -l < "$CALL_LOG")" -eq 2 ]
+  grep -q 'deployment/crossplane' "$CALL_LOG"
+  if grep -Eq 'drycc-addons-api|drycc-addons-provider-helm' "$CALL_LOG"; then
+    return 1
+  fi
+}
+
+test_function_health_failure_blocks_provider_wait_api_and_catalog() {
+  new_case
+  KUBECTL_FAIL_MATCH=function/function-patch-and-transform
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  [ "$(wc -l < "$CALL_LOG")" -eq 3 ]
+  if grep -Eq 'provider --all|drycc-addons-api|drycc-addons-provider-helm' "$CALL_LOG"; then
+    return 1
+  fi
+}
+
+test_unhealthy_upstream_provider_blocks_api_and_catalog() {
+  new_case
+  PROVIDER_HEALTH=unhealthy
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains 'provider/provider-helm is unhealthy'
+  cat > "$EXPECTED_LOG" <<EOF
+helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
+kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
+kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
+kubectl wait --for=condition=Healthy provider --all --timeout 10m
+EOF
+  diff -u "$EXPECTED_LOG" "$CALL_LOG"
+  if grep -Eq 'drycc-addons-api|drycc-addons-provider-' "$CALL_LOG"; then
+    printf 'an unhealthy upstream Provider allowed dependent installation\n' >&2
+    return 1
+  fi
+}
+
+test_api_crd_health_failure_blocks_catalog() {
+  new_case
+  KUBECTL_FAIL_MATCH=crd/addonclasses.addons.drycc.cc
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  grep -q 'drycc-addons-api' "$CALL_LOG"
+  if grep -q 'drycc-addons-provider-helm' "$CALL_LOG"; then
+    return 1
+  fi
+}
+
+test_catalog_helm_failure_stops_later_catalogs() {
+  new_case
+  write_all_versions
+  HELM_FAIL_MATCH=drycc-addons-provider-aws
+  run_installer --providers aws,helm,aliyun --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  grep -q 'drycc-addons-provider-aws' "$CALL_LOG"
+  if grep -Eq 'drycc-addons-provider-(helm|aliyun)' "$CALL_LOG"; then
+    return 1
+  fi
+}
+
+test_installer_never_deletes_resources_or_creates_xrs() {
+  new_case
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ]
+  if grep -Eiq '(^|[[:space:]])(delete|uninstall|remove)([[:space:]]|$)' "$CALL_LOG"; then
+    printf 'resource deletion command found:\n' >&2
+    cat "$CALL_LOG" >&2
+    return 1
+  fi
+  awk '$1 == "kubectl" && $2 != "wait" { exit 1 }' "$CALL_LOG"
+  awk '$1 == "helm" && ($2 != "upgrade" || $3 != "--install") { exit 1 }' "$CALL_LOG"
+}
+
+test_values_pin_helm_provider_function_and_exact_activation() {
+  python3 - "$QUICKSTART" "$PRODUCTION" <<'PY'
+import sys
+import yaml
+
+expected_provider = {
+    "name": "provider-helm",
+    "package": "xpkg.crossplane.io/crossplane-contrib/provider-helm:v1.2.0",
+    "runtimeConfig": {
+        "serviceAccountTemplate": {"metadata": {"name": "provider-helm"}}
+    },
+}
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as stream:
+        values = yaml.safe_load(stream)
+    assert values["providers"] == [expected_provider], (path, values["providers"])
+    assert values["function"] == {
+        "name": "function-patch-and-transform",
+        "package": "xpkg.crossplane.io/crossplane-contrib/function-patch-and-transform:v0.11.3",
+    }, (path, values["function"])
+    activations = values["crossplane"]["provider"]["defaultActivations"]
+    assert activations == ["releases.helm.m.crossplane.io"], (path, activations)
+    assert all("*" not in activation for activation in activations)
+PY
+}
+
+check 'installer is executable' test_installer_is_executable
+check 'Helm install order, exact versions, values, and health gates' \
+  test_helm_order_versions_values_and_health_gates
+check 'provider order and native catalog-only installation without dispatch values' \
+  test_provider_order_and_native_catalog_only_installation
+check 'plain HTTP option and custom OCI channel root' \
+  test_plain_http_option_and_custom_channel_root
+check 'idempotent reinstall repeats ordered helm upgrade --install commands' \
+  test_idempotent_reinstall_uses_the_same_ordered_upgrade_commands
+check 'unknown provider fails before any change' \
+  test_unknown_provider_fails_before_any_change
+check 'unimplemented native providers fail before any change' \
+  test_unimplemented_native_providers_fail_before_any_change
+check 'missing values arguments and files fail before any change' \
+  test_missing_values_arguments_and_file_fail_before_any_change
+check 'missing versions file or entry fails before any change' \
+  test_missing_versions_file_or_entry_fails_before_any_change
+check 'runtime Helm failure stops before health checks' \
+  test_runtime_helm_failure_stops_before_health_checks
+check 'Crossplane health failure blocks API and catalog' \
+  test_crossplane_health_failure_blocks_api_and_catalog
+check 'shared function health failure blocks provider wait, API, and catalog' \
+  test_function_health_failure_blocks_provider_wait_api_and_catalog
+check 'unhealthy upstream Provider blocks both API and catalog installation' \
+  test_unhealthy_upstream_provider_blocks_api_and_catalog
+check 'API CRD health failure blocks catalog installation' \
+  test_api_crd_health_failure_blocks_catalog
+check 'catalog Helm failure stops later catalogs' \
+  test_catalog_helm_failure_stops_later_catalogs
+check 'installer never deletes resources or creates Addon XRs' \
+  test_installer_never_deletes_resources_or_creates_xrs
+check 'values pin Helm Provider, shared function, and exact activation' \
+  test_values_pin_helm_provider_function_and_exact_activation
+
+printf '\n%d passed; %d failed\n' "$PASS" "$FAILED"
+[ "$FAILED" -eq 0 ]

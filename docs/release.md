@@ -23,7 +23,7 @@ instead of trusting this table:
 | builder, imagebuilder, controller, fluentbit, gateway, quickwit, valkey, storage, grafana, database, registry, passport, victoriametrics | The 13 umbrella chart dependencies; each publishes a Helm chart on tag. |
 | workflow-cli | Publishes CLI binaries to its GitHub release on tag. |
 | filer | Publishes only a GitHub release. Controller's CI pins the new filer version into the controller chart at controller tag time (`_scripts/util/update_filer.sh`), so filer must be released and its release visible before controller is tagged. |
-| website | Publishes the documentation site; released last, in step 8. |
+| website | Publishes the documentation site; released last, in step 9. |
 
 Excluded: `dashboard` (closed source, not part of the community umbrella),
 `controller-sdk-go` (consumed via Go pseudo-versions, never tagged),
@@ -122,10 +122,91 @@ published there; infrastructure charts such as Cilium, MetalLB, and
 cert-manager are consumed from their upstream OCI registries at install
 time.
 
-If a pipeline is stuck, see the pitfall list in section 11 before
+If a pipeline is stuck, see the pitfall list in section 12 before
 re-triggering anything.
 
-## 6. Publish the workflow release
+## 6. Publish and verify Addon components
+
+Addon charts are released and installed independently of the Workflow umbrella.
+When a Workflow release changes the Addon version matrix, every selected Addon
+chart must be published and verified before the workflow tag is created.
+
+### Publication channels and versions
+
+Each Addons repository publishes exactly one chart named after the repository:
+
+| Build | OCI chart reference | Package version |
+| --- | --- | --- |
+| Non-tag | `oci://registry.drycc.cc/drycc-addons/charts-testing/{repository}` | `<Chart.yaml.version>-testing.<pipeline-number>` |
+| Tag | `oci://registry.drycc.cc/drycc-addons/charts/{repository}` | `Chart.yaml.version` |
+
+A stable repository tag is exactly `"v" + Chart.yaml.version`; chart version
+`1.2.3` is released as tag `v1.2.3` and package version `1.2.3`. The tag and the
+chart version must be updated together.
+
+Testing packages are immutable prereleases. The pipeline number makes every
+package version unique; never overwrite or reuse a testing version. Testing
+consumers pin the complete prerelease, including its pipeline number, rather
+than the base version or a floating channel. A provider bundle version advances
+when any service changes, and the complete bundle is tested and released
+together.
+
+`ADDONS_CHARTS_URL` selects only the channel root, without a chart name. Use the
+stable root for stable packages and the testing root for testing packages. An
+isolated plain-HTTP registry also requires `ADDONS_PLAIN_HTTP=1`; publication
+and installation never enable plaintext implicitly.
+
+### Exact installation matrix
+
+`addons/versions.env` is the authoritative exact installation matrix:
+
+| Chart | Matrix key |
+| --- | --- |
+| `runtime` | `RUNTIME_VERSION` |
+| `api` | `API_VERSION` |
+| `provider-helm` | `PROVIDER_HELM_VERSION` |
+| `provider-aws` | `PROVIDER_AWS_VERSION` |
+| `provider-aliyun` | `PROVIDER_ALIYUN_VERSION` |
+
+Stable matrix entries equal the selected charts' `Chart.yaml.version` values.
+Native provider entries are added only when their catalogs are released; a
+request for a provider without an entry fails before installation starts. For a
+testing installation, supply a complete matrix of immutable prereleases through
+`ADDONS_VERSIONS_FILE`. Versions must never be ranges, wildcards, or `latest`.
+
+Verify each selected artifact at its exact matrix version before installation:
+
+```bash
+helm show chart oci://registry.drycc.cc/drycc-addons/charts/{repository} \
+  --version X.Y.Z
+```
+
+### Backend and catalog order
+
+Publish and test the runtime, API, and every selected provider bundle before
+updating the matrix. Installation then consumes those artifacts in strict
+backend/catalog order:
+
+1. Install `runtime` with the selected values.
+2. Wait for Crossplane, the shared functions, and every configured upstream
+   Provider to be healthy. A failed wait stops the sequence.
+3. Install `api` and wait for its AddonClass CRD to be established.
+4. Install each requested provider catalog in the requested provider order.
+   Install `provider-helm` with `addon=""` and its own channel root; install
+   native catalogs without `addon` or `instance` dispatch values.
+5. Create Addon instances through Controller, not through the installer.
+
+Any Helm or kubectl failure prevents every later stage. Addon charts are not
+added to `charts/workflow/Chart.yaml` or installed through the umbrella release.
+Installation never deletes XRs or cloud resources.
+
+Workflow owns the ordered installer and exact matrix. Runtime values and health
+semantics are owned by `runtime/docs/installation.md`; provider-neutral
+conformance is owned by `api/docs/conformance.md`; Helm catalog values and
+upgrades are owned by `provider-helm/docs/installation.md`. Update the owning
+document with its component contract.
+
+## 7. Publish the workflow release
 
 Unlike components, the workflow tag is pushed with git; the Woodpecker
 `publish` pipeline then creates the GitHub release and uploads the installer
@@ -153,7 +234,7 @@ and `publish` pipelines to succeed, then verify all of:
 
    Every dependency version must equal the version matrix from step 2. A
    mismatch means an unrelated chart was published in the window between
-   steps 5 and 6 (see section 11).
+   component verification and workflow tag publication (see section 12).
 3. The GitHub release exists and carries the `*.sh` assets:
 
    ```bash
@@ -167,7 +248,7 @@ zombie pipeline (never dispatched after a Woodpecker server restart), follow
 the recovery procedure in the `drycc-devops` repository's AGENTS.md. Deleting
 the tag and re-pushing is the last resort.
 
-## 7. Backfill the workflow release body
+## 8. Backfill the workflow release body
 
 The Woodpecker `plugin-release` step uploads assets but writes no release
 body, so fill it in:
@@ -177,7 +258,7 @@ gh release edit vX.Y.Z --repo drycc/workflow \
   --notes-file /tmp/opencode/workflow-notes.md
 ```
 
-## 8. Website release notes
+## 9. Website release notes
 
 Generate the release notes in both languages:
 
@@ -230,7 +311,7 @@ workflow-cli release assets and republishes them through the download
 mirror. The website pipeline then pushes the built site to the
 `www.drycc.cc` repository.
 
-## 9. Announce on GitHub Discussions
+## 10. Announce on GitHub Discussions
 
 Organization discussions are hosted on the `drycc/workflow` repository.
 Resolve the ids by name at run time — never hardcode them:
@@ -262,7 +343,7 @@ mutation($repo: ID!, $cat: ID!, $title: String!, $body: String!) {
   -f body="$(cat /tmp/opencode/workflow-notes.md)"
 ```
 
-## 10. Rollback
+## 11. Rollback
 
 Rollback is only meaningful before downstream consumption: per component,
 within the release session and before the workflow tag is pushed:
@@ -276,23 +357,23 @@ Once the workflow chart is published, rollback is over: published OCI charts
 in Harbor are the public contract. Recover a bad release by shipping a patch
 release, not by deleting history.
 
-## 11. Pitfalls
+## 12. Pitfalls
 
 - **The `x.x.x` wildcard window.** The umbrella chart resolves its dependency
-  versions at the moment the workflow tag pipeline runs. Between step 5 and
-  step 6, no unrelated component version may be published, or it will be
-  swept into this release silently. Step 6.2's lock check exists to catch
-  exactly this.
+  versions at the moment the workflow tag pipeline runs. Between component
+  verification and workflow tag publication, no unrelated component version
+  may be published, or it will be swept into this release silently. The
+  workflow lock check exists to catch exactly this.
 - **Zombie pipelines.** Recreating the Woodpecker server container can orphan
   a pipeline: rows exist in the database but the pipeline is never dispatched.
   After any server restart, check for stuck `created` pipelines and
   re-trigger them; see the drycc-devops AGENTS.md for the full procedure.
 - **A failed workflow tag pipeline means the release does not exist.** When
   the publish pipeline fails there is no umbrella chart and no GitHub
-  release, and nothing downstream alerts on its own. Every verification in
-  sections 5 and 6 exists so that this failure mode stops a release loudly
-  instead of silently.
-- **Do not skip the release-body backfill** (step 7) or the website notes
-  (step 8). Both are part of the definition of a complete release.
+  release, and nothing downstream alerts on its own. Every component and
+  workflow verification exists so that this failure mode stops a release
+  loudly instead of silently.
+- **Do not skip the release-body backfill** (step 8) or the website notes
+  (step 9). Both are part of the definition of a complete release.
 - **Never commit credentials.** This runbook reads `GITHUB_TOKEN` from the
   environment and writes nothing sensitive to any file.
