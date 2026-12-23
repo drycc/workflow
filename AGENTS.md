@@ -52,6 +52,17 @@ points without a current requirement, and no defensive abstractions for
 hypothetical callers. Keep changes minimal: no unrelated refactoring,
 dependency upgrades, or drive-by fixes in a feature change.
 
+## Drycc Convention Fidelity
+
+For shared build, packaging, test, and release machinery, inspect Controller and
+the closest sibling Drycc repositories and reuse their established
+implementation directly. This includes Makefile targets and variables,
+Woodpecker step structure and command order, image tags, registry login and push
+flow, version derivation, and secret scopes. Do not invent repository-specific
+scripts, indirection, policies, or abstractions for these common paths. An
+intentional difference must be required by current component behavior and
+recorded in the relevant design document and affected `AGENTS.md`.
+
 ## Test Discipline
 
 Every new feature ships with tests at the layer it changes: unit tests

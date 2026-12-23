@@ -375,7 +375,7 @@ PROVIDER_ALIYUN_VERSION=5.6.7-testing.105
 EOF
   run_installer --providers helm,aws,aliyun --values "$QUICKSTART"
   if [ "$STATUS" -ne 0 ]; then
-    printf 'rejected immutable testing prerelease versions\n' >&2
+    printf 'rejected testing-specific exact versions\n' >&2
     cat "$STDERR_LOG" >&2
     return 1
   fi

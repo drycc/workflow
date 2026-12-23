@@ -137,19 +137,14 @@ Each Addons repository publishes exactly one chart named after the repository:
 
 | Build | OCI chart reference | Package version |
 | --- | --- | --- |
-| Non-tag | `oci://registry.drycc.cc/drycc-addons/charts-testing/{repository}` | `<Chart.yaml.version>-testing.<pipeline-number>` |
-| Tag | `oci://registry.drycc.cc/drycc-addons/charts/{repository}` | `Chart.yaml.version` |
+| Non-tag | `oci://registry.drycc.cc/drycc-addons/charts-testing/{repository}` | `1.0.0` |
+| Tag | `oci://registry.drycc.cc/drycc-addons/charts/{repository}` | `CI_COMMIT_TAG` without the leading `v` |
 
-A stable repository tag is exactly `"v" + Chart.yaml.version`; chart version
-`1.2.3` is released as tag `v1.2.3` and package version `1.2.3`. The tag and the
-chart version must be updated together.
-
-Testing packages are immutable prereleases. The pipeline number makes every
-package version unique; never overwrite or reuse a testing version. Testing
-consumers pin the complete prerelease, including its pipeline number, rather
-than the base version or a floating channel. A provider bundle version advances
-when any service changes, and the complete bundle is tested and released
-together.
+Tag packages use the tag version without its leading `v`. Both channels package,
+authenticate, and push directly without an existence check, so reruns may
+overwrite the same reference, consistent with other Drycc components. A provider
+bundle version advances when any service changes, and the complete bundle is
+tested and released together.
 
 `ADDONS_CHARTS_URL` selects only the channel root, without a chart name. Use the
 stable root for stable packages and the testing root for testing packages. An
@@ -171,8 +166,9 @@ and installation never enable plaintext implicitly.
 Stable matrix entries equal the selected charts' `Chart.yaml.version` values.
 Native provider entries are added only when their catalogs are released; a
 request for a provider without an entry fails before installation starts. For a
-testing installation, supply a complete matrix of immutable prereleases through
-`ADDONS_VERSIONS_FILE`. Versions must never be ranges, wildcards, or `latest`.
+testing installation, supply a complete matrix of exact testing versions
+through `ADDONS_VERSIONS_FILE`; published non-tag packages use `1.0.0`.
+Versions must never be ranges, wildcards, or `latest`.
 
 Verify each selected artifact at its exact matrix version before installation:
 

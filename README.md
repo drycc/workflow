@@ -39,7 +39,7 @@ values file configures the runtime release; `addons/versions.env` pins every
 chart to an exact version. `ADDONS_CHARTS_URL` selects the OCI channel root and
 defaults to `oci://registry.drycc.cc/drycc-addons/charts`. Use
 `ADDONS_VERSIONS_FILE` only to select another complete matrix of exact versions,
-such as immutable testing prereleases.
+such as the mutable `1.0.0` testing packages.
 
 Installation is strictly ordered: runtime; Crossplane, shared function, and all
 upstream Provider health; API; then each requested provider catalog. The Helm

@@ -220,11 +220,11 @@ Tag builds publish to:
 oci://<registry>/drycc-addons/charts/<repository-name>
 ```
 
-Testing versions are immutable prereleases of the form
-`<Chart.yaml.version>-testing.<pipeline-number>`. A repository tag is
-`"v" + Chart.yaml.version`; for example, version `1.2.3` uses tag `v1.2.3`. A
-provider bundle version advances when any of its services changes; the complete
-bundle is tested and released together.
+Non-tag testing packages use `1.0.0`; tag packages use the tag version without
+its leading `v`. Both channels package, authenticate, and push directly without
+an existence check, so reruns may overwrite the same reference, consistent with
+other Drycc components. A provider bundle version advances when any of its
+services changes; the complete bundle is tested and released together.
 
 Builds never edit tracked files. `DRYCC_REGISTRY` is injected only into publish
 steps. Catalog OCI repository values select `charts` or `charts-testing` without
