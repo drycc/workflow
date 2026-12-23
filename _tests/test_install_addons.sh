@@ -138,6 +138,16 @@ helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm 
 EOF
 }
 
+expected_calls_through_release_crd_wait() {
+  cat > "$EXPECTED_LOG" <<EOF
+helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
+kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
+kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
+kubectl wait --for=condition=Healthy provider --all --timeout 10m
+kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io --timeout 10m
+EOF
+}
+
 test_installer_is_executable() {
   [ -x "$INSTALLER" ]
 }
@@ -272,6 +282,72 @@ EOF
   assert_log_empty
 }
 
+test_invalid_exact_versions_fail_before_external_calls() {
+  local variable invalid name current_value
+  while IFS='|' read -r variable invalid; do
+    new_case
+    write_all_versions
+    while IFS='=' read -r name current_value; do
+      if [ "$name" = "$variable" ]; then
+        printf '%s=%s\n' "$name" "$invalid"
+      else
+        printf '%s=%s\n' "$name" "$current_value"
+      fi
+    done < "$VERSIONS_FILE" > "$CASE_DIR/updated-versions.env"
+    mv "$CASE_DIR/updated-versions.env" "$VERSIONS_FILE"
+
+    run_installer --providers helm,aws,aliyun --values "$QUICKSTART"
+    if [ "$STATUS" -eq 0 ]; then
+      printf 'accepted invalid exact version %s=%s\n' "$variable" "$invalid" >&2
+      return 1
+    fi
+    assert_stderr_contains "$variable must contain an exact chart version"
+    assert_log_empty
+  done <<'EOF'
+RUNTIME_VERSION|latest
+RUNTIME_VERSION|1.2
+RUNTIME_VERSION|^1.2.3
+RUNTIME_VERSION|1.2.*
+API_VERSION|latest
+API_VERSION|2.3
+API_VERSION|^2.3.4
+API_VERSION|2.3.*
+PROVIDER_HELM_VERSION|latest
+PROVIDER_HELM_VERSION|3.4
+PROVIDER_HELM_VERSION|^3.4.5
+PROVIDER_HELM_VERSION|3.4.*
+PROVIDER_AWS_VERSION|latest
+PROVIDER_AWS_VERSION|4.5
+PROVIDER_AWS_VERSION|^4.5.6
+PROVIDER_AWS_VERSION|4.5.*
+PROVIDER_ALIYUN_VERSION|latest
+PROVIDER_ALIYUN_VERSION|5.6
+PROVIDER_ALIYUN_VERSION|^5.6.7
+PROVIDER_ALIYUN_VERSION|5.6.*
+EOF
+
+  new_case
+  VERSIONS_FILE="$CASE_DIR/testing-versions.env"
+  cat > "$VERSIONS_FILE" <<'EOF'
+RUNTIME_VERSION=1.2.3-testing.101
+API_VERSION=2.3.4-testing.102
+PROVIDER_HELM_VERSION=3.4.5-testing.103
+PROVIDER_AWS_VERSION=4.5.6-testing.104
+PROVIDER_ALIYUN_VERSION=5.6.7-testing.105
+EOF
+  run_installer --providers helm,aws,aliyun --values "$QUICKSTART"
+  if [ "$STATUS" -ne 0 ]; then
+    printf 'rejected immutable testing prerelease versions\n' >&2
+    cat "$STDERR_LOG" >&2
+    return 1
+  fi
+  grep -Fq "drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 1.2.3-testing.101" "$CALL_LOG"
+  grep -Fq "drycc-addons-api $DEFAULT_CHARTS/api --version 2.3.4-testing.102" "$CALL_LOG"
+  grep -Fq "drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 3.4.5-testing.103" "$CALL_LOG"
+  grep -Fq "drycc-addons-provider-aws $DEFAULT_CHARTS/provider-aws --version 4.5.6-testing.104" "$CALL_LOG"
+  grep -Fq "drycc-addons-provider-aliyun $DEFAULT_CHARTS/provider-aliyun --version 5.6.7-testing.105" "$CALL_LOG"
+}
+
 test_runtime_helm_failure_stops_before_health_checks() {
   new_case
   HELM_FAIL_MATCH=drycc-addons-runtime
@@ -319,6 +395,35 @@ EOF
   diff -u "$EXPECTED_LOG" "$CALL_LOG"
   if grep -Eq 'drycc-addons-api|drycc-addons-provider-' "$CALL_LOG"; then
     printf 'an unhealthy upstream Provider allowed dependent installation\n' >&2
+    return 1
+  fi
+}
+
+test_release_crd_health_failure_blocks_api_and_catalogs() {
+  new_case
+  KUBECTL_FAIL_MATCH=crd/releases.helm.m.crossplane.io
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  expected_calls_through_release_crd_wait
+  diff -u "$EXPECTED_LOG" "$CALL_LOG"
+  if grep -Eq 'drycc-addons-api|addonclasses\.addons\.drycc\.cc|drycc-addons-provider-' "$CALL_LOG"; then
+    printf 'Release CRD failure allowed API or catalog installation\n' >&2
+    return 1
+  fi
+}
+
+test_api_helm_failure_stops_before_api_health_and_catalogs() {
+  new_case
+  HELM_FAIL_MATCH=drycc-addons-api
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  expected_calls_through_release_crd_wait
+  cat >> "$EXPECTED_LOG" <<EOF
+helm upgrade --install drycc-addons-api $DEFAULT_CHARTS/api --version 0.1.0 --namespace crossplane-system --create-namespace --wait --timeout 15m
+EOF
+  diff -u "$EXPECTED_LOG" "$CALL_LOG"
+  if grep -q 'drycc-addons-provider-' "$CALL_LOG"; then
+    printf 'API Helm failure allowed provider catalog installation\n' >&2
     return 1
   fi
 }
@@ -402,6 +507,8 @@ check 'missing values arguments and files fail before any change' \
   test_missing_values_arguments_and_file_fail_before_any_change
 check 'missing versions file or entry fails before any change' \
   test_missing_versions_file_or_entry_fails_before_any_change
+check 'invalid exact versions fail before external calls; testing prereleases are valid' \
+  test_invalid_exact_versions_fail_before_external_calls
 check 'runtime Helm failure stops before health checks' \
   test_runtime_helm_failure_stops_before_health_checks
 check 'Crossplane health failure blocks API and catalog' \
@@ -410,6 +517,10 @@ check 'shared function health failure blocks provider wait, API, and catalog' \
   test_function_health_failure_blocks_provider_wait_api_and_catalog
 check 'unhealthy upstream Provider blocks both API and catalog installation' \
   test_unhealthy_upstream_provider_blocks_api_and_catalog
+check 'Release CRD health failure blocks API and catalog installation' \
+  test_release_crd_health_failure_blocks_api_and_catalogs
+check 'API Helm failure stops before API health and catalog installation' \
+  test_api_helm_failure_stops_before_api_health_and_catalogs
 check 'API CRD health failure blocks catalog installation' \
   test_api_crd_health_failure_blocks_catalog
 check 'catalog Helm failure stops later catalogs' \
