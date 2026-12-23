@@ -151,9 +151,12 @@ Ownership rules:
    `dashboard/docs/specs/2026-11-13-dashboard-payment-design.md`,
    and its clickable commercial UI prototype design in
    `dashboard/docs/specs/2026-11-19-dashboard-commercial-ui-prototype-design.md`.
-5. Do not keep duplicate copies of global designs in component repositories.
+5. The Addons API owns its provider-facing contract in
+   `api/docs/provider-contract.md`; the Addons runtime owns its installation and
+   upgrade documents in `runtime/docs/`.
+6. Do not keep duplicate copies of global designs in component repositories.
    Link to the authoritative document instead.
-6. Update the relevant global and component documents when architecture,
+7. Update the relevant global and component documents when architecture,
    repository structure, build commands, or integration contracts change.
 
 ### Subsystem Design Registry
@@ -212,7 +215,11 @@ Read each project's own `AGENTS.md` before modifying it.
 | `../resources` | Standalone Kubernetes Service Catalog (svcat) resource manager extracted from the Controller. |
 | `../containers` | Drycc Addons containerized application images. |
 | `../drycc-addons/addons` | Addon catalog consumed by the Helm Broker; charts follow the Bitnami chart structure. |
-| `../drycc-addons/charts` | Helm charts for the drycc addons platform (Crossplane + Helm backends). |
+| `../api` | Crossplane AddonClass CRD, backend-neutral provider contract, and conformance suite. |
+| `../runtime` | Shared Crossplane runtime and data-driven upstream Provider installation. |
+| `../provider-helm` | Reference unified Helm provider catalog and instance templates. |
+| `../provider-aws` | Native AWS Crossplane Addon provider. |
+| `../provider-aliyun` | Native Alibaba Cloud Crossplane Addon provider. |
 | `../drycc-devops` | Collection of drycc building tools; a simple, extensible CI engine. |
 
 ## Global Organization Invariants
