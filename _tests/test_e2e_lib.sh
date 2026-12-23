@@ -5832,7 +5832,7 @@ try:
             )
     expected = {
         "api": (
-            "b9285626e16782a11f92d26af5ee7dd0ceb36d2f",
+            "52d33170e2cea6b1454dc7b08af7c13aa37ba496",
             "charts/api/Chart.yaml",
         ),
         "runtime": (
@@ -5840,7 +5840,7 @@ try:
             "charts/runtime/Chart.yaml",
         ),
         "provider-helm": (
-            "811680b50308e069761a2272b89de981cedbf81f",
+            "478923274ac3fc82684ae4519f72d4eb502f0f0e",
             "charts/provider-helm/Chart.yaml",
         ),
     }
