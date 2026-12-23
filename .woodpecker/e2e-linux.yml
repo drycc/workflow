@@ -17,8 +17,8 @@ steps:
   - git -C ../runtime checkout --detach 9a6c8a6e29f216830a98312080af95b57be2892c
   - 'test "$(git -C ../runtime rev-parse HEAD)" = 9a6c8a6e29f216830a98312080af95b57be2892c'
   - git clone --no-checkout _tests/fixtures/addon-sources/provider-helm.bundle ../provider-helm
-  - git -C ../provider-helm checkout --detach 478923274ac3fc82684ae4519f72d4eb502f0f0e
-  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = 478923274ac3fc82684ae4519f72d4eb502f0f0e'
+  - git -C ../provider-helm checkout --detach 4769370d0c553b1425da73c3ec0900bfe84dbc22
+  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = 4769370d0c553b1425da73c3ec0900bfe84dbc22'
   when:
     event:
     - push

@@ -5840,7 +5840,7 @@ try:
             "charts/runtime/Chart.yaml",
         ),
         "provider-helm": (
-            "478923274ac3fc82684ae4519f72d4eb502f0f0e",
+            "4769370d0c553b1425da73c3ec0900bfe84dbc22",
             "charts/provider-helm/Chart.yaml",
         ),
     }

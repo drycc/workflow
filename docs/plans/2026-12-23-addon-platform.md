@@ -92,7 +92,7 @@
 - Move the class declarations from `provider-helm/classes/files/` into the unified chart.
 - Move and adapt `provider-helm/addons/generic/` and `valkey/` templates into the unified chart.
 - Delete the provider-owned AddonClass CRD and obsolete chart layout.
-- Create: `provider-helm/templates/native-addon/` and `operator-addon/`.
+- Create: `provider-helm/templates/native/` and `provider-helm/templates/operator/`.
 - Create: `provider-helm/docs/` and `provider-helm/tests/`.
 - Modify: `provider-helm/Makefile`, build scripts, CI, README, and AGENTS.md.
 
