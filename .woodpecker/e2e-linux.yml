@@ -8,17 +8,17 @@ labels:
 
 steps:
 - name: addon-sources
-  image: alpine/git
+  image: docker.io/alpine/git:latest
   commands:
   - git clone --no-checkout _tests/fixtures/addon-sources/api.bundle ../api
-  - git -C ../api checkout --detach 52d33170e2cea6b1454dc7b08af7c13aa37ba496
-  - 'test "$(git -C ../api rev-parse HEAD)" = 52d33170e2cea6b1454dc7b08af7c13aa37ba496'
+  - git -C ../api checkout --detach 4e9a55fd7d7d810e9dea30b938f7c5c2572e1745
+  - 'test "$(git -C ../api rev-parse HEAD)" = 4e9a55fd7d7d810e9dea30b938f7c5c2572e1745'
   - git clone --no-checkout _tests/fixtures/addon-sources/runtime.bundle ../runtime
-  - git -C ../runtime checkout --detach 9a6c8a6e29f216830a98312080af95b57be2892c
-  - 'test "$(git -C ../runtime rev-parse HEAD)" = 9a6c8a6e29f216830a98312080af95b57be2892c'
+  - git -C ../runtime checkout --detach ae71f82af453295cd1ac27938fa7c76383653f08
+  - 'test "$(git -C ../runtime rev-parse HEAD)" = ae71f82af453295cd1ac27938fa7c76383653f08'
   - git clone --no-checkout _tests/fixtures/addon-sources/provider-helm.bundle ../provider-helm
-  - git -C ../provider-helm checkout --detach 4769370d0c553b1425da73c3ec0900bfe84dbc22
-  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = 4769370d0c553b1425da73c3ec0900bfe84dbc22'
+  - git -C ../provider-helm checkout --detach cbbbc2c2e7470c8ce0efe6c423a477a6e1cf34d0
+  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = cbbbc2c2e7470c8ce0efe6c423a477a6e1cf34d0'
   when:
     event:
     - push

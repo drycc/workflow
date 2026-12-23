@@ -110,10 +110,11 @@ rejects it. Document chart values with `## @param` blocks.
 ## Build and Test Command Conventions
 
 Component repositories expose the shared Makefile targets `test-style`,
-`test-unit`, and `test`, run inside the `${DEV_REGISTRY}/drycc/go-dev`
-or `python-dev` image with `DEV_REGISTRY` and `CODENAME` exported (see
-CI-Injected Build Variables). Keep these target names when adding or
-changing Makefiles so CI and humans share one interface.
+`test-unit`, and `test`, run inside the `${DEV_REGISTRY}/drycc/go-dev:latest`
+or `${DEV_REGISTRY}/drycc/python-dev:latest` image with `DEV_REGISTRY`
+exported (see CI-Injected Build Variables). `CODENAME` belongs only to
+component base images, not development tooling tags. Keep these target names
+when adding or changing Makefiles so CI and humans share one interface.
 
 ## Local Development Dependencies
 
@@ -421,24 +422,29 @@ dev_registry`. They select the Debian base-image codename and the development
 image registry for component images. The contract is strict and applies to this
 repository and every sibling component repository:
 
-- Never default either variable. No `:-` or `?=` fallback and no literal
-  fallback in scripts, Makefiles, or pipeline YAML. A missing secret must fail
-  the pipeline instead of silently redirecting to another registry or codename.
+- Never default either variable where it is consumed. No `:-` or `?=` fallback
+  and no literal fallback in scripts, Makefiles, or pipeline YAML. A missing
+  required secret must fail the pipeline instead of silently redirecting to
+  another registry or codename.
 - Never constrain either variable to a fixed set of values; do not validate it
   against a list of codenames or registry hosts.
 - Never hardcode `registry.drycc.cc` or a codename such as `trixie` where the
-  injected variable should flow: Dockerfile `FROM` lines, image build and
-  dev-image commands, and e2e image references must use `${DEV_REGISTRY}` and
-  `${CODENAME}`. Operator-facing published endpoints, chart values, and
-  install-time endpoints are separate surfaces and keep their documented
-  defaults.
+  injected variable should flow: production Dockerfile `FROM` lines, image
+  builds, and e2e component image references use `${DEV_REGISTRY}` and
+  `${CODENAME}` as appropriate. Development tooling references use
+  `${DEV_REGISTRY}/drycc/go-dev:latest` or
+  `${DEV_REGISTRY}/drycc/python-dev:latest`; `CODENAME` is not a tooling tag.
+  Operator-facing published endpoints, chart values, and install-time endpoints
+  are separate surfaces and keep their documented defaults.
 - Pass them everywhere they are consumed: every Woodpecker step that runs a
   command using them declares the `from_secret` environment mapping, and every
-  image build forwards `--build-arg CODENAME=... --build-arg DEV_REGISTRY=...`
-  for the ARGs its Dockerfile declares.
+  image build forwards `--build-arg DEV_REGISTRY=...` plus
+  `--build-arg CODENAME=...` when its Dockerfile declares `CODENAME`.
 - Component Dockerfiles declare `ARG CODENAME` and `ARG DEV_REGISTRY` and use
-  `FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}`. The fluentbit repository is
-  the reference implementation. E2E entry points enforce injection with:
+  `FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}`. Test and tooling Dockerfiles
+  based on `go-dev` or `python-dev` declare only `ARG DEV_REGISTRY` and use the
+  `latest` tag. The fluentbit repository is the component reference
+  implementation. Component-image E2E entry points enforce injection with:
 
   ```bash
   : "${DEV_REGISTRY:?DEV_REGISTRY must be set by Woodpecker; no default is allowed}"
@@ -447,7 +453,8 @@ repository and every sibling component repository:
 
 New CI steps, test suites, or scripts that need a registry or base-image
 codename must take them from these injected variables rather than inventing a
-default, including in this repository's own platform e2e suite.
+default, including in this repository's own platform e2e suite. Steps that do
+not consume a variable do not declare its secret mapping or require its value.
 
 The two registry secrets have distinct roles. `DEV_REGISTRY` is the build and
 development source — base-image pulls, dev tooling images such as `go-dev` and
@@ -462,8 +469,8 @@ The canonical image-build wiring has three parts, landed in the same commit:
 
 1. Dockerfiles declare `ARG DEV_REGISTRY` before the first `FROM`, and every
    base or dev-tooling `FROM` uses `${DEV_REGISTRY}/...`.
-2. Every Makefile build target forwards both `--build-arg CODENAME=...` and
-   `--build-arg DEV_REGISTRY=...` for the ARGs its Dockerfile declares.
+2. Every Makefile build target forwards `--build-arg DEV_REGISTRY=...` and
+   forwards `--build-arg CODENAME=...` when its Dockerfile declares `CODENAME`.
 3. Harnesses invoking image-building make targets pass
    `DRYCC_REGISTRY="$DEV_REGISTRY"` explicitly, because image names derive
    from `DRYCC_REGISTRY`, which is not injected outside publish steps.
@@ -502,7 +509,8 @@ implementations.
 - Do not default, hardcode, or range-check the Woodpecker-injected `CODENAME`
   and `DEV_REGISTRY`; pass them from pipeline secrets into every consuming
   step, Makefile target, Dockerfile, and e2e script (see CI-Injected Build
-  Variables above).
+  Variables above). Do not tag `go-dev` or `python-dev` with `CODENAME`;
+  development tooling uses `latest`.
 - Do not leave `charts/workflow/values.yaml` or `install.sh` stale when a
   component chart adds, renames, or removes a value; umbrella keys that the
   subchart does not read are silently ignored.

@@ -5796,7 +5796,7 @@ try:
         pipeline = yaml.safe_load(handle)
     steps = {step["name"]: step for step in pipeline["steps"]}
     sources = steps["addon-sources"]
-    assert sources["image"] == "alpine/git"
+    assert sources["image"] == "docker.io/alpine/git:latest"
     assert sources["when"]["event"] == ["push", "tag", "cron"]
     core = steps["e2e-smoke"]
     assert core["commands"] == ["PROFILE=core _tests/platform-e2e.sh"]
@@ -5832,15 +5832,15 @@ try:
             )
     expected = {
         "api": (
-            "52d33170e2cea6b1454dc7b08af7c13aa37ba496",
+            "4e9a55fd7d7d810e9dea30b938f7c5c2572e1745",
             "charts/api/Chart.yaml",
         ),
         "runtime": (
-            "9a6c8a6e29f216830a98312080af95b57be2892c",
+            "ae71f82af453295cd1ac27938fa7c76383653f08",
             "charts/runtime/Chart.yaml",
         ),
         "provider-helm": (
-            "4769370d0c553b1425da73c3ec0900bfe84dbc22",
+            "cbbbc2c2e7470c8ce0efe6c423a477a6e1cf34d0",
             "charts/provider-helm/Chart.yaml",
         ),
     }
