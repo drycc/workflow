@@ -156,9 +156,10 @@ kubectl wait --for=condition=Available deployment/crossplane \
   --namespace "$NAMESPACE" --timeout "$HEALTH_TIMEOUT"
 kubectl wait --for=condition=Healthy function/function-patch-and-transform \
   --timeout "$HEALTH_TIMEOUT"
-# The runtime has reconciled the configured list, so --all gates every upstream
-# Provider without duplicating provider-specific names in this installer.
-kubectl wait --for=condition=Healthy provider --all --timeout "$HEALTH_TIMEOUT"
+# Only runtime-managed upstream Providers gate dependent installation.
+kubectl wait --for=condition=Healthy provider \
+  --selector app.kubernetes.io/instance=drycc-addons-runtime \
+  --timeout "$HEALTH_TIMEOUT"
 if [ -n "${SELECTED[helm]+configured}" ]; then
   kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io \
     --timeout "$HEALTH_TIMEOUT"
@@ -191,6 +192,14 @@ for provider in "${PROVIDERS[@]}"; do
   fi
   CATALOG_ARGS+=(--wait --timeout "$HELM_TIMEOUT")
   helm "${CATALOG_ARGS[@]}" "${PLAIN_HTTP_ARGS[@]}"
+
+  xrd_selector="app.kubernetes.io/instance=drycc-addons-provider-$provider"
+  xrd_names=$(kubectl get compositeresourcedefinitions \
+    --selector "$xrd_selector" --output name)
+  [ -n "$xrd_names" ] \
+    || fail "provider $provider catalog has no XRDs matching $xrd_selector"
+  kubectl wait --for=condition=Established compositeresourcedefinitions \
+    --selector "$xrd_selector" --timeout "$HEALTH_TIMEOUT"
 done
 
 printf 'Addons installation completed; create Addon instances through Controller.\n'

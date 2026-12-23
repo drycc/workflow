@@ -68,7 +68,8 @@ EOF
   done
   printf '\n'
 } >> "$FAKE_CALL_LOG"
-if [[ " $* " == *' provider --all '* && ${FAKE_PROVIDER_HEALTH:-healthy} != healthy ]]; then
+if [[ " $* " == *' provider --selector app.kubernetes.io/instance=drycc-addons-runtime '* \
+  && ${FAKE_PROVIDER_HEALTH:-healthy} != healthy ]]; then
   printf 'error: provider/provider-helm is %s: Healthy condition is False\n' \
     "$FAKE_PROVIDER_HEALTH" >&2
   exit 42
@@ -76,6 +77,13 @@ fi
 if [[ -n ${FAKE_KUBECTL_FAIL_MATCH:-} && " $* " == *"${FAKE_KUBECTL_FAIL_MATCH}"* ]]; then
   printf 'error: simulated kubectl failure at %s\n' "$FAKE_KUBECTL_FAIL_MATCH" >&2
   exit 43
+fi
+if [[ " $* " == *' get compositeresourcedefinitions '* ]]; then
+  if [[ -n ${FAKE_XRD_EMPTY_PROVIDER:-} \
+    && " $* " == *"app.kubernetes.io/instance=drycc-addons-provider-${FAKE_XRD_EMPTY_PROVIDER}"* ]]; then
+    exit 0
+  fi
+  printf 'compositeresourcedefinition.apiextensions.crossplane.io/generic.addons.drycc.cc\n'
 fi
 EOF
   chmod +x "$FAKE_BIN/helm" "$FAKE_BIN/kubectl"
@@ -88,6 +96,7 @@ run_installer() {
     FAKE_HELM_FAIL_MATCH="${HELM_FAIL_MATCH:-}" \
     FAKE_KUBECTL_FAIL_MATCH="${KUBECTL_FAIL_MATCH:-}" \
     FAKE_PROVIDER_HEALTH="${PROVIDER_HEALTH:-healthy}" \
+    FAKE_XRD_EMPTY_PROVIDER="${XRD_EMPTY_PROVIDER:-}" \
     ADDONS_CHARTS_URL="${CHARTS_URL:-$DEFAULT_CHARTS}" \
     ADDONS_PLAIN_HTTP="${PLAIN_HTTP:-0}" \
     ADDONS_PROVIDER_HELM_REPOSITORY="${PROVIDER_HELM_REPOSITORY:-}" \
@@ -131,11 +140,13 @@ expected_helm_success_log() {
 helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
 kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
 kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
-kubectl wait --for=condition=Healthy provider --all --timeout 10m
+kubectl wait --for=condition=Healthy provider --selector app.kubernetes.io/instance=drycc-addons-runtime --timeout 10m
 kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io --timeout 10m
 helm upgrade --install drycc-addons-api $DEFAULT_CHARTS/api --version 0.1.0 --namespace crossplane-system --create-namespace --wait --timeout 15m
 kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.cc --timeout 10m
 helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 0.1.0 --namespace crossplane-system --create-namespace --set-string addon= --set repository=$DEFAULT_CHARTS --set plainHTTP=false --wait --timeout 15m
+kubectl get compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --output name
+kubectl wait --for=condition=Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --timeout 10m
 EOF
 }
 
@@ -144,7 +155,7 @@ expected_calls_through_release_crd_wait() {
 helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
 kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
 kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
-kubectl wait --for=condition=Healthy provider --all --timeout 10m
+kubectl wait --for=condition=Healthy provider --selector app.kubernetes.io/instance=drycc-addons-runtime --timeout 10m
 kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io --timeout 10m
 EOF
 }
@@ -173,16 +184,26 @@ test_provider_order_and_native_catalog_only_installation() {
     return 1
   }
 
-  grep 'drycc-addons-provider-' "$CALL_LOG" > "$CASE_DIR/catalogs.log"
+  grep '^helm .*drycc-addons-provider-' "$CALL_LOG" > "$CASE_DIR/catalogs.log"
   cat > "$EXPECTED_LOG" <<EOF
 helm upgrade --install drycc-addons-provider-aws $DEFAULT_CHARTS/provider-aws --version 4.5.6 --namespace crossplane-system --create-namespace --wait --timeout 15m
 helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 3.4.5 --namespace crossplane-system --create-namespace --set-string addon= --set repository=$DEFAULT_CHARTS --set plainHTTP=false --wait --timeout 15m
 helm upgrade --install drycc-addons-provider-aliyun $DEFAULT_CHARTS/provider-aliyun --version 5.6.7 --namespace crossplane-system --create-namespace --wait --timeout 15m
 EOF
   diff -u "$EXPECTED_LOG" "$CASE_DIR/catalogs.log"
+  grep 'compositeresourcedefinitions' "$CALL_LOG" > "$CASE_DIR/xrd-health.log"
+  cat > "$EXPECTED_LOG" <<EOF
+kubectl get compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-aws --output name
+kubectl wait --for=condition=Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-aws --timeout 10m
+kubectl get compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --output name
+kubectl wait --for=condition=Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --timeout 10m
+kubectl get compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-aliyun --output name
+kubectl wait --for=condition=Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-aliyun --timeout 10m
+EOF
+  diff -u "$EXPECTED_LOG" "$CASE_DIR/xrd-health.log"
   grep -q "drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 1.2.3" "$CALL_LOG"
   grep -q "drycc-addons-api $DEFAULT_CHARTS/api --version 2.3.4" "$CALL_LOG"
-  if grep 'drycc-addons-provider-\(aws\|aliyun\)' "$CALL_LOG" \
+  if grep '^helm .*drycc-addons-provider-\(aws\|aliyun\)' "$CALL_LOG" \
     | grep -Eq 'addon=|instance=|repository=|plainHTTP='; then
     printf 'native catalogs received Helm dispatch values\n' >&2
     return 1
@@ -392,7 +413,7 @@ test_function_health_failure_blocks_provider_wait_api_and_catalog() {
   run_installer --providers helm --values "$QUICKSTART"
   [ "$STATUS" -ne 0 ]
   [ "$(wc -l < "$CALL_LOG")" -eq 3 ]
-  if grep -Eq 'provider --all|drycc-addons-api|drycc-addons-provider-helm' "$CALL_LOG"; then
+  if grep -Eq 'provider .*drycc-addons-runtime|drycc-addons-api|drycc-addons-provider-helm' "$CALL_LOG"; then
     return 1
   fi
 }
@@ -407,7 +428,7 @@ test_unhealthy_upstream_provider_blocks_api_and_catalog() {
 helm upgrade --install drycc-addons-runtime $DEFAULT_CHARTS/runtime --version 0.1.0 --namespace crossplane-system --create-namespace --values $QUICKSTART --wait --timeout 15m
 kubectl wait --for=condition=Available deployment/crossplane --namespace crossplane-system --timeout 10m
 kubectl wait --for=condition=Healthy function/function-patch-and-transform --timeout 10m
-kubectl wait --for=condition=Healthy provider --all --timeout 10m
+kubectl wait --for=condition=Healthy provider --selector app.kubernetes.io/instance=drycc-addons-runtime --timeout 10m
 EOF
   diff -u "$EXPECTED_LOG" "$CALL_LOG"
   if grep -Eq 'drycc-addons-api|drycc-addons-provider-' "$CALL_LOG"; then
@@ -468,6 +489,35 @@ test_catalog_helm_failure_stops_later_catalogs() {
   fi
 }
 
+test_empty_catalog_xrd_selection_stops_later_catalogs() {
+  new_case
+  write_all_versions
+  XRD_EMPTY_PROVIDER=aws
+  run_installer --providers aws,helm,aliyun --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  assert_stderr_contains 'provider aws catalog has no XRDs'
+  grep -q 'drycc-addons-provider-aws' "$CALL_LOG"
+  grep -q '^kubectl get compositeresourcedefinitions .*drycc-addons-provider-aws' "$CALL_LOG"
+  if grep -Eq '^helm .*drycc-addons-provider-(helm|aliyun)' "$CALL_LOG"; then
+    printf 'an empty XRD selection allowed a later catalog installation\n' >&2
+    return 1
+  fi
+}
+
+test_unestablished_catalog_xrd_stops_later_catalogs() {
+  new_case
+  write_all_versions
+  KUBECTL_FAIL_MATCH='Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-aws'
+  run_installer --providers aws,helm,aliyun --values "$QUICKSTART"
+  [ "$STATUS" -ne 0 ]
+  grep -q '^kubectl get compositeresourcedefinitions .*drycc-addons-provider-aws' "$CALL_LOG"
+  grep -q '^kubectl wait .*drycc-addons-provider-aws' "$CALL_LOG"
+  if grep -Eq '^helm .*drycc-addons-provider-(helm|aliyun)' "$CALL_LOG"; then
+    printf 'an unhealthy XRD allowed a later catalog installation\n' >&2
+    return 1
+  fi
+}
+
 test_installer_never_deletes_resources_or_creates_xrs() {
   new_case
   run_installer --providers helm --values "$QUICKSTART"
@@ -477,7 +527,7 @@ test_installer_never_deletes_resources_or_creates_xrs() {
     cat "$CALL_LOG" >&2
     return 1
   fi
-  awk '$1 == "kubectl" && $2 != "wait" { exit 1 }' "$CALL_LOG"
+  awk '$1 == "kubectl" && $2 != "wait" && $2 != "get" { exit 1 }' "$CALL_LOG"
   awk '$1 == "helm" && ($2 != "upgrade" || $3 != "--install") { exit 1 }' "$CALL_LOG"
 }
 
@@ -544,6 +594,10 @@ check 'API CRD health failure blocks catalog installation' \
   test_api_crd_health_failure_blocks_catalog
 check 'catalog Helm failure stops later catalogs' \
   test_catalog_helm_failure_stops_later_catalogs
+check 'empty catalog XRD selection stops later catalogs' \
+  test_empty_catalog_xrd_selection_stops_later_catalogs
+check 'unestablished catalog XRD stops later catalogs' \
+  test_unestablished_catalog_xrd_stops_later_catalogs
 check 'installer never deletes resources or creates Addon XRs' \
   test_installer_never_deletes_resources_or_creates_xrs
 check 'values pin Helm Provider, shared function, and exact activation' \
