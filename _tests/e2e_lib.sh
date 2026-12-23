@@ -397,6 +397,10 @@ OBSERVABILITY_CHARTS="fluentbit grafana victoriametrics"
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-docker.io/library/busybox:1.37}
 FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
 IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.cc/drycc/imagebuilder:canary}
+# Optional local Controller image used by acceptance against a sibling source
+# checkout. generate_install_values translates it into a separate values file.
+CONTROLLER_IMAGE=${CONTROLLER_IMAGE:-}
+CONTROLLER_VALUE_ARGS=()
 
 # The ReadWriteMany StorageClass the Controller's csi volume type requests
 # (controller.appStorageClass in the values files). The upstream csi-s3 chart
@@ -534,6 +538,34 @@ if replaced != 1:
 open(dst, "w").writelines(out)
 PY
   chmod 600 "$E2E_TMP/values.yaml"
+  CONTROLLER_VALUE_ARGS=()
+  if [ -n "$CONTROLLER_IMAGE" ]; then
+    python3 - "$CONTROLLER_IMAGE" "$E2E_TMP/controller-image-values.yaml" << 'PY' \
+      || fail "CONTROLLER_IMAGE must be <registry>/<org>/controller:<tag>"
+import sys
+
+image, dst = sys.argv[1:]
+slash = image.rfind("/")
+colon = image.rfind(":")
+if colon <= slash:
+    sys.exit("Controller image must include an explicit tag")
+repository = image[:colon]
+parts = repository.split("/")
+if len(parts) < 3 or parts[-1] != "controller":
+    sys.exit("Controller image must end in /controller:<tag>")
+registry = parts[0]
+org = "/".join(parts[1:-1])
+tag = image[colon + 1:]
+if not registry or not org or not tag:
+    sys.exit("Controller image registry, org, and tag must not be empty")
+with open(dst, "w", encoding="utf-8") as stream:
+    stream.write("controller:\n")
+    stream.write(f"  imageRegistry: {registry}\n")
+    stream.write(f"  imageOrg: {org}\n")
+    stream.write(f"  imageTag: {tag}\n")
+PY
+    CONTROLLER_VALUE_ARGS=(--values "$E2E_TMP/controller-image-values.yaml")
+  fi
   log "generated install values for profile $PROFILE"
 }
 
@@ -542,7 +574,8 @@ PY
 # skips the load (the node then needs registry.drycc.cc/docker.io egress).
 preload_umbrella_images() {
   helm template drycc "$E2E_TMP/umbrella" -n "$PLATFORM_NAMESPACE" \
-    --values "$E2E_TMP/values.yaml" > "$E2E_TMP/umbrella-rendered.yaml" \
+    --values "$E2E_TMP/values.yaml" "${CONTROLLER_VALUE_ARGS[@]}" \
+    > "$E2E_TMP/umbrella-rendered.yaml" \
     || fail "helm template failed for the generated umbrella chart"
   local images
   # On-demand workload images are not rendered container image fields: the
@@ -576,7 +609,7 @@ install_umbrella() {
   local start=$SECONDS
   helm upgrade --install drycc "$E2E_TMP/umbrella" \
     -n "$PLATFORM_NAMESPACE" --create-namespace \
-    --values "$E2E_TMP/values.yaml" \
+    --values "$E2E_TMP/values.yaml" "${CONTROLLER_VALUE_ARGS[@]}" \
     --wait --timeout 30m \
     || fail "helm upgrade --install of the umbrella chart failed"
   log "umbrella install took $((SECONDS - start))s"
@@ -601,7 +634,7 @@ upgrade_umbrella() {
   local start=$SECONDS
   helm upgrade drycc "$E2E_TMP/umbrella" \
     -n "$PLATFORM_NAMESPACE" \
-    --values "$E2E_TMP/values.yaml" \
+    --values "$E2E_TMP/values.yaml" "${CONTROLLER_VALUE_ARGS[@]}" \
     "${wait_args[@]}" --timeout 30m \
     || fail "helm upgrade of the umbrella chart failed"
   log "umbrella upgrade took $((SECONDS - start))s"
@@ -2546,6 +2579,16 @@ sys.stdout.write("\n")
       kubectl -n "$PLATFORM_NAMESPACE" logs -l "app=drycc-quickwit-$quickwit_role" \
         --tail=100 --prefix=true > "$dir/quickwit-$quickwit_role.log" 2>&1
     done
+    kubectl get providers,functions,addonclasses,compositions,xrds -o wide \
+      > "$dir/addons-resources.txt" 2>&1
+    kubectl get releases.helm.m.crossplane.io -A -o yaml \
+      > "$dir/addons-releases.yaml" 2>&1
+    kubectl get generic.addons.drycc.cc -A -o yaml \
+      > "$dir/addons-generic.yaml" 2>&1
+    kubectl -n crossplane-system logs deployment/crossplane --tail=100 \
+      > "$dir/addons-crossplane.log" 2>&1
+    kubectl -n addons-e2e logs deployment/chart-registry --tail=100 \
+      > "$dir/addons-chart-registry.log" 2>&1
     if command -v helm > /dev/null 2>&1; then
       helm list -A > "$dir/helm-releases.txt" 2>&1
       helm status drycc -n "$PLATFORM_NAMESPACE" > "$dir/helm-status.txt" 2>&1
@@ -2566,6 +2609,9 @@ cleanup() {
   set +e
   stop_port_forward
   remove_platform_hostnames
+  if declare -F addons_e2e_cleanup > /dev/null; then
+    addons_e2e_cleanup
+  fi
   if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null

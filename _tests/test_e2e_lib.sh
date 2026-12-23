@@ -2128,6 +2128,29 @@ install_umbrella_preloads_then_installs() {
   [ -f "$tmp/helm-list.txt" ]
 }
 
+install_umbrella_honors_controller_image_override() {
+  local dir="$TEST_TMP/umbrella-controller-image-sandbox"
+  local tmp="$TEST_TMP/umbrella-controller-image-tmp"
+  make_platform_sandbox "$dir"
+  mkdir -p "$tmp/umbrella"
+  (
+    export PATH="$dir"
+    export E2E_TMP="$tmp"
+    export PROFILE=core
+    export E2E_PASSPORT_ADMIN_PASSWORD='e2e-runtime-Passw0rd'
+    export CONTROLLER_IMAGE=registry.example.test/custom/controller:git-de56560b
+    CLUSTER=drycc-platform-e2e-test
+    install_umbrella
+  ) > /dev/null 2>&1 || return 1
+  local override="$tmp/controller-image-values.yaml"
+  [ -f "$override" ] || return 1
+  grep -qx '  imageRegistry: registry.example.test' "$override" || return 1
+  grep -qx '  imageOrg: custom' "$override" || return 1
+  grep -qx '  imageTag: git-de56560b' "$override" || return 1
+  grep -q "^helm template drycc $tmp/umbrella -n drycc --values $tmp/values.yaml --values $override$" "$dir/helm.log" || return 1
+  grep -q "^helm upgrade --install drycc $tmp/umbrella -n drycc --create-namespace --values $tmp/values.yaml --values $override --wait --timeout 30m$" "$dir/helm.log" || return 1
+}
+
 install_umbrella_skips_preload_when_disabled() {
   local dir="$TEST_TMP/umbrella-nopreload-sandbox"
   local tmp="$TEST_TMP/umbrella-nopreload-tmp"
@@ -2184,6 +2207,8 @@ EOF
 
 check "install_umbrella preloads the rendered images then installs" \
   install_umbrella_preloads_then_installs
+check "install_umbrella forwards an optional local Controller image" \
+  install_umbrella_honors_controller_image_override
 check "install_umbrella skips the preload with E2E_PRELOAD=0" \
   install_umbrella_skips_preload_when_disabled
 check "install_cert_manager preloads and installs the full core chart" \
@@ -2419,7 +2444,7 @@ orchestrator_list_extended() {
   local out
   out=$(E2E_TMP="$TEST_TMP/list-extended" PROFILE=extended \
     bash "$SCRIPT_DIR/platform-e2e.sh" --list 2> /dev/null) || return 1
-  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx full-umbrella fluentbit-logs upgrade tls failure)" ]
+  [ "$out" = "$(printf '%s\n' install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx full-umbrella fluentbit-logs upgrade tls failure addons)" ]
 }
 
 orchestrator_list_splits_e2e_only_on_commas() {
@@ -2454,6 +2479,7 @@ scenario_install_mounts_rwx_only_after_platform_ready() {
   mkdir -p "$dir"
   sed '$d' "$SCRIPT_DIR/platform-e2e.sh" > "$dir/platform-e2e.sh"
   ln -sf "$LIB" "$dir/e2e_lib.sh"
+  ln -sf "$SCRIPT_DIR/addons-e2e.sh" "$dir/addons-e2e.sh"
   (
     export E2E_TMP="$dir/e2e" PROFILE=core E2E_REUSE=0 E2E_KEEP=0 E2E_ONLY=install
     export CLUSTER=drycc-platform-e2e-test KUBECONFIG="$dir/kubeconfig"
@@ -2979,6 +3005,7 @@ make_cli_scenario_sandbox() {
   mkdir -p "$root/_tests" "$root/e2e/bin"
   sed '$d' "$SCRIPT_DIR/platform-e2e.sh" > "$root/_tests/platform-e2e.sh"
   cp "$LIB" "$root/_tests/e2e_lib.sh"
+  cp "$SCRIPT_DIR/addons-e2e.sh" "$root/_tests/addons-e2e.sh"
 }
 
 scenario_seed_cli_acquires_seeds_and_selects_workspace() {
@@ -5076,6 +5103,387 @@ check "imagebuild_job_failed requires a terminal Failed condition" \
 check "scenario_failure covers API validation, build failure, no Release, and cleanup" \
   scenario_failure_rejects_bad_names_and_cleans_up_failed_build_app
 
+# ------------------------------------------------------------- addons acceptance
+
+scenario_addons_runs_isolated_install_and_cli_client() {
+  local root="$TEST_TMP/scenario-addons"
+  mkdir -p "$root/_tests" "$root/e2e"
+  sed '$d' "$SCRIPT_DIR/platform-e2e.sh" > "$root/_tests/platform-e2e.sh"
+  cp "$LIB" "$root/_tests/e2e_lib.sh"
+  if [ -f "$SCRIPT_DIR/addons-e2e.sh" ]; then
+    cp "$SCRIPT_DIR/addons-e2e.sh" "$root/_tests/addons-e2e.sh"
+  fi
+  (
+    export E2E_TMP="$root/e2e" PROFILE=extended E2E_REUSE=0 E2E_KEEP=0
+    export E2E_ONLY=addons CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
+    export CALL_LOG="$root/calls" DRYCC_ENDPOINT=https://drycc.example.test:18443
+    export DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    # shellcheck source=/dev/null
+    source "$root/_tests/platform-e2e.sh"
+    log() { :; }
+    cli_env() { printf 'cli_env\n' >> "$CALL_LOG"; }
+    addons_e2e_start_registry() { printf 'start_registry\n' >> "$CALL_LOG"; }
+    addons_e2e_build_and_push_charts() { printf 'build_push %s\n' "$*" >> "$CALL_LOG"; }
+    addons_e2e_install_chart_stack() { printf 'install %s\n' "$*" >> "$CALL_LOG"; }
+    platform_cli_endpoint() { printf 'platform_cli_endpoint\n' >> "$CALL_LOG"; }
+    python3() { printf 'python3 %s\n' "$*" >> "$CALL_LOG"; }
+    stop_port_forward() { printf 'stop_port_forward\n' >> "$CALL_LOG"; }
+    scenario_addons
+  ) || return 1
+  cat > "$root/expected" << EOF
+cli_env
+start_registry
+build_push oci://127.0.0.1:15000/drycc-addons/charts-testing
+install oci://127.0.0.1:15000/drycc-addons/charts-testing oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing
+platform_cli_endpoint
+python3 $root/_tests/addons_e2e_client.py --app e2eaddons --addon generic-e2e --workdir $root/e2e/addons-client
+stop_port_forward
+EOF
+  diff -u "$root/expected" "$root/calls"
+}
+
+addons_e2e_client_toml_supports_complete_parameter_replacement() {
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR/addons_e2e_client.py" << 'PY'
+import importlib.util
+from pathlib import Path
+import re
+import sys
+import tempfile
+import tomllib
+
+spec = importlib.util.spec_from_file_location("addons_e2e_client", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+journey = module.AddonJourney(
+    "e2eaddons", "generic-e2e", Path(tempfile.mkdtemp()),
+)
+assert journey.initial_public["env"] == {"e2eaddon": "present"}
+assert journey.updated_public["replicas"] == 1
+assert "env" not in journey.updated_public
+assert journey.updated_xr["replicas"] == 1
+assert "env" not in journey.updated_xr
+initial = tomllib.loads(module.render_addon_toml(
+    "generic-e2e", "docker.io/library/busybox", "1.37",
+    replicas=2, env={"e2eaddon": "present"}, persistence_enabled=False))
+parameters = initial["parameters"]
+assert parameters["replicas"] == 2
+assert parameters["env"] == {"e2eaddon": "present"}
+
+def snake_to_camel(value):
+    parts = value.split("_")
+    return parts[0] + "".join(part.title() for part in parts[1:])
+
+def camel_to_snake(value):
+    value = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", value)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", value).lower()
+
+for key in parameters["env"]:
+    assert camel_to_snake(snake_to_camel(key)) == key, key
+assert parameters["command"] == ["sh", "-c", "sleep 3600"]
+assert parameters["ports"][0]["container_port"] == 8080
+assert parameters["service"]["ports"][0]["port"] == 8080
+updated = tomllib.loads(module.render_addon_toml(
+    "generic-e2e", "docker.io/library/busybox", "1.37",
+    replicas=1, env=None, persistence_enabled=False))
+parameters = updated["parameters"]
+assert parameters["replicas"] == 1
+assert "env" not in parameters
+assert parameters["command"] == ["sh", "-c", "sleep 3600"]
+assert parameters["image"] == {
+    "repository": "docker.io/library/busybox", "tag": "1.37",
+}
+assert parameters["persistence"] == {"enabled": False}
+assert parameters["service"]["ports"][0]["target_port"] == 8080
+PY
+}
+
+addons_e2e_make_target_uses_platform_harness() {
+  local out
+  out=$(make -s -n -C "$SCRIPT_DIR/.." test-addons-e2e 2> /dev/null) || return 1
+  [ "$out" = 'PROFILE=extended E2E_ONLY=install,seed-cli,addons _tests/platform-e2e.sh' ]
+}
+
+addons_e2e_packages_only_local_helm_charts_with_exact_versions() {
+  local dir="$TEST_TMP/addons-packages"
+  mkdir -p "$dir/bin" "$dir/e2e" \
+    "$dir/api/_dist" "$dir/runtime/_dist" "$dir/provider-helm/_dist"
+  cat > "$dir/versions.env" << 'EOF'
+RUNTIME_VERSION=1.2.3-testing.7
+API_VERSION=2.3.4-testing.8
+PROVIDER_HELM_VERSION=3.4.5-testing.9
+PROVIDER_AWS_VERSION=4.5.6-testing.10
+PROVIDER_ALIYUN_VERSION=5.6.7-testing.11
+EOF
+  cat > "$dir/make" << 'EOF'
+#!/usr/bin/env bash
+printf 'make' >> "$CALL_LOG"
+printf ' %s' "$@" >> "$CALL_LOG"
+printf '\n' >> "$CALL_LOG"
+[ "$1" = -C ] && [ "$3" = build ] || exit 64
+case "$4" in CHART_VERSION=*) version=${4#CHART_VERSION=} ;; *) exit 65 ;; esac
+name=${2##*/}
+printf 'chart\n' > "$2/_dist/$name-$version.tgz"
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+printf 'helm' >> "$CALL_LOG"
+printf ' %s' "$@" >> "$CALL_LOG"
+printf '\n' >> "$CALL_LOG"
+[ "$1" = push ]
+EOF
+  chmod +x "$dir/make" "$dir/helm"
+  (
+    export PATH="$dir:$PATH" CALL_LOG="$dir/calls"
+    export E2E_TMP="$dir/e2e" ADDONS_E2E_VERSIONS_FILE="$dir/versions.env"
+    export ADDON_API_ROOT="$dir/api" ADDON_RUNTIME_ROOT="$dir/runtime"
+    export ADDON_PROVIDER_HELM_ROOT="$dir/provider-helm"
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/addons-e2e.sh"
+    addons_e2e_build_runtime_chart() {
+      printf 'offline-runtime %s\n' "$1" >> "$CALL_LOG"
+      ADDONS_E2E_RUNTIME_PACKAGE="$ADDON_RUNTIME_ROOT/_dist/runtime-$1.tgz"
+      printf 'chart\n' > "$ADDONS_E2E_RUNTIME_PACKAGE"
+    }
+    addons_e2e_build_and_push_charts \
+      oci://127.0.0.1:15000/drycc-addons/charts-testing
+  ) || return 1
+  cat > "$dir/expected" << EOF
+offline-runtime 1.2.3-testing.7
+make -C $dir/api build CHART_VERSION=2.3.4-testing.8
+make -C $dir/provider-helm build CHART_VERSION=3.4.5-testing.9
+helm push $dir/runtime/_dist/runtime-1.2.3-testing.7.tgz oci://127.0.0.1:15000/drycc-addons/charts-testing --plain-http
+helm push $dir/api/_dist/api-2.3.4-testing.8.tgz oci://127.0.0.1:15000/drycc-addons/charts-testing --plain-http
+helm push $dir/provider-helm/_dist/provider-helm-3.4.5-testing.9.tgz oci://127.0.0.1:15000/drycc-addons/charts-testing --plain-http
+EOF
+  diff -u "$dir/expected" "$dir/calls" || return 1
+  if grep -Eq 'provider-(aws|aliyun)' "$dir/calls"; then
+    return 1
+  fi
+}
+
+addons_e2e_runtime_build_uses_local_verified_repository() {
+  local dir="$TEST_TMP/addons-runtime-offline"
+  mkdir -p "$dir/bin" "$dir/e2e" "$dir/inspect" \
+    "$dir/runtime-source/_scripts" "$dir/runtime-source/charts/runtime" \
+    "$dir/dependencies/crds"
+  touch "$dir/runtime-source/Makefile"
+  cat > "$dir/runtime-source/charts/runtime/Chart.yaml" << 'EOF'
+dependencies:
+  - name: crossplane
+    repository: https://charts.crossplane.io/stable
+    version: 2.5.0
+EOF
+  cat > "$dir/runtime-source/charts/runtime/Chart.lock" << 'EOF'
+dependencies:
+- name: crossplane
+  repository: https://charts.crossplane.io/stable
+  version: 2.5.0
+digest: sha256:original
+EOF
+  cat > "$dir/runtime-source/_scripts/dependencies.sh" << 'EOF'
+helm repo add crossplane https://charts.crossplane.io/stable --force-update
+curl -fsSL "https://raw.githubusercontent.com/crossplane/crossplane/v2.5.0/cluster/crds/$filename"
+echo bba8762b21d33c766fb32f23a18c4af34fabeeb59e90a8e7f2a3f3c55ca1e882 | sha256sum -c -
+echo 021cb3c5461a1041201fd7fa6b8738cccf44efc8ccdcd3fb528099d79dab91ef | sha256sum -c -
+echo 8f9181081bbcea2d653c0eac958d12c51de5ae6764a6f4fa69df06261e4d547c | sha256sum -c -
+echo 2ca2daa0ef14002d7523c33e1ccfc9eb5f284e9a799f707949551eb4aef9ce4c | sha256sum -c -
+EOF
+  printf 'cached chart\n' > "$dir/dependencies/crossplane-2.5.0.tgz"
+  local crd
+  for crd in providers deploymentruntimeconfigs functions; do
+    printf 'cached %s CRD\n' "$crd" \
+      > "$dir/dependencies/crds/pkg.crossplane.io_$crd.yaml"
+  done
+  tar -cf "$dir/dependencies.tar" -C "$dir/dependencies" .
+  cat > "$dir/podman" << 'EOF'
+#!/usr/bin/env bash
+printf 'podman %s\n' "$*" >> "$CALL_LOG"
+case "$1" in
+  image) exit 1 ;;
+  run) cat "$RUNTIME_DEPS_ARCHIVE" ;;
+  *) exit 64 ;;
+esac
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+printf 'helm %s\n' "$*" >> "$CALL_LOG"
+EOF
+  cat > "$dir/make" << 'EOF'
+#!/usr/bin/env bash
+printf 'make' >> "$CALL_LOG"
+printf ' %s' "$@" >> "$CALL_LOG"
+printf '\n' >> "$CALL_LOG"
+if [ "$3" = build ]; then
+  cp "$2/_scripts/dependencies.sh" "$INSPECT_DIR/dependencies.sh"
+  cp "$2/charts/runtime/Chart.yaml" "$INSPECT_DIR/Chart.yaml"
+  cp "$2/charts/runtime/Chart.lock" "$INSPECT_DIR/Chart.lock"
+  mkdir -p "$2/_dist"
+  printf 'packaged chart\n' > "$2/_dist/runtime-${4#CHART_VERSION=}.tgz"
+elif [ "$3" != podman-build-test ]; then
+  exit 64
+fi
+EOF
+  chmod +x "$dir/podman" "$dir/helm" "$dir/make"
+  (
+    export PATH="$dir:$PATH" CALL_LOG="$dir/calls"
+    export RUNTIME_DEPS_ARCHIVE="$dir/dependencies.tar" INSPECT_DIR="$dir/inspect"
+    export E2E_TMP="$dir/e2e" ADDON_RUNTIME_ROOT="$dir/runtime-source"
+    export ADDONS_E2E_RUNTIME_TEST_IMAGE=registry.drycc.cc/drycc/runtime-test:latest
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/addons-e2e.sh"
+    addons_e2e_start_crossplane_repository() {
+      printf 'start-repository %s\n' "$1" >> "$CALL_LOG"
+      ADDONS_E2E_CROSSPLANE_REPOSITORY_URL=http://127.0.0.1:18765
+    }
+    addons_e2e_stop_crossplane_repository() {
+      printf 'stop-repository\n' >> "$CALL_LOG"
+    }
+    addons_e2e_build_runtime_chart 1.2.3-testing.7
+    [ -f "$ADDONS_E2E_RUNTIME_PACKAGE" ]
+  ) || return 1
+  grep -qx 'make -C .* podman-build-test TEST_IMAGE=registry.drycc.cc/drycc/runtime-test:latest DEV_REGISTRY=registry.drycc.cc CODENAME=latest' "$dir/calls" || return 1
+  grep -qx 'helm repo index .* --url http://127.0.0.1:18765' "$dir/calls" || return 1
+  grep -qx 'helm repo add crossplane http://127.0.0.1:18765 --force-update' "$dir/calls" || return 1
+  grep -qx 'helm dependency update .*/runtime-offline/charts/runtime' "$dir/calls" || return 1
+  grep -qx 'make -C .*/runtime-offline build CHART_VERSION=1.2.3-testing.7' "$dir/calls" || return 1
+  grep -qx 'stop-repository' "$dir/calls" || return 1
+  grep -q 'https://charts.crossplane.io/stable' \
+    "$dir/runtime-source/_scripts/dependencies.sh" || return 1
+  if grep -R -q 'https://\(charts.crossplane.io\|raw.githubusercontent.com\)' "$dir/inspect"; then
+    return 1
+  fi
+  grep -q 'http://127.0.0.1:18765/crds' "$dir/inspect/dependencies.sh" || return 1
+  [ "$(grep -c 'sha256sum -c -' "$dir/inspect/dependencies.sh")" = 4 ] || return 1
+  [ -f "$dir/e2e/crossplane-repository/crossplane-2.5.0.tgz" ] || return 1
+  [ -f "$dir/e2e/crossplane-repository/crds/pkg.crossplane.io_providers.yaml" ]
+}
+
+addons_e2e_install_uses_isolated_plain_http_and_helm_only() {
+  local dir="$TEST_TMP/addons-install"
+  mkdir -p "$dir/bin" "$dir/workflow/addons/values"
+  touch "$dir/workflow/install-addons.sh" "$dir/workflow/addons/values/quickstart.yaml"
+  cat > "$dir/versions.env" << 'EOF'
+RUNTIME_VERSION=1.2.3
+API_VERSION=2.3.4
+PROVIDER_HELM_VERSION=3.4.5
+EOF
+  cat > "$dir/bash" << 'EOF'
+#!/bin/sh
+{
+  printf 'ADDONS_CHARTS_URL=%s\n' "$ADDONS_CHARTS_URL"
+  printf 'ADDONS_PLAIN_HTTP=%s\n' "$ADDONS_PLAIN_HTTP"
+  printf 'ADDONS_PROVIDER_HELM_REPOSITORY=%s\n' "$ADDONS_PROVIDER_HELM_REPOSITORY"
+  printf 'ADDONS_VERSIONS_FILE=%s\n' "$ADDONS_VERSIONS_FILE"
+  printf 'arguments=%s\n' "$*"
+} > "$CALL_LOG"
+EOF
+  chmod +x "$dir/bash"
+  (
+    export PATH="$dir:$PATH" CALL_LOG="$dir/calls"
+    export E2E_REPO_ROOT="$dir/workflow" ADDONS_E2E_VERSIONS_FILE="$dir/versions.env"
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/addons-e2e.sh"
+    addons_e2e_install_chart_stack \
+      oci://127.0.0.1:15000/drycc-addons/charts-testing \
+      oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing
+  ) || return 1
+  cat > "$dir/expected" << EOF
+ADDONS_CHARTS_URL=oci://127.0.0.1:15000/drycc-addons/charts-testing
+ADDONS_PLAIN_HTTP=1
+ADDONS_PROVIDER_HELM_REPOSITORY=oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing
+ADDONS_VERSIONS_FILE=$dir/versions.env
+arguments=$dir/workflow/install-addons.sh --providers helm --values $dir/workflow/addons/values/quickstart.yaml
+EOF
+  diff -u "$dir/expected" "$dir/calls"
+}
+
+addons_e2e_registry_is_provisioned_and_cleaned_by_platform_cleanup() {
+  local dir="$TEST_TMP/addons-registry"
+  mkdir -p "$dir/bin" "$dir/e2e"
+  cat > "$dir/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$CALL_LOG"
+if [ "$1" = apply ]; then
+  cat > "$MANIFEST_LOG"
+fi
+EOF
+  chmod +x "$dir/kubectl"
+  (
+    export PATH="$dir:$PATH" CALL_LOG="$dir/calls" MANIFEST_LOG="$dir/manifest.yaml"
+    export E2E_TMP="$dir/e2e" E2E_REUSE=1 E2E_KEEP=0
+    export CLUSTER=drycc-platform-e2e-dev KUBECONFIG="$dir/kubeconfig"
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/addons-e2e.sh"
+    log() { :; }
+    kind_load_image() { printf 'kind_load_image %s\n' "$*" >> "$CALL_LOG"; }
+    start_tcp_port_forward() { printf 'start_tcp_port_forward %s\n' "$*" >> "$CALL_LOG"; }
+    stop_port_forward() { printf 'stop_port_forward\n' >> "$CALL_LOG"; }
+    remove_platform_hostnames() { :; }
+    wait_for() { shift; "$@"; }
+    addons_e2e_registry_http_ready() { return 0; }
+    addons_e2e_start_registry
+    cleanup
+  ) || return 1
+  grep -qx 'kind_load_image docker.io/library/registry:2' "$dir/calls" || return 1
+  grep -qx 'kubectl apply -f -' "$dir/calls" || return 1
+  grep -qx 'kubectl -n addons-e2e wait --for=condition=Available deployment/chart-registry --timeout=5m' "$dir/calls" || return 1
+  grep -qx 'start_tcp_port_forward addons-e2e service/chart-registry 15000 5000' "$dir/calls" || return 1
+  grep -qx 'kubectl delete namespace addons-e2e --ignore-not-found --wait=true --timeout=120s' "$dir/calls" || return 1
+  grep -q '^  name: chart-registry$' "$dir/manifest.yaml" || return 1
+  grep -q '^  name: addons-e2e$' "$dir/manifest.yaml" || return 1
+  grep -q 'image: docker.io/library/registry:2' "$dir/manifest.yaml" || return 1
+  [ ! -e "$dir/e2e" ]
+}
+
+dump_diagnostics_collects_addon_evidence() {
+  local dir="$TEST_TMP/dump-addons-diagnostics"
+  mkdir -p "$dir/e2e"
+  : > "$dir/kubeconfig"
+  cat > "$dir/kubectl" << 'EOF'
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "$*" >> "$KUBECTL_LOG"
+printf 'addon diagnostic: %s\n' "$*"
+EOF
+  cat > "$dir/helm" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$dir/kubectl" "$dir/helm"
+  (
+    export PATH="$dir:$PATH" E2E_TMP="$dir/e2e" KUBECTL_LOG="$dir/kubectl.log"
+    export CLUSTER=drycc-platform-e2e-test KUBECONFIG="$dir/kubeconfig"
+    dump_diagnostics > "$dir/ci.out" 2>&1
+  ) || return 1
+  local artifacts="$dir/e2e/diagnostics"
+  grep -q 'get providers,functions,addonclasses,compositions,xrds' "$dir/kubectl.log" || return 1
+  grep -q 'get releases.helm.m.crossplane.io -A -o yaml' "$dir/kubectl.log" || return 1
+  grep -q 'get generic.addons.drycc.cc -A -o yaml' "$dir/kubectl.log" || return 1
+  grep -q -- '-n crossplane-system logs deployment/crossplane --tail=100' "$dir/kubectl.log" || return 1
+  grep -q -- '-n addons-e2e logs deployment/chart-registry --tail=100' "$dir/kubectl.log" || return 1
+  grep -q 'addon diagnostic' "$artifacts/addons-resources.txt" || return 1
+  grep -q 'addon diagnostic' "$artifacts/addons-releases.yaml" || return 1
+  grep -q 'addon diagnostic' "$artifacts/addons-generic.yaml" || return 1
+  grep -q 'addon diagnostic' "$artifacts/addons-crossplane.log" || return 1
+  grep -q 'addon diagnostic' "$artifacts/addons-chart-registry.log"
+}
+
+check "scenario_addons runs isolated installation before the CLI journey" \
+  scenario_addons_runs_isolated_install_and_cli_client
+check "addons client update TOML removes fields but retains a valid workload" \
+  addons_e2e_client_toml_supports_complete_parameter_replacement
+check "make test-addons-e2e selects only install, CLI seed, and addons" \
+  addons_e2e_make_target_uses_platform_harness
+check "addons acceptance packages exact local runtime/API/Helm charts only" \
+  addons_e2e_packages_only_local_helm_charts_with_exact_versions
+check "addons runtime packaging uses a verified temporary local repository" \
+  addons_e2e_runtime_build_uses_local_verified_repository
+check "addons acceptance installs Helm only from isolated plain-HTTP OCI" \
+  addons_e2e_install_uses_isolated_plain_http_and_helm_only
+check "addons registry uses the shared port-forward and cleanup lifecycle" \
+  addons_e2e_registry_is_provisioned_and_cleaned_by_platform_cleanup
+check "failure diagnostics collect bounded Addon and registry evidence" \
+  dump_diagnostics_collects_addon_evidence
+
 # --------------------------------------------------- infrastructure chart sources
 
 # The infrastructure charts (Cilium, MetalLB, cert-manager) come from their
@@ -5122,18 +5530,35 @@ import yaml
 with open(sys.argv[1]) as handle:
     pipeline = yaml.safe_load(handle)
 steps = {step["name"]: step for step in pipeline["steps"]}
+sources = steps["addon-sources"]
+assert sources["image"] == "alpine/git"
+assert sources["commands"] == [
+    "git clone --no-checkout https://github.com/drycc-addons/api ../api",
+    "git -C ../api checkout de5415c7ee18d88e65df3d2f123e24821a8e0ea4",
+    "git clone --no-checkout https://github.com/drycc-addons/runtime ../runtime",
+    "git -C ../runtime checkout 535fa10d690b3ba8b9eb2945cbe33c3ac40cf22a",
+    "git clone --no-checkout https://github.com/drycc-addons/provider-helm ../provider-helm",
+    "git -C ../provider-helm checkout 7b4d43337dc4a78219f6dd9744f402b3de18d60f",
+]
+assert sources["when"]["event"] == ["push", "tag", "cron"]
 core = steps["e2e-smoke"]
 assert core["commands"] == ["PROFILE=core _tests/platform-e2e.sh"]
+assert core["depends_on"] == ["addon-sources"]
 assert core["when"]["event"] == ["push", "tag", "cron"]
+addons = steps["e2e-addons"]
+assert addons["commands"] == ["make test-addons-e2e"]
+assert addons["depends_on"] == ["e2e-smoke"]
+assert addons["when"]["event"] == ["push", "tag", "cron"]
 extended = steps["e2e-extended"]
 assert extended["commands"] == ["PROFILE=extended _tests/platform-e2e.sh"]
+assert extended["depends_on"] == ["e2e-addons"]
 assert extended["when"]["event"] == ["tag", "cron"]
 assert "push" not in extended["when"]["event"]
 assert pipeline["labels"] == {"type": "e2e"}
 PY
 }
 
-check "CI keeps core unchanged and runs extended only on tag and cron" \
+check "CI serializes smoke, Addon acceptance, and extended kind platforms" \
   ci_pipeline_keeps_core_and_schedules_extended_for_tag_and_cron
 
 # ------------------------------------------------------------------- summary

@@ -253,10 +253,10 @@ An unexecuted live acceptance is reported as blocked rather than passed.
 
 | Subsystem | Responsibility and authoritative design | Implementation status | Notes |
 | --- | --- | --- | --- |
-| Addon API | `api/docs/provider-contract.md` | `not implemented` | CRD, schemas, and conformance are pending. |
-| Shared runtime | `runtime/docs/installation.md` | `not implemented` | Crossplane, functions, and upstream provider installation are pending. |
-| Helm provider | `provider-helm/docs/architecture.md` | `not implemented` | Unified reference chart and native/operator examples are pending. |
-| Controller integration | `controller/docs/specs/2026-07-21-addon-connection-design.md` and this document | `not implemented` | Existing API behavior requires plural and write-semantics hardening. |
-| Workflow integration | This document and `workflow/docs/plans/2026-12-23-addon-platform.md` | `not implemented` | Ordered installation and acceptance are pending. |
+| Addon API | `api/docs/provider-contract.md` | `implemented` | CRD, schemas, conformance, admission, and lifecycle are verified. |
+| Shared runtime | `runtime/docs/installation.md` | `implemented` | Crossplane, shared function, upstream provider health, restricted activation, and reinstallation are verified. |
+| Helm provider | `provider-helm/docs/architecture.md` | `implemented` | Unified chart conformance plus native Generic and operator Valkey lifecycles are verified. |
+| Controller integration | `controller/docs/specs/2026-07-21-addon-connection-design.md` and this document | `implemented` | Explicit plural, replacement semantics, deletion handling, and SDK/CLI compatibility are verified. |
+| Workflow integration | This document and `workflow/docs/plans/2026-12-23-addon-platform.md` | `implemented` | Ordered runtime/API/provider installation and the workflow-cli Generic journey are verified on kind. |
 | AWS provider | Provider-specific service design required | `not implemented` | Initial services are not selected. |
 | Alibaba Cloud provider | Provider-specific service design required | `not implemented` | Initial services and verified namespaced provider version are not selected. |

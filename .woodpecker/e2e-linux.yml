@@ -1,16 +1,43 @@
 # Workflow platform E2E: kind cluster, assembled umbrella chart, real CLI journey.
 # Requires a nested-kind-capable e2e agent sized for the full platform; see
 # _tests/README.md. Do not share the agent with another E2E or build job.
-# e2e-extended runs after e2e-smoke (depends_on): two complete kind platforms
-# at once exceed a single 16 GiB agent.
+# The smoke, Addon acceptance, and extended steps are serialized with
+# depends_on: two complete kind platforms at once exceed a single 16 GiB agent.
 labels:
   type: e2e
 
 steps:
+- name: addon-sources
+  image: alpine/git
+  commands:
+  - git clone --no-checkout https://github.com/drycc-addons/api ../api
+  - git -C ../api checkout de5415c7ee18d88e65df3d2f123e24821a8e0ea4
+  - git clone --no-checkout https://github.com/drycc-addons/runtime ../runtime
+  - git -C ../runtime checkout 535fa10d690b3ba8b9eb2945cbe33c3ac40cf22a
+  - git clone --no-checkout https://github.com/drycc-addons/provider-helm ../provider-helm
+  - git -C ../provider-helm checkout 7b4d43337dc4a78219f6dd9744f402b3de18d60f
+  when:
+    event:
+    - push
+    - tag
+    - cron
 - name: e2e-smoke
   image: bash
   commands:
   - PROFILE=core _tests/platform-e2e.sh
+  depends_on:
+  - addon-sources
+  when:
+    event:
+    - push
+    - tag
+    - cron
+- name: e2e-addons
+  image: bash
+  commands:
+  - make test-addons-e2e
+  depends_on:
+  - e2e-smoke
   when:
     event:
     - push
@@ -21,7 +48,7 @@ steps:
   commands:
   - PROFILE=extended _tests/platform-e2e.sh
   depends_on:
-  - e2e-smoke
+  - e2e-addons
   when:
     event:
     - tag

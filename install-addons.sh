@@ -27,6 +27,9 @@ Environment:
   ADDONS_HELM_TIMEOUT   Timeout for each Helm release (default: 15m)
   ADDONS_HEALTH_TIMEOUT Timeout for each health wait (default: 10m)
   ADDONS_PLAIN_HTTP     Set to 1 for an isolated plain-HTTP OCI registry
+  ADDONS_PROVIDER_HELM_REPOSITORY
+                        OCI root written to provider-helm Compositions
+                        (default: ADDONS_CHARTS_URL)
 EOF
 }
 
@@ -66,6 +69,11 @@ done
 [[ "$CHARTS_URL" == oci://* && "$CHARTS_URL" != oci:// ]] \
   || fail 'ADDONS_CHARTS_URL must be a non-empty oci:// channel root'
 CHARTS_URL=${CHARTS_URL%/}
+PROVIDER_HELM_REPOSITORY="${ADDONS_PROVIDER_HELM_REPOSITORY:-$CHARTS_URL}"
+PROVIDER_HELM_REPOSITORY=${PROVIDER_HELM_REPOSITORY%/}
+[[ "$PROVIDER_HELM_REPOSITORY" == oci://* \
+  && "$PROVIDER_HELM_REPOSITORY" != oci:// ]] \
+  || fail 'ADDONS_PROVIDER_HELM_REPOSITORY must be a non-empty oci:// channel root'
 [[ "$PLAIN_HTTP" == 0 || "$PLAIN_HTTP" == 1 ]] \
   || fail 'ADDONS_PLAIN_HTTP must be 0 or 1'
 [ -n "$NAMESPACE" ] || fail 'ADDONS_NAMESPACE must not be empty'
@@ -177,7 +185,7 @@ for provider in "${PROVIDERS[@]}"; do
   if [ "$provider" = helm ]; then
     CATALOG_ARGS+=(
       --set-string addon=
-      --set "repository=$CHARTS_URL"
+      --set "repository=$PROVIDER_HELM_REPOSITORY"
       --set "plainHTTP=$PROVIDER_PLAIN_HTTP"
     )
   fi

@@ -18,6 +18,7 @@
 #   CLI_BIN                existing workflow-cli binary (overrides build/image)
 #   CLI_IMAGE              published CLI image fallback
 #                          (default: registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64)
+#   CONTROLLER_IMAGE       optional local Controller image override
 #   DRYCC_CHARTS_URL       OCI registry for the component charts
 #                          (default: oci://registry.drycc.cc/drycc/charts-testing)
 #   E2E_PASSPORT_ADMIN_PASSWORD
@@ -38,6 +39,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/e2e_lib.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/addons-e2e.sh"
 
 # Agent-cleanup journaling (Woodpecker e2e agents only): CI cancel/timeout
 # SIGKILLs the whole process group, so the EXIT trap below never runs and a
@@ -82,7 +85,7 @@ export PATH="$E2E_TMP/bin:$PATH"
 # harness-only smoke test; it is no longer part of the default core flow but
 # stays runnable with --only preflight for debugging.
 CORE_SCENARIOS=(install seed-cli create-config git-push-build ps-route redeploy logs scale-destroy-rwx)
-EXTENDED_SCENARIOS=(full-umbrella fluentbit-logs upgrade tls failure)
+EXTENDED_SCENARIOS=(full-umbrella fluentbit-logs upgrade tls failure addons)
 E2E_CLI_APP=e2eapp
 
 # scenario_install: install the assembled platform and prove it is healthy.

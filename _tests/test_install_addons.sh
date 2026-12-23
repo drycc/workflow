@@ -90,6 +90,7 @@ run_installer() {
     FAKE_PROVIDER_HEALTH="${PROVIDER_HEALTH:-healthy}" \
     ADDONS_CHARTS_URL="${CHARTS_URL:-$DEFAULT_CHARTS}" \
     ADDONS_PLAIN_HTTP="${PLAIN_HTTP:-0}" \
+    ADDONS_PROVIDER_HELM_REPOSITORY="${PROVIDER_HELM_REPOSITORY:-}" \
     ADDONS_VERSIONS_FILE="${VERSIONS_FILE:-$VERSIONS}" \
     bash "$INSTALLER" "$@" > "$STDOUT_LOG" 2> "$STDERR_LOG"
   STATUS=$?
@@ -202,6 +203,22 @@ test_plain_http_option_and_custom_channel_root() {
   grep -q "drycc-addons-runtime $CHARTS_URL/runtime --version 0.1.0" "$CALL_LOG"
   grep -q "drycc-addons-api $CHARTS_URL/api --version 0.1.0" "$CALL_LOG"
   grep -q -- "--set repository=$CHARTS_URL --set plainHTTP=true" "$CALL_LOG"
+}
+
+test_provider_helm_repository_uses_in_cluster_endpoint() {
+  new_case
+  CHARTS_URL="oci://127.0.0.1:15000/drycc-addons/charts-testing"
+  PROVIDER_HELM_REPOSITORY="oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing"
+  PLAIN_HTTP=1
+  run_installer --providers helm --values "$QUICKSTART"
+  [ "$STATUS" -eq 0 ] || {
+    cat "$STDERR_LOG" >&2
+    return 1
+  }
+  grep -q "drycc-addons-runtime $CHARTS_URL/runtime --version 0.1.0" "$CALL_LOG"
+  grep -q "drycc-addons-api $CHARTS_URL/api --version 0.1.0" "$CALL_LOG"
+  grep -q "drycc-addons-provider-helm $CHARTS_URL/provider-helm --version 0.1.0" "$CALL_LOG"
+  grep -q -- "--set repository=$PROVIDER_HELM_REPOSITORY --set plainHTTP=true" "$CALL_LOG"
 }
 
 test_idempotent_reinstall_uses_the_same_ordered_upgrade_commands() {
@@ -497,6 +514,8 @@ check 'provider order and native catalog-only installation without dispatch valu
   test_provider_order_and_native_catalog_only_installation
 check 'plain HTTP option and custom OCI channel root' \
   test_plain_http_option_and_custom_channel_root
+check 'provider-helm Composition repository can use the in-cluster OCI endpoint' \
+  test_provider_helm_repository_uses_in_cluster_endpoint
 check 'idempotent reinstall repeats ordered helm upgrade --install commands' \
   test_idempotent_reinstall_uses_the_same_ordered_upgrade_commands
 check 'unknown provider fails before any change' \

@@ -47,12 +47,14 @@ build. Extended adds Grafana, FluentBit, and VictoriaMetrics to that same node,
 so it needs additional headroom. Avoid sharing the agent with another E2E or
 build job.
 
-The `e2e-smoke` step runs `PROFILE=core` on push, tag, and cron. The separate
-`e2e-extended` step runs `PROFILE=extended` only on tag and cron, serialized
-after `e2e-smoke` via `depends_on` — two complete kind platforms at once
-exceed a single 16 GiB agent. Its full umbrella, two additional upgrades,
-TLS, and intentional build failure are too heavy for every push. Both steps
-leave the core scenario order unchanged.
+The `addon-sources` step clones the exact pinned API, runtime, and Helm
+provider revisions into the shared CI workspace. The `e2e-smoke` step then
+runs `PROFILE=core` on push, tag, and cron. The separate `e2e-addons` step
+runs `make test-addons-e2e` on those same events, and `e2e-extended` runs
+`PROFILE=extended` only on tag and cron. `depends_on` chains the kind steps
+as smoke → addons → extended: two complete kind platforms at once exceed a
+single 16 GiB agent. The extended full umbrella, two additional upgrades,
+TLS, and intentional build failure are too heavy for every push.
 
 The harness journals its kind cluster with the host-side agent-cleanup reaper
 (`/usr/local/lib/agent-cleanup/lib.sh` on Woodpecker e2e agents): when CI
@@ -136,7 +138,8 @@ base so the build reaches `RUN exit 1`.
 
 ```bash
 make test-e2e            # PROFILE=core
-make test-e2e-extended   # PROFILE=extended
+make test-e2e-extended   # PROFILE=extended, including addons
+make test-addons-e2e     # install,seed-cli,addons only
 make test-e2e-lib        # fake-binary unit tests, no cluster
 ```
 
@@ -147,6 +150,7 @@ _tests/platform-e2e.sh --list
 _tests/platform-e2e.sh
 _tests/platform-e2e.sh --only install
 _tests/platform-e2e.sh --only preflight   # harness-only smoke test
+PROFILE=extended E2E_ONLY=install,seed-cli,addons _tests/platform-e2e.sh
 ```
 
 ## Profiles
@@ -159,9 +163,11 @@ _tests/platform-e2e.sh --only preflight   # harness-only smoke test
   through Envoy, a second push with the rolling update serving a new marker,
   the log data plane, scale, and destroy.
 - `extended`: all eight core scenarios first, then `full-umbrella`,
-  `fluentbit-logs`, `upgrade`, `tls`, and `failure`. The initial install still
-  uses the core dependency set; `full-umbrella` explicitly regenerates the
-  complete chart and upgrades to it.
+  `fluentbit-logs`, `upgrade`, `tls`, `failure`, and `addons`. The initial
+  install still uses the core dependency set; `full-umbrella` explicitly
+  regenerates the complete chart and upgrades to it. `make test-addons-e2e`
+  selects only `install`, `seed-cli`, and `addons`, so Addon acceptance does
+  not require an app image build or the observability journeys.
 
 The `install` scenario creates the cluster, installs the Gateway API standard
 CRDs, the Envoy Gateway controller in `GatewayNamespace` mode,
@@ -233,6 +239,37 @@ The extended scenarios then run in this order:
    imagebuilder Job must reach Failed=True, the Release list must remain
    unchanged from before the push (Controller may create an initial v1 Release
    with the app), and the throwaway app is destroyed.
+6. `addons` packages only the sibling `api`, `runtime`, and `provider-helm`
+   charts at the exact versions in `addons/versions.env`. Runtime packaging
+   extracts the locked Crossplane archive and discovery CRDs from
+   `ADDONS_E2E_RUNTIME_TEST_IMAGE`, serves them from a disposable loopback Helm
+   repository, and builds a temporary runtime copy; the normal dependency
+   script still verifies every SHA-256 checksum and tracked runtime files are
+   never edited. If the image is absent, the scenario first runs the runtime
+   repository's normal test-image build with explicit local
+   `DEV_REGISTRY=registry.drycc.cc` and `CODENAME=latest` values. It pushes those
+   packages over plain HTTP to a temporary in-cluster OCI registry, then runs
+   `install-addons.sh --providers helm` through the host port-forward with
+   `ADDONS_PLAIN_HTTP=1`. `ADDONS_PROVIDER_HELM_REPOSITORY` separately writes
+   the same registry's in-cluster Service URL into the Composition, so host
+   Helm and Crossplane each use a reachable endpoint. No external chart
+   publication occurs; native AWS and Alibaba Cloud providers are neither
+   built nor installed.
+   The CLI journey creates `e2eaddons` without a source build, discovers the
+   Generic class and visible plan fields, applies a BusyBox `sleep 3600`
+   workload with a valid Service, and waits for the namespaced Generic XR,
+   Helm Release, StatefulSet, and Service. It checks explicit `generic`
+   plural identity, plan defaults/overrides, parameter merging, and
+   `addon: generic` dispatch. Invalid parameters and changes to create-only
+   fields must be rejected without replacing the XR. `addons info` output is
+   reapplied verbatim, then an update removes `env` and changes `replicas`
+   from 2 to 1 to prove complete parameter replacement without confusing a
+   schema-defaulted field with stale merging. The journey validates `addons conn`
+   against the connection Secret, rejects App deletion while the Addon is
+   attached, removes the Addon and its workload, then destroys the App and
+   waits for namespace removal. The registry namespace is removed by the
+   shared cleanup path on reuse runs; normal runs delete the whole owned kind
+   cluster and its port-forwards.
 
 The test profiles currently run one Valkey replica. The multi-replica HAProxy
 configuration assigns `weight 0` to every backend and was reproduced closing
@@ -256,10 +293,15 @@ failover.
 | `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://quay.io/jetstack/charts/cert-manager`). |
 | `CERT_MANAGER_VERSION` | cert-manager chart version (default `v1.22.0`, the `install.sh` pin). |
 | `CLI_BIN` / `CLI_IMAGE` | Existing CLI binary override / published image fallback. |
+| `CONTROLLER_IMAGE` | Optional `<registry>/<org>/controller:<tag>` override forwarded to umbrella rendering, install, and upgrade; use a locally built image for sibling-source acceptance. The default chart image is unchanged. |
 | `E2E_PASSPORT_ADMIN_PASSWORD` | Passport admin password; a random one is generated per run otherwise. It never enters a tracked file. |
 | `CSI_S3_CHART_VERSION` | `csi-s3` chart version (default `0.43.7`). |
 | `CSI_S3_REPO_URL` | csi-s3 Helm repository (default `https://yandex-cloud.github.io/k8s-csi-s3/charts`). |
-| `BUSYBOX_IMAGE` | Preloaded DNS, GeeseFS mount-probe, and FluentBit marker-Pod image (default `docker.io/library/busybox:1.37`). |
+| `BUSYBOX_IMAGE` | Preloaded DNS, GeeseFS mount-probe, FluentBit marker-Pod, and Generic Addon workload image (default `docker.io/library/busybox:1.37`). |
+| `ADDON_API_ROOT` / `ADDON_RUNTIME_ROOT` / `ADDON_PROVIDER_HELM_ROOT` | Local chart checkouts packaged by the addons scenario (default `../api`, `../runtime`, and `../provider-helm`). |
+| `ADDONS_E2E_VERSIONS_FILE` | Exact chart version matrix forwarded to package builds and `install-addons.sh` (default `addons/versions.env`). |
+| `ADDONS_E2E_RUNTIME_TEST_IMAGE` | Image containing the verified Crossplane 2.5.0 archive and discovery CRDs for offline runtime packaging (default `registry.drycc.cc/drycc/runtime-test:latest`). |
+| `ADDONS_E2E_REGISTRY_LOCAL_PORT` | Host port for the temporary OCI registry port-forward (default `15000`). |
 | `EG_CHARTS_URL` | Envoy Gateway OCI chart registry (default `oci://docker.io/envoyproxy`). |
 | `ENVOY_GATEWAY_VERSION` | Envoy Gateway release (default `v1.10.0`). |
 | `EG_CONTROLLER_IMAGE` / `EG_ENVOY_IMAGE` | Preloaded EG control-plane and Envoy data-plane images. |
@@ -270,6 +312,14 @@ failover.
 
 - `drycc`: fixed release namespace for the umbrella chart (not configurable);
   it also hosts RustFS and the throwaway RWX probe Pod and claim.
+- `addons-e2e`: temporary unauthenticated OCI registry reachable only through
+  its in-cluster Service and the harness-owned plain-HTTP port-forward. It is
+  removed by the addons cleanup hook; no credentials or external publication
+  endpoint are used.
+- `crossplane-system`: ordered Addon runtime, shared API, and provider-helm
+  catalog releases installed by `install-addons.sh` during the addons
+  scenario. Addon instances remain App-scoped and are created only through
+  workflow-cli.
 - `envoy-gateway-system`: Envoy Gateway controller. EG is installed outside the
   umbrella, mirroring `install.sh`; there is no MetalLB, so the data-plane
   Services are ClusterIP and scenarios port-forward them.
@@ -304,6 +354,12 @@ On failure the harness writes diagnostics to the run's temporary directory
   are excluded). A missing previous container is recorded without aborting
   diagnostic collection.
 - `diagnostics/quickwit-indexer.log` and `quickwit-searcher.log`
+- `diagnostics/addons-resources.txt`, `addons-releases.yaml`, and
+  `addons-generic.yaml`
+- `diagnostics/addons-crossplane.log` and `addons-chart-registry.log`
+- `addons-client/` in the run directory, containing numbered combined-output
+  records for every workflow-cli and kubectl invocation, plus the exact TOML
+  fixtures and verbatim `addons info` output used by the journey
 - `quickwit-last-search-outcome.txt`, `quickwit-last-search-response.json`, and
   `quickwit-last-search-error.txt` in the run directory. Response and error
   files are bounded to 16 KiB and 4 KiB. Exact-marker success evidence is valid
