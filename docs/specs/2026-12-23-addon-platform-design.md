@@ -103,7 +103,8 @@ data as the existing raw key-value connection response.
 
 Controller upsert replaces `spec.parameters` completely so removed user fields
 do not remain in the XR. Controller persists the explicit target plural for
-subsequent resource operations.
+subsequent resource operations. Every Controller AddonResource caller passes
+an explicit plural; no caller infers it from `kind.lower()`.
 
 Deletion of an already missing XR is idempotent. Other Kubernetes deletion
 failures are propagated and the AddonInstance database row is retained. An
@@ -125,8 +126,10 @@ Installation is ordered:
 1. Install `runtime` and wait for Crossplane, functions, and all configured
    upstream Providers to become healthy.
 2. Install `api`.
-3. Install each enabled Drycc provider chart with `addon=""` to render only its
-   catalog and ProviderConfig.
+3. Install each enabled Drycc provider chart to render its catalog and
+   ProviderConfig. Pass `addon=""` only to `provider-helm`; native AWS and
+   Alibaba Cloud charts are catalog-only and do not accept `addon` or `instance`
+   dispatch values.
 4. Create Addon instances through Controller.
 
 Provider and catalog CRDs therefore exist before dependent resources are
@@ -177,16 +180,16 @@ are documented and installed separately.
 
 ### 6.2 Native cloud providers
 
-`provider-aws` and `provider-aliyun` each publish one catalog-only chart. Their
-Compositions create namespaced managed resources directly rather than using a
-Helm Release. Services share the chart package but retain independent XRDs,
-Compositions, AddonClasses, and tests.
+`provider-aws` and `provider-aliyun` each publish one catalog-only chart and do
+not accept `addon` or `instance` dispatch values. Their Compositions create
+namespaced managed resources directly rather than using a Helm Release. Services
+share the chart package but retain independent XRDs, Compositions, AddonClasses,
+and tests.
 
 AWS uses the maintained `crossplane-contrib/provider-upjet-aws` family. Alibaba
-Cloud uses `crossplane-contrib/provider-upjet-alibabacloud`; the archived
-`provider-alibaba` is not supported. Alibaba Cloud native provisioning requires
-a verified v2 provider with namespaced managed resources. Use of a prerelease
-requires an explicit pin and production risk approval.
+Cloud uses `crossplane-contrib/provider-upjet-alibabacloud`; native provisioning
+requires a verified v2 provider release with namespaced managed resources. Use
+of a prerelease requires an explicit pin and production risk approval.
 
 ## 7. Security and Cloud Identity
 
@@ -218,10 +221,10 @@ oci://<registry>/drycc-addons/charts/<repository-name>
 ```
 
 Testing versions are immutable prereleases of the form
-`<Chart.yaml.version>-testing.<pipeline-number>`. A repository tag uses the
-ordinary `vX.Y.Z` form and must equal the single `Chart.yaml.version` in that
-repository. A provider bundle version advances when any of its services changes;
-the complete bundle is tested and released together.
+`<Chart.yaml.version>-testing.<pipeline-number>`. A repository tag is
+`"v" + Chart.yaml.version`; for example, version `1.2.3` uses tag `v1.2.3`. A
+provider bundle version advances when any of its services changes; the complete
+bundle is tested and released together.
 
 Builds never edit tracked files. `DRYCC_REGISTRY` is injected only into publish
 steps. Catalog OCI repository values select `charts` or `charts-testing` without

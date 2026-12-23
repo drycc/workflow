@@ -4,7 +4,7 @@
 
 **Goal:** Deliver a shared Addon API and runtime, a reference Helm provider, reliable Controller behavior, and ordered Workflow installation and acceptance.
 
-**Architecture:** The `api` chart owns the AddonClass CRD, `runtime` owns Crossplane and generic upstream Provider installation, and each provider publishes one bundle chart. The Helm provider uses reserved `addon` and `instance` values to render either its catalog or one selected Addon. Workflow installs runtime, API, and provider catalogs in dependency order.
+**Architecture:** The `api` chart owns the AddonClass CRD, `runtime` owns Crossplane and generic upstream Provider installation, and each provider publishes one bundle chart. The Helm provider uses reserved `addon` and `instance` values to render either its catalog or one selected Addon. Workflow installs `runtime`, waits for Crossplane, functions, and all configured upstream Providers to become healthy, then installs `api`, followed by provider catalogs.
 
 **Tech Stack:** Kubernetes, Crossplane v2, Helm, Python/Django/DRF, Python unittest + PyYAML/jsonschema, Shell, kind, Woodpecker.
 
@@ -16,7 +16,7 @@
 - Controller REST fields stay snake_case and provider XR fields stay camelCase. Controller contains no cloud-specific branches.
 - All tracked text and commit messages are English. Tests are hermetic and real cloud services require separate authorization.
 - Addon XRs use `addons.drycc.cc/v1`, Namespaced scope, explicit plural, and complete parameter replacement.
-- Runtime installs upstream Providers through generic values and is healthy before any provider catalog is installed.
+- Workflow installs `runtime`, waits for Crossplane, functions, and all configured upstream Providers to become healthy, then installs `api`, followed by provider catalogs.
 - No per-service OCI artifacts, chart-specific tags, floating versions, build-time source edits, ignored lint failures, or default `cluster-admin`.
 - Kind runs only on `type: e2e` agents. Registry injection follows `../workflow/AGENTS.md`.
 - Registry statuses change to `implemented` only after their required verification actually passes.
@@ -25,7 +25,7 @@
 
 - Duplicate XR kind/plural or AddonClass names across providers must fail conformance (Task 2).
 - Removed user parameters must disappear from the XR, and non-404 deletion failures must retain the database row (Task 5).
-- An unhealthy upstream Provider must prevent catalog installation (Task 6).
+- An unhealthy upstream Provider must prevent both API and catalog installation (Task 6).
 - Reserved `addon` and `instance` values must not be writable through plan or user parameters (Tasks 2 and 4).
 - Cloud credentials and arbitrary cross-namespace Secret references must never enter Addon parameters (Tasks 2, 8, and 9).
 
@@ -107,7 +107,7 @@
 - [ ] Implement the unified chart and adapt generic and valkey. Validate `helm template` for the catalog and every plan/addon fixture.
 - [ ] Add native and operator development templates with minimal valid and invalid fixtures.
 - [ ] Update build and publication so one package is produced without editing tracked files. Run `make test`, `make build`, and `git diff --exit-code`.
-- [ ] On kind, install runtime, API, and the provider catalog; verify generic and valkey lifecycle, connection details, upgrades, and deletion.
+- [ ] On kind, install `runtime`, wait for Crossplane, functions, and all configured upstream Providers to become healthy, then install `api`, followed by the `provider-helm` catalog; verify generic and valkey lifecycle, connection details, upgrades, and deletion.
 - [ ] Commit with `feat(provider-helm): establish unified reference provider`.
 
 ### Task 5: Harden Controller Addon behavior
@@ -120,12 +120,12 @@
 
 **Interfaces:**
 - Persists internal `AddonInstance.resource_plural` from `targetResource.plural`; no new REST write field.
-- Scheduler accepts optional `plural` in addon resource kwargs and only legacy callers fall back to `kind.lower()`.
+- Scheduler requires explicit `plural` in addon resource kwargs. Every Controller AddonResource caller passes the class-declared or persisted plural; no caller falls back to `kind.lower()`.
 - Upsert replaces XR `spec.parameters`; delete ignores only a 404 response.
 
-- [ ] Add failing tests `test_create_uses_target_resource_plural`, `test_existing_instance_keeps_resource_plural`, `test_update_replaces_removed_parameters`, `test_delete_preserves_record_when_kubernetes_delete_fails`, `test_delete_accepts_missing_xr`, and `test_addon_resource_uses_explicit_plural`.
+- [ ] Add failing tests `test_create_uses_target_resource_plural`, `test_existing_instance_keeps_resource_plural`, `test_update_replaces_removed_parameters`, `test_delete_preserves_record_when_kubernetes_delete_fails`, `test_delete_accepts_missing_xr`, `test_addon_resource_uses_explicit_plural`, and `test_addon_resource_requires_explicit_plural`.
 - [ ] Run the addon unit tests and confirm the new cases fail.
-- [ ] Implement the migration, plural propagation, complete parameter replacement, and deletion error handling.
+- [ ] Implement the migration, require and propagate explicit plural at every Controller AddonResource call site, replace parameters completely, and handle deletion errors.
 - [ ] Run `make test` in `controller`; expect the full suite to pass.
 - [ ] Add an extended `addons` kind scenario using the shared API CRD and a generic CRD fixture; verify REST create/update/connection/delete and explicit plural behavior.
 - [ ] Run `PROFILE=extended E2E_ONLY=addons _tests/controller-e2e.sh` from `controller`.
@@ -140,9 +140,9 @@
 
 **Interfaces:**
 - Provides `install-addons.sh --providers helm --values <file>` and later comma-separated `aws` and `aliyun` providers.
-- Loads exact chart versions, installs runtime then API, waits for every upstream Provider, then installs provider catalogs.
+- Loads exact chart versions; installs `runtime`, waits for Crossplane, functions, and every configured upstream Provider to become healthy, then installs `api`, followed by provider catalogs.
 
-- [ ] Write failing tests with fake Helm and kubectl binaries for command order, exact versions, health gates, failure stops, idempotency, and absence of resource deletion.
+- [ ] Write failing tests with fake Helm and kubectl binaries for runtime/health-wait/API/catalog command order, exact versions, health gates, failure stops, idempotency, `provider-helm`-only `addon=""` dispatch, native catalog-only installation without dispatch values, and absence of resource deletion.
 - [ ] Run `bash _tests/test_install_addons.sh` and confirm failure.
 - [ ] Implement the installer and values. Do not add the Addon stack to the one-release Workflow umbrella.
 - [ ] Document chart publication channels and component release ordering; ensure the content of the installation note has formal owners.
@@ -170,28 +170,34 @@
 
 **Files:**
 - Create service-specific files under `provider-aws/charts/provider-aws/`, `docs/`, `templates/`, and `tests/` after selecting initial services.
+- Modify the subsystem registry in `workflow/docs/specs/2026-12-23-addon-platform-design.md` after verification.
 
 **Interfaces:**
 - Uses namespaced `crossplane-contrib/provider-upjet-aws` managed resources and one `provider-aws` chart.
+- Publishes a catalog-only chart that does not accept `addon` or `instance` dispatch values.
 - Uses unique AWS Addon kinds, scoped platform identity, required MR activation, and observed connection outputs.
 
 - [ ] Write and approve a service-specific design before implementation.
 - [ ] Add failing render and conformance fixtures, then implement the service and ProviderConfig wiring.
 - [ ] Run provider tests and kind fake-cloud E2E.
 - [ ] Run Workflow integration and authorized isolated-account acceptance, or report live acceptance as blocked.
+- [ ] After verification, update the Workflow subsystem registry with the verified AWS service scope and implementation status.
 - [ ] Commit with `feat(aws): add <service> addon`.
 
 ### Task 9: Implement Alibaba Cloud services through approved subplans
 
 **Files:**
 - Create service-specific files under `provider-aliyun/charts/provider-aliyun/`, `docs/`, `templates/`, and `tests/` after selecting initial services.
+- Modify the subsystem registry in `workflow/docs/specs/2026-12-23-addon-platform-design.md` after verification.
 
 **Interfaces:**
-- Uses namespaced `crossplane-contrib/provider-upjet-alibabacloud` managed resources and one `provider-aliyun` chart.
+- Uses a verified v2 `crossplane-contrib/provider-upjet-alibabacloud` release with namespaced managed resources and one `provider-aliyun` chart.
+- Publishes a catalog-only chart that does not accept `addon` or `instance` dispatch values.
 - A prerelease provider requires an explicit version/digest pin and production risk approval.
 
 - [ ] Write and approve a service-specific design before implementation.
 - [ ] Add failing render and conformance fixtures, then implement the service and RAM/STS/RRSA identity wiring.
 - [ ] Verify creation, update, deletion, ProviderConfig deletion protection, and connection details in kind fake-cloud E2E.
 - [ ] Run Workflow integration and authorized isolated-account acceptance, or report live acceptance as blocked.
+- [ ] After verification, update the Workflow subsystem registry with the verified Alibaba Cloud service scope and implementation status.
 - [ ] Commit with `feat(aliyun): add <service> addon`.
