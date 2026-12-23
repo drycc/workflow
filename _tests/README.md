@@ -47,9 +47,11 @@ build. Extended adds Grafana, FluentBit, and VictoriaMetrics to that same node,
 so it needs additional headroom. Avoid sharing the agent with another E2E or
 build job.
 
-The `addon-sources` step clones the exact pinned API, runtime, and Helm
-provider revisions into the shared CI workspace. The `e2e-smoke` step then
-runs `PROFILE=core` on push, tag, and cron. The separate `e2e-addons` step
+The `addon-sources` step clones the self-contained bundles in
+`_tests/fixtures/addon-sources` into the shared CI workspace, detaches each
+checkout at its pinned API, runtime, or Helm provider revision, and verifies
+the resulting HEAD. It does not require a public Git remote. The `e2e-smoke`
+step then runs `PROFILE=core` on push, tag, and cron. The separate `e2e-addons` step
 runs `make test-addons-e2e` on those same events, and `e2e-extended` runs
 `PROFILE=extended` only on tag and cron. `depends_on` chains the kind steps
 as smoke → addons → extended: two complete kind platforms at once exceed a
@@ -241,14 +243,14 @@ The extended scenarios then run in this order:
    with the app), and the throwaway app is destroyed.
 6. `addons` packages only the sibling `api`, `runtime`, and `provider-helm`
    charts at the exact versions in `addons/versions.env`. Runtime packaging
-   extracts the locked Crossplane archive and discovery CRDs from
-   `ADDONS_E2E_RUNTIME_TEST_IMAGE`, serves them from a disposable loopback Helm
-   repository, and builds a temporary runtime copy; the normal dependency
-   script still verifies every SHA-256 checksum and tracked runtime files are
-   never edited. If the image is absent, the scenario first runs the runtime
-   repository's normal test-image build with explicit local
-   `DEV_REGISTRY=registry.drycc.cc` and `CODENAME=latest` values. It pushes those
-   packages over plain HTTP to a temporary in-cluster OCI registry, then runs
+   validates `_tests/fixtures/runtime-dependencies/SHA256SUMS`, copies the
+   locked Crossplane archive and three discovery CRDs into a disposable
+   loopback Helm repository, and builds a temporary runtime copy. The real
+   runtime dependency and build scripts execute against that repository, so
+   all four original SHA-256 checks run and tracked runtime files are never
+   edited. Packaging does not invoke Podman or contact an upstream chart or
+   CRD endpoint. It pushes those packages over plain HTTP to a temporary
+   in-cluster OCI registry, then runs
    `install-addons.sh --providers helm` through the host port-forward with
    `ADDONS_PLAIN_HTTP=1`. `ADDONS_PROVIDER_HELM_REPOSITORY` separately writes
    the same registry's in-cluster Service URL into the Composition, so host
@@ -264,12 +266,45 @@ The extended scenarios then run in this order:
    fields must be rejected without replacing the XR. `addons info` output is
    reapplied verbatim, then an update removes `env` and changes `replicas`
    from 2 to 1 to prove complete parameter replacement without confusing a
-   schema-defaulted field with stale merging. The journey validates `addons conn`
+   schema-defaulted field with stale merging. The update gate records the
+   deployed Helm revision before applying, requires a newer deployed revision,
+   and polls the StatefulSet until its current generation is observed and its
+   replica, current-replica, and ready-replica counts are all one. The removed
+   environment key must also be absent from the current pod template. The
+   Python client receives the exact in-cluster provider repository constructed
+   for the run, including nondefault registry namespaces and channels. The
+   journey validates `addons conn`
    against the connection Secret, rejects App deletion while the Addon is
    attached, removes the Addon and its workload, then destroys the App and
    waits for namespace removal. The registry namespace is removed by the
    shared cleanup path on reuse runs; normal runs delete the whole owned kind
    cluster and its port-forwards.
+
+When the runtime advances its Crossplane version, update the runtime's four
+checksum pins and rebuild its test image through the runtime repository's
+normal versioned build process. Replace the tracked acceptance inputs from
+that image and regenerate their manifest:
+
+```bash
+podman run --rm --entrypoint sh <runtime-test-image> \
+  -c 'tar -C /opt/runtime-test-dependencies -cf - .' \
+  | tar -C _tests/fixtures/runtime-dependencies -xf -
+(
+  cd _tests/fixtures/runtime-dependencies
+  sha256sum crossplane-2.5.0.tgz \
+    crds/pkg.crossplane.io_providers.yaml \
+    crds/pkg.crossplane.io_deploymentruntimeconfigs.yaml \
+    crds/pkg.crossplane.io_functions.yaml > SHA256SUMS
+  sha256sum -c SHA256SUMS
+)
+```
+
+The fixture hashes must match the runtime dependency script's four pins. Keep
+the archive version, CRD contents, and runtime source revision in the same
+delivery. Regenerate a source bundle with `git -C ../<repository> bundle
+create <fixture-path> <ref>` only when `<ref>` identifies the reviewed source
+revision; `git bundle list-heads` and the clean-workspace provisioning test
+must confirm that exact revision.
 
 The test profiles currently run one Valkey replica. The multi-replica HAProxy
 configuration assigns `weight 0` to every backend and was reproduced closing
@@ -300,7 +335,7 @@ failover.
 | `BUSYBOX_IMAGE` | Preloaded DNS, GeeseFS mount-probe, FluentBit marker-Pod, and Generic Addon workload image (default `docker.io/library/busybox:1.37`). |
 | `ADDON_API_ROOT` / `ADDON_RUNTIME_ROOT` / `ADDON_PROVIDER_HELM_ROOT` | Local chart checkouts packaged by the addons scenario (default `../api`, `../runtime`, and `../provider-helm`). |
 | `ADDONS_E2E_VERSIONS_FILE` | Exact chart version matrix forwarded to package builds and `install-addons.sh` (default `addons/versions.env`). |
-| `ADDONS_E2E_RUNTIME_TEST_IMAGE` | Image containing the verified Crossplane 2.5.0 archive and discovery CRDs for offline runtime packaging (default `registry.drycc.cc/drycc/runtime-test:latest`). |
+| `ADDONS_E2E_RUNTIME_DEPENDENCIES` | Checksum-manifest directory containing the tracked Crossplane archive and discovery CRDs for offline runtime packaging (default `_tests/fixtures/runtime-dependencies`). |
 | `ADDONS_E2E_REGISTRY_LOCAL_PORT` | Host port for the temporary OCI registry port-forward (default `15000`). |
 | `EG_CHARTS_URL` | Envoy Gateway OCI chart registry (default `oci://docker.io/envoyproxy`). |
 | `ENVOY_GATEWAY_VERSION` | Envoy Gateway release (default `v1.10.0`). |

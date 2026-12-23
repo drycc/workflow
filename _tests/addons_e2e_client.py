@@ -94,10 +94,11 @@ def render_addon_toml(
 
 
 class AddonJourney:
-    def __init__(self, app, addon, workdir):
+    def __init__(self, app, addon, workdir, provider_repository):
         self.app = app
         self.addon = addon
         self.workdir = workdir
+        self.provider_repository = provider_repository
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.cli_path = str(Path(__file__).with_name("cli.sh"))
         self.command_number = 0
@@ -280,8 +281,7 @@ class AddonJourney:
         provider = release["spec"]["forProvider"]
         assert provider["chart"]["name"] == "provider-helm", provider
         assert provider["chart"]["repository"] == (
-            "oci://chart-registry.addons-e2e.svc:5000/"
-            "drycc-addons/charts-testing"
+            self.provider_repository
         ), provider
         assert provider["plainHTTP"] is True, provider
         assert provider["values"]["addon"] == "generic", provider
@@ -309,23 +309,72 @@ class AddonJourney:
         assert release["status"]["atProvider"]["state"] == "deployed", release
         return release
 
-    def wait_release_update(self):
-        def updated():
-            release = self.resource_if_present(
-                "releases.helm.m.crossplane.io", self.addon, self.app,
-            )
-            if not release:
-                return False
-            instance = release["spec"]["forProvider"]["values"]["instance"]
-            state = (
-                release.get("status", {}).get("atProvider", {}).get("state")
-            )
-            return (
-                instance.get("replicas") == 1
-                and "env" not in instance
-                and state == "deployed"
-            )
-        self.wait_until("Helm Release parameter removal", updated)
+    def deployed_helm_revision(self):
+        result = self.run([
+            "helm", "history", self.addon, "--namespace", self.app,
+            "--output", "json",
+        ])
+        history = json.loads(result.stdout)
+        return max(
+            (
+                int(entry["revision"])
+                for entry in history
+                if entry.get("status") == "deployed"
+            ),
+            default=0,
+        )
+
+    def update_is_deployed(self, initial_revision):
+        release = self.resource_if_present(
+            "releases.helm.m.crossplane.io", self.addon, self.app,
+        )
+        if not release:
+            return False
+        instance = (
+            release.get("spec", {}).get("forProvider", {})
+            .get("values", {}).get("instance", {})
+        )
+        state = release.get("status", {}).get("atProvider", {}).get("state")
+        if not (
+            instance.get("replicas") == 1
+            and "env" not in instance
+            and state == "deployed"
+            and self.deployed_helm_revision() > initial_revision
+        ):
+            return False
+
+        statefulset = self.resource_if_present(
+            "statefulset", f"{self.addon}-generic", self.app,
+        )
+        if not statefulset:
+            return False
+        generation = statefulset.get("metadata", {}).get("generation", 0)
+        status = statefulset.get("status", {})
+        if status.get("observedGeneration", 0) < generation:
+            return False
+        if statefulset.get("spec", {}).get("replicas") != 1:
+            return False
+        if any(status.get(key) != 1 for key in (
+            "replicas", "currentReplicas", "readyReplicas",
+        )):
+            return False
+        containers = (
+            statefulset.get("spec", {}).get("template", {})
+            .get("spec", {}).get("containers", [])
+        )
+        if not containers:
+            return False
+        return not any(
+            environment.get("name") == "e2eaddon"
+            for container in containers
+            for environment in container.get("env", [])
+        )
+
+    def wait_release_update(self, initial_revision):
+        self.wait_until(
+            "new deployed Helm revision and current Generic workload",
+            lambda: self.update_is_deployed(initial_revision),
+        )
         self.wait_ready()
 
     def discover_classes(self):
@@ -418,13 +467,14 @@ class AddonJourney:
         assert xr["metadata"]["uid"] == original_uid, xr
 
     def update_with_parameter_removal(self, original_uid):
+        initial_revision = self.deployed_helm_revision()
         config = self.write_config(
             "updated.toml", replicas=1, env={}, persistence_enabled=False,
         )
         self.cli("addons", "apply", config, "-a", self.app)
         xr = self.assert_xr(self.updated_xr)
         assert xr["metadata"]["uid"] == original_uid, xr
-        self.wait_release_update()
+        self.wait_release_update(initial_revision)
         self.assert_release(initial=False)
         output = self.cli("addons", "info", self.addon, "-a", self.app).stdout
         info = tomllib.loads(output)
@@ -548,8 +598,11 @@ def main():
     parser.add_argument("--app", required=True)
     parser.add_argument("--addon", required=True)
     parser.add_argument("--workdir", required=True, type=Path)
+    parser.add_argument("--provider-repository", required=True)
     args = parser.parse_args()
-    AddonJourney(args.app, args.addon, args.workdir).execute()
+    AddonJourney(
+        args.app, args.addon, args.workdir, args.provider_repository,
+    ).execute()
     print(f"Addon CLI acceptance passed for {args.app}/{args.addon}")
 
 

@@ -5118,6 +5118,8 @@ scenario_addons_runs_isolated_install_and_cli_client() {
     export E2E_ONLY=addons CLUSTER=drycc-platform-e2e-test KUBECONFIG="$root/kubeconfig"
     export CALL_LOG="$root/calls" DRYCC_ENDPOINT=https://drycc.example.test:18443
     export DRYCC_TOKEN=unit-token DRYCC_WORKSPACE=e2e01
+    export ADDONS_E2E_REGISTRY_NAMESPACE=tenant-registry
+    export ADDONS_E2E_CHANNEL=tenant-addons/charts-preview
     # shellcheck source=/dev/null
     source "$root/_tests/platform-e2e.sh"
     log() { :; }
@@ -5133,10 +5135,10 @@ scenario_addons_runs_isolated_install_and_cli_client() {
   cat > "$root/expected" << EOF
 cli_env
 start_registry
-build_push oci://127.0.0.1:15000/drycc-addons/charts-testing
-install oci://127.0.0.1:15000/drycc-addons/charts-testing oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing
+build_push oci://127.0.0.1:15000/tenant-addons/charts-preview
+install oci://127.0.0.1:15000/tenant-addons/charts-preview oci://chart-registry.tenant-registry.svc:5000/tenant-addons/charts-preview
 platform_cli_endpoint
-python3 $root/_tests/addons_e2e_client.py --app e2eaddons --addon generic-e2e --workdir $root/e2e/addons-client
+python3 $root/_tests/addons_e2e_client.py --app e2eaddons --addon generic-e2e --workdir $root/e2e/addons-client --provider-repository oci://chart-registry.tenant-registry.svc:5000/tenant-addons/charts-preview
 stop_port_forward
 EOF
   diff -u "$root/expected" "$root/calls"
@@ -5156,6 +5158,10 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 journey = module.AddonJourney(
     "e2eaddons", "generic-e2e", Path(tempfile.mkdtemp()),
+    provider_repository=(
+        "oci://chart-registry.addons-e2e.svc:5000/"
+        "drycc-addons/charts-testing"
+    ),
 )
 assert journey.initial_public["env"] == {"e2eaddon": "present"}
 assert journey.updated_public["replicas"] == 1
@@ -5194,6 +5200,143 @@ assert parameters["image"] == {
 }
 assert parameters["persistence"] == {"enabled": False}
 assert parameters["service"]["ports"][0]["target_port"] == 8080
+PY
+}
+
+addons_e2e_client_update_rejects_old_revision_and_workload() {
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR/addons_e2e_client.py" << 'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("addons_e2e_client", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+journey = object.__new__(module.AddonJourney)
+journey.app = "e2eaddons"
+journey.addon = "generic-e2e"
+release = {
+    "metadata": {"generation": 4},
+    "spec": {"forProvider": {"values": {"instance": {"replicas": 1}}}},
+    "status": {"atProvider": {"state": "deployed"}},
+}
+statefulset = {
+    "metadata": {"generation": 2},
+    "spec": {
+        "replicas": 2,
+        "template": {"spec": {"containers": [{
+            "name": "generic",
+            "env": [{"name": "e2eaddon", "value": "present"}],
+        }]}},
+    },
+    "status": {
+        "observedGeneration": 1,
+        "replicas": 2,
+        "currentReplicas": 2,
+        "readyReplicas": 2,
+    },
+}
+resources = {
+    "releases.helm.m.crossplane.io": release,
+    "statefulset": statefulset,
+}
+journey.resource_if_present = lambda resource, name, namespace=None: resources[resource]
+revision = [3]
+journey.deployed_helm_revision = lambda: revision[0]
+
+class StaleTimeout(RuntimeError):
+    pass
+
+ready_calls = []
+def wait_once(description, callback, timeout=600):
+    if not callback():
+        raise StaleTimeout(description)
+    return True
+
+journey.wait_until = wait_once
+journey.wait_ready = lambda: ready_calls.append(True)
+def wait_result():
+    try:
+        journey.wait_release_update(3)
+    except StaleTimeout:
+        return False
+    return True
+
+# Desired Release values and a deployed status are not a new deployment.
+assert wait_result() is False
+assert not ready_calls
+# A new Helm revision still cannot succeed while the old workload is current.
+revision[0] = 4
+assert wait_result() is False
+assert not ready_calls
+statefulset["metadata"]["generation"] = 3
+statefulset["spec"]["replicas"] = 1
+statefulset["status"] = {
+    "observedGeneration": 3,
+    "replicas": 1,
+    "currentReplicas": 1,
+    "readyReplicas": 1,
+}
+# The removed value must also be absent from the new pod template.
+assert wait_result() is False
+assert not ready_calls
+statefulset["spec"]["template"]["spec"]["containers"][0].pop("env")
+assert wait_result() is True
+assert ready_calls == [True]
+PY
+}
+
+addons_e2e_client_honors_nondefault_provider_repository() {
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR/addons_e2e_client.py" << 'PY'
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location("addons_e2e_client", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+repository = "oci://chart-registry.tenant-registry.svc:5000/tenant-addons/charts-preview"
+journey = module.AddonJourney(
+    "e2eaddons", "generic-e2e", Path(tempfile.mkdtemp()),
+    provider_repository=repository,
+)
+instance = {
+    "replicas": 2,
+    "image": {"repository": "docker.io/library/busybox", "tag": "1.37"},
+    "command": ["sh", "-c", "sleep 3600"],
+    "imagePullPolicy": "IfNotPresent",
+    "resources": module.PLAN_OVERRIDES["resources"],
+    "persistence": {"enabled": False},
+    "env": {"e2eaddon": "present"},
+    "ports": [{"containerPort": 8080, "name": "http", "protocol": "TCP"}],
+    "service": {
+        "enabled": True,
+        "type": "ClusterIP",
+        "ports": [{
+            "port": 8080, "targetPort": 8080,
+            "name": "http", "protocol": "TCP",
+        }],
+    },
+}
+release = {
+    "spec": {"forProvider": {
+        "chart": {"name": "provider-helm", "repository": repository},
+        "plainHTTP": True,
+        "values": {"addon": "generic", "instance": instance},
+    }},
+    "status": {"atProvider": {"state": "deployed"}},
+}
+journey.kubectl_json = lambda *args: release
+journey.assert_release(initial=True)
+release["spec"]["forProvider"]["chart"]["repository"] = (
+    "oci://chart-registry.addons-e2e.svc:5000/drycc-addons/charts-testing"
+)
+try:
+    journey.assert_release(initial=True)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("the default registry replaced the constructed override")
 PY
 }
 
@@ -5261,101 +5404,206 @@ EOF
   fi
 }
 
-addons_e2e_runtime_build_uses_local_verified_repository() {
-  local dir="$TEST_TMP/addons-runtime-offline"
-  mkdir -p "$dir/bin" "$dir/e2e" "$dir/inspect" \
-    "$dir/runtime-source/_scripts" "$dir/runtime-source/charts/runtime" \
-    "$dir/dependencies/crds"
-  touch "$dir/runtime-source/Makefile"
-  cat > "$dir/runtime-source/charts/runtime/Chart.yaml" << 'EOF'
-dependencies:
-  - name: crossplane
-    repository: https://charts.crossplane.io/stable
-    version: 2.5.0
-EOF
-  cat > "$dir/runtime-source/charts/runtime/Chart.lock" << 'EOF'
-dependencies:
-- name: crossplane
-  repository: https://charts.crossplane.io/stable
-  version: 2.5.0
-digest: sha256:original
-EOF
-  cat > "$dir/runtime-source/_scripts/dependencies.sh" << 'EOF'
-helm repo add crossplane https://charts.crossplane.io/stable --force-update
-curl -fsSL "https://raw.githubusercontent.com/crossplane/crossplane/v2.5.0/cluster/crds/$filename"
-echo bba8762b21d33c766fb32f23a18c4af34fabeeb59e90a8e7f2a3f3c55ca1e882 | sha256sum -c -
-echo 021cb3c5461a1041201fd7fa6b8738cccf44efc8ccdcd3fb528099d79dab91ef | sha256sum -c -
-echo 8f9181081bbcea2d653c0eac958d12c51de5ae6764a6f4fa69df06261e4d547c | sha256sum -c -
-echo 2ca2daa0ef14002d7523c33e1ccfc9eb5f284e9a799f707949551eb4aef9ce4c | sha256sum -c -
-EOF
-  printf 'cached chart\n' > "$dir/dependencies/crossplane-2.5.0.tgz"
-  local crd
-  for crd in providers deploymentruntimeconfigs functions; do
-    printf 'cached %s CRD\n' "$crd" \
-      > "$dir/dependencies/crds/pkg.crossplane.io_$crd.yaml"
-  done
-  tar -cf "$dir/dependencies.tar" -C "$dir/dependencies" .
+make_addons_e2e_real_runtime_sandbox() {
+  local dir=$1 pristine=$2 real_helm real_curl
+  real_helm=$(command -v helm) || return 1
+  real_curl=$(command -v curl) || return 1
+  mkdir -p "$dir" "$dir/e2e" "$dir/home"
+  : > "$dir/podman.log"
+  : > "$dir/network.log"
+  : > "$dir/upstream-proxy.log"
   cat > "$dir/podman" << 'EOF'
 #!/usr/bin/env bash
-printf 'podman %s\n' "$*" >> "$CALL_LOG"
+printf 'podman %s\n' "$*" >> "$PODMAN_CALL_LOG"
 case "$1" in
-  image) exit 1 ;;
-  run) cat "$RUNTIME_DEPS_ARCHIVE" ;;
+  image) [ "$2" = exists ] ;;
+  run) tar -C "$PRISTINE_FIXTURES" -cf - . ;;
   *) exit 64 ;;
 esac
 EOF
   cat > "$dir/helm" << 'EOF'
 #!/usr/bin/env bash
-printf 'helm %s\n' "$*" >> "$CALL_LOG"
+for argument in "$@"; do
+  case "$argument" in
+    http://*|https://*)
+      printf '%s\n' "$argument" >> "$NETWORK_LOG"
+      case "$argument" in
+        http://127.0.0.1:*) ;;
+        *) exit 97 ;;
+      esac
+      ;;
+  esac
+done
+exec "$REAL_HELM" "$@"
 EOF
-  cat > "$dir/make" << 'EOF'
+  cat > "$dir/curl" << 'EOF'
 #!/usr/bin/env bash
-printf 'make' >> "$CALL_LOG"
-printf ' %s' "$@" >> "$CALL_LOG"
-printf '\n' >> "$CALL_LOG"
-if [ "$3" = build ]; then
-  cp "$2/_scripts/dependencies.sh" "$INSPECT_DIR/dependencies.sh"
-  cp "$2/charts/runtime/Chart.yaml" "$INSPECT_DIR/Chart.yaml"
-  cp "$2/charts/runtime/Chart.lock" "$INSPECT_DIR/Chart.lock"
-  mkdir -p "$2/_dist"
-  printf 'packaged chart\n' > "$2/_dist/runtime-${4#CHART_VERSION=}.tgz"
-elif [ "$3" != podman-build-test ]; then
-  exit 64
-fi
+for argument in "$@"; do
+  case "$argument" in
+    http://*|https://*)
+      printf '%s\n' "$argument" >> "$NETWORK_LOG"
+      case "$argument" in
+        http://127.0.0.1:*) ;;
+        *) exit 97 ;;
+      esac
+      ;;
+  esac
+done
+exec "$REAL_CURL" "$@"
 EOF
-  chmod +x "$dir/podman" "$dir/helm" "$dir/make"
+  chmod +x "$dir/podman" "$dir/helm" "$dir/curl"
+  printf '%s\n' "$real_helm" > "$dir/real-helm"
+  printf '%s\n' "$real_curl" > "$dir/real-curl"
+  printf '%s\n' "$pristine" > "$dir/pristine-fixtures"
+}
+
+run_addons_e2e_real_runtime_build() {
+  local dir=$1 fixtures=$2
   (
-    export PATH="$dir:$PATH" CALL_LOG="$dir/calls"
-    export RUNTIME_DEPS_ARCHIVE="$dir/dependencies.tar" INSPECT_DIR="$dir/inspect"
-    export E2E_TMP="$dir/e2e" ADDON_RUNTIME_ROOT="$dir/runtime-source"
-    export ADDONS_E2E_RUNTIME_TEST_IMAGE=registry.drycc.cc/drycc/runtime-test:latest
+    export PATH="$dir:$PATH" HOME="$dir/home"
+    REAL_HELM="$(< "$dir/real-helm")"
+    REAL_CURL="$(< "$dir/real-curl")"
+    export REAL_HELM REAL_CURL
+    export PODMAN_CALL_LOG="$dir/podman.log" NETWORK_LOG="$dir/network.log"
+    PRISTINE_FIXTURES="$(< "$dir/pristine-fixtures")"
+    export PRISTINE_FIXTURES
+    export E2E_REPO_ROOT="$SCRIPT_DIR/.." E2E_TMP="$dir/e2e"
+    export ADDON_RUNTIME_ROOT="$E2E_REPO_ROOT/../runtime"
+    export ADDONS_E2E_RUNTIME_DEPENDENCIES="$fixtures"
+    rm -f "$dir/upstream-proxy.port"
+    python3 - "$dir/upstream-proxy.port" "$dir/upstream-proxy.log" << 'PY' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import sys
+
+port_file, log_file = sys.argv[1:]
+class BlockedProxy(BaseHTTPRequestHandler):
+    def block(self):
+        with open(log_file, "a", encoding="utf-8") as stream:
+            stream.write(f"{self.command} {self.path}\n")
+        self.send_error(599, "upstream network access is forbidden")
+    do_CONNECT = block
+    do_GET = block
+    do_HEAD = block
+    do_POST = block
+    do_PUT = block
+    do_DELETE = block
+    do_PATCH = block
+    do_OPTIONS = block
+    def log_message(self, *args):
+        pass
+
+with ThreadingHTTPServer(("127.0.0.1", 0), BlockedProxy) as server:
+    Path(port_file).write_text(str(server.server_port), encoding="utf-8")
+    server.serve_forever()
+PY
+    upstream_proxy_pid=$!
+    trap 'kill "$upstream_proxy_pid" 2> /dev/null || true
+      wait "$upstream_proxy_pid" 2> /dev/null || true' EXIT
+    wait_for 30 test -s "$dir/upstream-proxy.port" || return 1
+    upstream_proxy="http://127.0.0.1:$(< "$dir/upstream-proxy.port")"
+    export HTTP_PROXY="$upstream_proxy" HTTPS_PROXY="$upstream_proxy"
+    export http_proxy="$upstream_proxy" https_proxy="$upstream_proxy"
+    export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+    if "$REAL_CURL" -fsS --max-time 5 https://upstream.invalid/ \
+      -o /dev/null 2> /dev/null; then
+      return 1
+    fi
+    grep -q 'upstream.invalid' "$dir/upstream-proxy.log" || return 1
+    : > "$dir/upstream-proxy.log"
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/addons-e2e.sh"
-    addons_e2e_start_crossplane_repository() {
-      printf 'start-repository %s\n' "$1" >> "$CALL_LOG"
-      ADDONS_E2E_CROSSPLANE_REPOSITORY_URL=http://127.0.0.1:18765
-    }
-    addons_e2e_stop_crossplane_repository() {
-      printf 'stop-repository\n' >> "$CALL_LOG"
-    }
     addons_e2e_build_runtime_chart 1.2.3-testing.7
-    [ -f "$ADDONS_E2E_RUNTIME_PACKAGE" ]
-  ) || return 1
-  grep -qx 'make -C .* podman-build-test TEST_IMAGE=registry.drycc.cc/drycc/runtime-test:latest DEV_REGISTRY=registry.drycc.cc CODENAME=latest' "$dir/calls" || return 1
-  grep -qx 'helm repo index .* --url http://127.0.0.1:18765' "$dir/calls" || return 1
-  grep -qx 'helm repo add crossplane http://127.0.0.1:18765 --force-update' "$dir/calls" || return 1
-  grep -qx 'helm dependency update .*/runtime-offline/charts/runtime' "$dir/calls" || return 1
-  grep -qx 'make -C .*/runtime-offline build CHART_VERSION=1.2.3-testing.7' "$dir/calls" || return 1
-  grep -qx 'stop-repository' "$dir/calls" || return 1
-  grep -q 'https://charts.crossplane.io/stable' \
-    "$dir/runtime-source/_scripts/dependencies.sh" || return 1
-  if grep -R -q 'https://\(charts.crossplane.io\|raw.githubusercontent.com\)' "$dir/inspect"; then
+  )
+}
+
+addons_e2e_runtime_build_executes_real_offline_scripts() {
+  local dir="$TEST_TMP/addons-runtime-real-offline"
+  local fixtures="$SCRIPT_DIR/fixtures/runtime-dependencies"
+  local version=1.2.3-testing.7
+  make_addons_e2e_real_runtime_sandbox "$dir" "$fixtures" || return 1
+  if ! run_addons_e2e_real_runtime_build "$dir" "$fixtures" \
+    > "$dir/build.log" 2>&1; then
+    tail -80 "$dir/build.log"
     return 1
   fi
-  grep -q 'http://127.0.0.1:18765/crds' "$dir/inspect/dependencies.sh" || return 1
-  [ "$(grep -c 'sha256sum -c -' "$dir/inspect/dependencies.sh")" = 4 ] || return 1
-  [ -f "$dir/e2e/crossplane-repository/crossplane-2.5.0.tgz" ] || return 1
-  [ -f "$dir/e2e/crossplane-repository/crds/pkg.crossplane.io_providers.yaml" ]
+  if [ -s "$dir/podman.log" ]; then
+    cat "$dir/podman.log"
+    return 1
+  fi
+  if [ -s "$dir/upstream-proxy.log" ]; then
+    cat "$dir/upstream-proxy.log"
+    return 1
+  fi
+  grep -q '^http://127\.0\.0\.1:[0-9]' "$dir/network.log" || return 1
+  if grep -Ev '^http://127\.0\.0\.1:[0-9]+(/|$)' "$dir/network.log"; then
+    return 1
+  fi
+  local artifact
+  for artifact in \
+    crossplane-2.5.0.tgz \
+    pkg.crossplane.io_providers.yaml \
+    pkg.crossplane.io_deploymentruntimeconfigs.yaml \
+    pkg.crossplane.io_functions.yaml; do
+    grep -E "$artifact: OK$" "$dir/build.log" || return 1
+  done
+  local package="$dir/e2e/runtime-offline/_dist/runtime-$version.tgz"
+  [ -f "$package" ] || return 1
+  helm show chart "$package" | grep -qx "version: $version" || return 1
+  python3 - "$package" "$fixtures" << 'PY'
+from pathlib import Path
+import sys
+import tarfile
+
+package_path, fixture_root = sys.argv[1:]
+fixture_root = Path(fixture_root)
+with tarfile.open(package_path, "r:gz") as package:
+    with tarfile.open(fixture_root / "crossplane-2.5.0.tgz", "r:gz") as upstream:
+        for member in upstream.getmembers():
+            if not member.isfile():
+                continue
+            target = f"runtime/charts/{member.name}"
+            packaged = package.extractfile(target)
+            original = upstream.extractfile(member)
+            assert packaged is not None, f"missing packaged dependency file: {target}"
+            assert original is not None
+            assert packaged.read() == original.read(), target
+    for name in (
+        "pkg.crossplane.io_providers.yaml",
+        "pkg.crossplane.io_deploymentruntimeconfigs.yaml",
+        "pkg.crossplane.io_functions.yaml",
+    ):
+        packaged = package.extractfile(f"runtime/crds/{name}")
+        assert packaged is not None, f"missing packaged discovery CRD: {name}"
+        assert packaged.read() == (fixture_root / "crds" / name).read_bytes(), name
+PY
+  git -C "$SCRIPT_DIR/../../runtime" diff --exit-code -- \
+    Makefile _scripts charts > /dev/null
+}
+
+addons_e2e_runtime_build_rejects_corrupted_tracked_inputs() {
+  local dir="$TEST_TMP/addons-runtime-corrupted"
+  local pristine="$SCRIPT_DIR/fixtures/runtime-dependencies"
+  local corrupted="$dir/fixtures"
+  mkdir -p "$dir"
+  cp -a "$pristine" "$corrupted"
+  printf '\n# corrupted acceptance input\n' \
+    >> "$corrupted/crds/pkg.crossplane.io_providers.yaml"
+  make_addons_e2e_real_runtime_sandbox "$dir" "$pristine" || return 1
+  if run_addons_e2e_real_runtime_build "$dir" "$corrupted" \
+    > "$dir/build.log" 2>&1; then
+    printf 'corrupted runtime fixture unexpectedly produced a chart\n' >&2
+    return 1
+  fi
+  grep -q 'pkg.crossplane.io_providers.yaml: FAILED' "$dir/build.log" || {
+    tail -80 "$dir/build.log"
+    return 1
+  }
+  if find "$dir/e2e" -type f -name 'runtime-1.2.3-testing.7.tgz' \
+    -print -quit | grep -q .; then
+    return 1
+  fi
+  [ ! -s "$dir/podman.log" ] && [ ! -s "$dir/upstream-proxy.log" ]
 }
 
 addons_e2e_install_uses_isolated_plain_http_and_helm_only() {
@@ -5471,12 +5719,18 @@ check "scenario_addons runs isolated installation before the CLI journey" \
   scenario_addons_runs_isolated_install_and_cli_client
 check "addons client update TOML removes fields but retains a valid workload" \
   addons_e2e_client_toml_supports_complete_parameter_replacement
+check "addons update waits for a new Helm revision and current workload" \
+  addons_e2e_client_update_rejects_old_revision_and_workload
+check "addons client honors the constructed provider registry override" \
+  addons_e2e_client_honors_nondefault_provider_repository
 check "make test-addons-e2e selects only install, CLI seed, and addons" \
   addons_e2e_make_target_uses_platform_harness
 check "addons acceptance packages exact local runtime/API/Helm charts only" \
   addons_e2e_packages_only_local_helm_charts_with_exact_versions
-check "addons runtime packaging uses a verified temporary local repository" \
-  addons_e2e_runtime_build_uses_local_verified_repository
+check "addons runtime packaging executes real offline dependency and build scripts" \
+  addons_e2e_runtime_build_executes_real_offline_scripts
+check "addons runtime packaging rejects corrupted fixtures without a chart" \
+  addons_e2e_runtime_build_rejects_corrupted_tracked_inputs
 check "addons acceptance installs Helm only from isolated plain-HTTP OCI" \
   addons_e2e_install_uses_isolated_plain_http_and_helm_only
 check "addons registry uses the shared port-forward and cleanup lifecycle" \
@@ -5523,39 +5777,92 @@ check "no chart uses the ownerless legacy Harbor project" \
 # --------------------------------------------------------------- extended CI
 
 ci_pipeline_keeps_core_and_schedules_extended_for_tag_and_cron() {
-  python3 - "$SCRIPT_DIR/../.woodpecker/e2e-linux.yml" << 'PY'
+  local dir="$TEST_TMP/ci-addon-source-bundles"
+  mkdir -p "$dir/workflow/.woodpecker" "$dir/workflow/_tests"
+  cp "$SCRIPT_DIR/../.woodpecker/e2e-linux.yml" "$dir/workflow/.woodpecker/"
+  cp -a "$SCRIPT_DIR/fixtures" "$dir/workflow/_tests/fixtures"
+  python3 - "$dir" << 'PY' || return 1
+from pathlib import Path
+import os
+import shutil
+import subprocess
 import sys
 import yaml
 
-with open(sys.argv[1]) as handle:
-    pipeline = yaml.safe_load(handle)
-steps = {step["name"]: step for step in pipeline["steps"]}
-sources = steps["addon-sources"]
-assert sources["image"] == "alpine/git"
-assert sources["commands"] == [
-    "git clone --no-checkout https://github.com/drycc-addons/api ../api",
-    "git -C ../api checkout de5415c7ee18d88e65df3d2f123e24821a8e0ea4",
-    "git clone --no-checkout https://github.com/drycc-addons/runtime ../runtime",
-    "git -C ../runtime checkout 535fa10d690b3ba8b9eb2945cbe33c3ac40cf22a",
-    "git clone --no-checkout https://github.com/drycc-addons/provider-helm ../provider-helm",
-    "git -C ../provider-helm checkout 7b4d43337dc4a78219f6dd9744f402b3de18d60f",
-]
-assert sources["when"]["event"] == ["push", "tag", "cron"]
-core = steps["e2e-smoke"]
-assert core["commands"] == ["PROFILE=core _tests/platform-e2e.sh"]
-assert core["depends_on"] == ["addon-sources"]
-assert core["when"]["event"] == ["push", "tag", "cron"]
-addons = steps["e2e-addons"]
-assert addons["commands"] == ["make test-addons-e2e"]
-assert addons["depends_on"] == ["e2e-smoke"]
-assert addons["when"]["event"] == ["push", "tag", "cron"]
-extended = steps["e2e-extended"]
-assert extended["commands"] == ["PROFILE=extended _tests/platform-e2e.sh"]
-assert extended["depends_on"] == ["e2e-addons"]
-assert extended["when"]["event"] == ["tag", "cron"]
-assert "push" not in extended["when"]["event"]
-assert pipeline["labels"] == {"type": "e2e"}
+root = Path(sys.argv[1])
+workflow = root / "workflow"
+try:
+    with (workflow / ".woodpecker/e2e-linux.yml").open(encoding="utf-8") as handle:
+        pipeline = yaml.safe_load(handle)
+    steps = {step["name"]: step for step in pipeline["steps"]}
+    sources = steps["addon-sources"]
+    assert sources["image"] == "alpine/git"
+    assert sources["when"]["event"] == ["push", "tag", "cron"]
+    core = steps["e2e-smoke"]
+    assert core["commands"] == ["PROFILE=core _tests/platform-e2e.sh"]
+    assert core["depends_on"] == ["addon-sources"]
+    assert core["when"]["event"] == ["push", "tag", "cron"]
+    addons = steps["e2e-addons"]
+    assert addons["commands"] == ["make test-addons-e2e"]
+    assert addons["depends_on"] == ["e2e-smoke"]
+    assert addons["when"]["event"] == ["push", "tag", "cron"]
+    extended = steps["e2e-extended"]
+    assert extended["commands"] == ["PROFILE=extended _tests/platform-e2e.sh"]
+    assert extended["depends_on"] == ["e2e-addons"]
+    assert extended["when"]["event"] == ["tag", "cron"]
+    assert "push" not in extended["when"]["event"]
+    assert pipeline["labels"] == {"type": "e2e"}
+
+    environment = dict(os.environ)
+    environment.update({
+        "HOME": str(workflow / ".home"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ALLOW_PROTOCOL": "file",
+    })
+    for command in sources["commands"]:
+        completed = subprocess.run(
+            command, shell=True, cwd=workflow, env=environment,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, check=False,
+        )
+        print(f"$ {command}\n{completed.stdout}", end="")
+        if completed.returncode:
+            raise AssertionError(
+                f"source provisioning exited {completed.returncode}: {command}"
+            )
+    expected = {
+        "api": (
+            "de5415c7ee18d88e65df3d2f123e24821a8e0ea4",
+            "charts/api/Chart.yaml",
+        ),
+        "runtime": (
+            "535fa10d690b3ba8b9eb2945cbe33c3ac40cf22a",
+            "charts/runtime/Chart.yaml",
+        ),
+        "provider-helm": (
+            "7b4d43337dc4a78219f6dd9744f402b3de18d60f",
+            "charts/provider-helm/Chart.yaml",
+        ),
+    }
+    for name, (revision, chart) in expected.items():
+        checkout = root / name
+        head = subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+            env=environment, text=True,
+        ).strip()
+        assert head == revision, (name, head)
+        symbolic = subprocess.run(
+            ["git", "-C", str(checkout), "symbolic-ref", "-q", "HEAD"],
+            env=environment, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+        )
+        assert symbolic.returncode == 1, f"{name} is not detached"
+        assert (checkout / chart).is_file(), f"{name} chart is missing"
+finally:
+    shutil.rmtree(root)
+assert not root.exists(), "temporary source workspace was not cleaned"
 PY
+  [ ! -e "$dir" ]
 }
 
 check "CI serializes smoke, Addon acceptance, and extended kind platforms" \

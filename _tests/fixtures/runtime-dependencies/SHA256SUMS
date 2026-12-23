@@ -1,0 +1,4 @@
+bba8762b21d33c766fb32f23a18c4af34fabeeb59e90a8e7f2a3f3c55ca1e882  crossplane-2.5.0.tgz
+021cb3c5461a1041201fd7fa6b8738cccf44efc8ccdcd3fb528099d79dab91ef  crds/pkg.crossplane.io_providers.yaml
+8f9181081bbcea2d653c0eac958d12c51de5ae6764a6f4fa69df06261e4d547c  crds/pkg.crossplane.io_deploymentruntimeconfigs.yaml
+2ca2daa0ef14002d7523c33e1ccfc9eb5f284e9a799f707949551eb4aef9ce4c  crds/pkg.crossplane.io_functions.yaml

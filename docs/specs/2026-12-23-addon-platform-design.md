@@ -257,6 +257,6 @@ An unexecuted live acceptance is reported as blocked rather than passed.
 | Shared runtime | `runtime/docs/installation.md` | `implemented` | Crossplane, shared function, upstream provider health, restricted activation, and reinstallation are verified. |
 | Helm provider | `provider-helm/docs/architecture.md` | `implemented` | Unified chart conformance plus native Generic and operator Valkey lifecycles are verified. |
 | Controller integration | `controller/docs/specs/2026-07-21-addon-connection-design.md` and this document | `implemented` | Explicit plural, replacement semantics, deletion handling, and SDK/CLI compatibility are verified. |
-| Workflow integration | This document and `workflow/docs/plans/2026-12-23-addon-platform.md` | `implemented` | Ordered runtime/API/provider installation and the workflow-cli Generic journey are verified on kind. |
+| Workflow integration | This document and `workflow/docs/plans/2026-12-23-addon-platform.md` | `implemented` | Bundle-only source provisioning, real offline packaging, ordered installation, and the workflow-cli Generic journey are verified on kind, including a nondefault registry override. |
 | AWS provider | Provider-specific service design required | `not implemented` | Initial services are not selected. |
 | Alibaba Cloud provider | Provider-specific service design required | `not implemented` | Initial services and verified namespaced provider version are not selected. |

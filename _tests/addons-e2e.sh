@@ -12,7 +12,7 @@ ADDONS_E2E_VERSIONS_FILE=${ADDONS_E2E_VERSIONS_FILE:-$E2E_REPO_ROOT/addons/versi
 ADDON_API_ROOT=${ADDON_API_ROOT:-$E2E_REPO_ROOT/../api}
 ADDON_RUNTIME_ROOT=${ADDON_RUNTIME_ROOT:-$E2E_REPO_ROOT/../runtime}
 ADDON_PROVIDER_HELM_ROOT=${ADDON_PROVIDER_HELM_ROOT:-$E2E_REPO_ROOT/../provider-helm}
-ADDONS_E2E_RUNTIME_TEST_IMAGE=${ADDONS_E2E_RUNTIME_TEST_IMAGE:-registry.drycc.cc/drycc/runtime-test:latest}
+ADDONS_E2E_RUNTIME_DEPENDENCIES=${ADDONS_E2E_RUNTIME_DEPENDENCIES:-$E2E_REPO_ROOT/_tests/fixtures/runtime-dependencies}
 ADDONS_E2E_REGISTRY_CREATED=0
 ADDONS_E2E_CROSSPLANE_REPOSITORY_PID=
 ADDONS_E2E_CROSSPLANE_REPOSITORY_URL=
@@ -36,28 +36,32 @@ addons_e2e_load_versions() {
   ADDONS_E2E_PROVIDER_HELM_VERSION=$PROVIDER_HELM_VERSION
 }
 
-addons_e2e_extract_runtime_dependencies() {
+addons_e2e_stage_runtime_dependencies() {
   local destination=$1
-  require_cmd podman tar make helm python3
-  if ! podman image exists "$ADDONS_E2E_RUNTIME_TEST_IMAGE"; then
-    # Provision through the repository's normal image build. These are explicit
-    # local acceptance values, not defaults for CI-injected build variables.
-    make -C "$ADDON_RUNTIME_ROOT" podman-build-test \
-      TEST_IMAGE="$ADDONS_E2E_RUNTIME_TEST_IMAGE" \
-      DEV_REGISTRY=registry.drycc.cc CODENAME=latest
-  fi
-  mkdir -p "$destination"
-  podman run --rm --entrypoint sh "$ADDONS_E2E_RUNTIME_TEST_IMAGE" \
-    -c 'tar -C /opt/runtime-test-dependencies -cf - .' \
-    | tar -C "$destination" -xf -
+  require_cmd tar make helm python3 sha256sum
+  local source=${ADDONS_E2E_RUNTIME_DEPENDENCIES%/}
+  [ -r "$source/SHA256SUMS" ] \
+    || fail "runtime dependency checksums are not readable: $source/SHA256SUMS"
   local relative
   for relative in \
     crossplane-2.5.0.tgz \
     crds/pkg.crossplane.io_providers.yaml \
     crds/pkg.crossplane.io_deploymentruntimeconfigs.yaml \
     crds/pkg.crossplane.io_functions.yaml; do
-    [ -s "$destination/$relative" ] \
-      || fail "$ADDONS_E2E_RUNTIME_TEST_IMAGE did not contain $relative"
+    [ -s "$source/$relative" ] \
+      || fail "tracked runtime dependency is missing: $source/$relative"
+  done
+  (
+    cd "$source"
+    sha256sum -c SHA256SUMS
+  ) || fail "tracked runtime dependencies failed SHA-256 validation"
+  mkdir -p "$destination/crds"
+  for relative in \
+    crossplane-2.5.0.tgz \
+    crds/pkg.crossplane.io_providers.yaml \
+    crds/pkg.crossplane.io_deploymentruntimeconfigs.yaml \
+    crds/pkg.crossplane.io_functions.yaml; do
+    cp "$source/$relative" "$destination/$relative"
   done
 }
 
@@ -134,7 +138,8 @@ addons_e2e_build_runtime_chart() {
   local repository="$E2E_TMP/crossplane-repository"
   local build_root="$E2E_TMP/runtime-offline"
   rm -rf "$repository" "$build_root"
-  addons_e2e_extract_runtime_dependencies "$repository"
+  ADDONS_E2E_RUNTIME_PACKAGE=
+  addons_e2e_stage_runtime_dependencies "$repository"
   addons_e2e_start_crossplane_repository "$repository"
   local status=0
   (
@@ -270,17 +275,17 @@ scenario_addons() {
 addons_e2e_scenario() {
   cli_env
   addons_e2e_start_registry
-  addons_e2e_build_and_push_charts \
-    "oci://127.0.0.1:$ADDONS_E2E_REGISTRY_LOCAL_PORT/$ADDONS_E2E_CHANNEL"
-  addons_e2e_install_chart_stack \
-    "oci://127.0.0.1:$ADDONS_E2E_REGISTRY_LOCAL_PORT/$ADDONS_E2E_CHANNEL" \
-    "oci://chart-registry.$ADDONS_E2E_REGISTRY_NAMESPACE.svc:5000/$ADDONS_E2E_CHANNEL"
+  local pull_root="oci://127.0.0.1:$ADDONS_E2E_REGISTRY_LOCAL_PORT/$ADDONS_E2E_CHANNEL"
+  local provider_repository="oci://chart-registry.$ADDONS_E2E_REGISTRY_NAMESPACE.svc:5000/$ADDONS_E2E_CHANNEL"
+  addons_e2e_build_and_push_charts "$pull_root"
+  addons_e2e_install_chart_stack "$pull_root" "$provider_repository"
 
   platform_cli_endpoint
   BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
     python3 "$E2E_REPO_ROOT/_tests/addons_e2e_client.py" \
       --app "$ADDONS_E2E_APP" --addon "$ADDONS_E2E_ADDON" \
-      --workdir "$E2E_TMP/addons-client"
+      --workdir "$E2E_TMP/addons-client" \
+      --provider-repository "$provider_repository"
   stop_port_forward
   log "Addon CLI journey passed for $ADDONS_E2E_APP/$ADDONS_E2E_ADDON"
 }
