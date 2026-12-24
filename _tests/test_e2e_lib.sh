@@ -1746,8 +1746,8 @@ platform_values_match_library() {
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  password: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  password: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
-  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-core.yaml" | grep -qx '  replicas: 1' || return 1
-  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-extended.yaml" | grep -qx '  replicas: 1' || return 1
+  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-core.yaml" | grep -qx '  replicas: 3' || return 1
+  sed -n '/^valkey:$/,/^$/p' "$SCRIPT_DIR/values-extended.yaml" | grep -qx '  replicas: 3' || return 1
   local profile
   for profile in core extended; do
     sed -n '/^quickwit:$/,/^$/p' "$SCRIPT_DIR/values-$profile.yaml" | grep -qx '  imagePullPolicy: IfNotPresent' || return 1
@@ -1818,7 +1818,7 @@ generate_install_values_injects_runtime_password() {
   [ "$(stat -c %a "$dir/values.yaml")" = "600" ] || return 1
   grep -qx '  adminPassword: "e2e-runtime-Passw0rd"' "$dir/values.yaml" || return 1
   grep -qx '  password: ""' "$dir/values.yaml" || return 1
-  # Single-replica kind wiring retains the chart-generated password and proxy.
+  # Three-replica kind wiring retains the chart-generated password and proxy.
   ! grep -q '__E2E_VALKEY_PASSWORD__\|valkeyUrl:' "$dir/values.yaml" || return 1
   [ "$(grep -c '^passport:$' "$dir/values.yaml")" -eq 1 ] || return 1
   # The tracked file keeps only the empty placeholder.
@@ -5840,7 +5840,7 @@ try:
             "charts/runtime/Chart.yaml",
         ),
         "provider-helm": (
-            "143cca99402cfd727616ac8662bf133e39d2f91d",
+            "92c45f14f54dcb014a8c03d77f73abe462424f95",
             "charts/provider-helm/Chart.yaml",
         ),
     }

@@ -306,12 +306,10 @@ create <fixture-path> <ref>` only when `<ref>` identifies the reviewed source
 revision; `git bundle list-heads` and the clean-workspace provisioning test
 must confirm that exact revision.
 
-The test profiles currently run one Valkey replica. The multi-replica HAProxy
-configuration assigns `weight 0` to every backend and was reproduced closing
-client connections with `<NOSRV>`; one replica retains the normal chart-generated
-password and proxy path without that failure. This keeps the install scenario
-independent of the component bug, but deliberately does not test Sentinel
-failover.
+The test profiles run three Valkey replicas and exercise the chart's
+Sentinel/HAProxy path. The Valkey component E2E owns controlled and forced
+failover scenarios; the platform install verifies multi-replica readiness and
+client access rather than duplicating those scenarios.
 
 ## Environment variables
 

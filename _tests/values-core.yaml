@@ -65,13 +65,11 @@ quickwit:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # The multi-replica HAProxy configuration can close every client connection
-  # with <NOSRV>. One server is sufficient on disposable single-node kind and
-  # keeps the normal chart-generated password and proxy path working. Sentinel
-  # failover is outside this install scenario's scope.
+  # Exercise the chart's three-node Sentinel/HAProxy path. Controlled failover
+  # coverage belongs to the Valkey component E2E, not this install scenario.
   username: default
   password: ""
-  replicas: 1
+  replicas: 3
   persistence:
     enabled: false
 

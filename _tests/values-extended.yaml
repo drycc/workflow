@@ -44,11 +44,11 @@ controller:
 
 valkey:
   imagePullPolicy: IfNotPresent
-  # Single-replica workaround for the multi-replica HAProxy <NOSRV> failure;
-  # values-core.yaml explains the scope. The chart generates the password.
+  # Use the chart's three-node Sentinel/HAProxy topology. The chart generates
+  # the password; controlled failover belongs to the Valkey component E2E.
   username: default
   password: ""
-  replicas: 1
+  replicas: 3
   persistence:
     enabled: false
 
