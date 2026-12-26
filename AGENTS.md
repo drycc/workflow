@@ -492,6 +492,29 @@ local-development bridge; publish steps override it with the injected
 Makefile default. The fluentbit and pack-images repositories are the reference
 implementations.
 
+## Brand Identity and Console Visual System
+
+Canonical brand assets live in `drycc/.github/assets/` (`../drycc-github/assets/`):
+the mark, favicon, 1280x320 banner, 1200x630 social-preview PNG, and generated
+460x460 avatar PNG. The website that consumes the mark, favicon, and banner
+keeps byte-identical copies under `../website/static/img/`.
+
+The website dark visual system (`../website/sass/_site.scss` and
+`_typography.scss`) is the baseline for Passport and Dashboard console surfaces.
+Consoles define semantic Tailwind tokens matching the website canvas, surface,
+line, ink, brand blue, and emerald values, self-host Open Sans and Fira Mono
+with their upstream license texts (Open Sans Apache-2.0, Fira Mono OFL-1.1), and keep the documented accessibility
+overrides: solid primary buttons use `#2563eb`/`#1d4ed8`, and `#737373` is
+reserved for disabled or decorative text. Do not introduce a second theme or
+repaint legacy logos.
+
+Favicon assets are Vite-processed from `src/assets/icons/` so production emits
+them under `STATIC_URL` `/assets/` rather than unserved root `public/` paths.
+Component repositories own their local migration/test design and `AGENTS.md`
+rules; the cross-repository contract and subsystem registry live in
+`docs/specs/2026-12-27-drycc-brand-refresh-design.md`. Publishing assets or
+uploading organization avatars to GitHub requires explicit authorization.
+
 ## Common Mistakes to Avoid
 
 - Do not write historical narratives (retired components, superseded
