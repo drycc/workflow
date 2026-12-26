@@ -1384,6 +1384,10 @@ create_workspace() {
   local workspace=${1:-$E2E_CLI_WORKSPACE}
   local email=${2:-$E2E_CLI_EMAIL}
   local cli="$E2E_REPO_ROOT/_tests/cli.sh"
+  # The port-forward can die between token seeding and workspace creation.
+  # Re-establish it before the first mutating API call rather than failing the
+  # whole platform run on a transient connection refusal.
+  platform_cli_endpoint
   if "$cli" workspaces info "$workspace" > /dev/null 2>&1; then
     log "reuse workspace $workspace"
   else

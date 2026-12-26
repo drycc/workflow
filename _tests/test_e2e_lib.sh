@@ -2930,6 +2930,7 @@ EOF
   (
     export E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
     export CALL_LOG="$tmp/calls" WORKSPACE_STATE="$tmp/exists"
+    platform_cli_endpoint() { :; }
     create_workspace e2e01 || exit 1
     [ "$DRYCC_WORKSPACE" = e2e01 ] || exit 1
     create_workspace e2e01 || exit 1
@@ -2939,8 +2940,37 @@ EOF
   [ "$(grep -c '^cli workspaces create e2e01 --email e2e@example.test$' "$tmp/calls")" -eq 1 ]
 }
 
+create_workspace_reconnects_endpoint_before_creating() {
+  local root="$TEST_TMP/workspace-reconnect-root"
+  local tmp="$TEST_TMP/workspace-reconnect-tmp"
+  mkdir -p "$root/_tests" "$tmp"
+  cat > "$root/_tests/cli.sh" << 'EOF'
+#!/usr/bin/env bash
+printf 'cli %s\n' "$*" >> "$CALL_LOG"
+case "$*" in
+  'workspaces info e2e01') [ -f "$WORKSPACE_STATE" ] ;;
+  'workspaces create e2e01 --email e2e@example.test')
+    : > "$WORKSPACE_STATE"
+    printf 'done, created e2e01\n'
+    ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$root/_tests/cli.sh"
+  (
+    export E2E_REPO_ROOT="$root" E2E_TMP="$tmp"
+    export CALL_LOG="$tmp/calls" WORKSPACE_STATE="$tmp/exists"
+    export ENDPOINT_CALLS=0
+    platform_cli_endpoint() { ENDPOINT_CALLS=$((ENDPOINT_CALLS + 1)); }
+    create_workspace e2e01 || exit 1
+    [ "$ENDPOINT_CALLS" -ge 1 ] || exit 1
+  ) > /dev/null 2>&1 || return 1
+}
+
 check "seed_admin_token exports but never logs the Controller token" \
   seed_admin_token_exports_token_without_printing_it
+check "create_workspace reconnects the endpoint before creating" \
+  create_workspace_reconnects_endpoint_before_creating
 check "create_workspace creates an absent workspace once and exports it" \
   create_workspace_creates_once_and_exports_selection
 
@@ -3064,6 +3094,7 @@ EOF
     platform_cli_endpoint \
     seed_admin_token \
     'cli whoami' \
+    platform_cli_endpoint \
     'cli workspaces info e2e01' \
     'cli workspaces create e2e01 --email e2e@example.test')" ]
 }
