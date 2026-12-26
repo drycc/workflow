@@ -5832,15 +5832,15 @@ try:
             )
     expected = {
         "api": (
-            "e7a979f7c756113f3c901aeafba87ec51a16f23f",
+            "27054e27a38df986a09020f083db4260c9976daa",
             "charts/api/Chart.yaml",
         ),
         "runtime": (
-            "e2296354ec2bf7d12c56b5ef5d7b3e6cf3072541",
+            "e3b5a31839b6a66f085d5c63d9b40d5a13c9c52b",
             "charts/runtime/Chart.yaml",
         ),
         "provider-helm": (
-            "92c45f14f54dcb014a8c03d77f73abe462424f95",
+            "bff1419a2ed79fbfeb3c873ee413c58c8d44ebd3",
             "charts/provider-helm/Chart.yaml",
         ),
     }

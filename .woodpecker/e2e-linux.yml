@@ -11,14 +11,14 @@ steps:
   image: bash
   commands:
   - git clone --no-checkout _tests/fixtures/addon-sources/api.bundle ../api
-  - git -C ../api checkout --detach e7a979f7c756113f3c901aeafba87ec51a16f23f
-  - 'test "$(git -C ../api rev-parse HEAD)" = e7a979f7c756113f3c901aeafba87ec51a16f23f'
+  - git -C ../api checkout --detach 27054e27a38df986a09020f083db4260c9976daa
+  - 'test "$(git -C ../api rev-parse HEAD)" = 27054e27a38df986a09020f083db4260c9976daa'
   - git clone --no-checkout _tests/fixtures/addon-sources/runtime.bundle ../runtime
-  - git -C ../runtime checkout --detach e2296354ec2bf7d12c56b5ef5d7b3e6cf3072541
-  - 'test "$(git -C ../runtime rev-parse HEAD)" = e2296354ec2bf7d12c56b5ef5d7b3e6cf3072541'
+  - git -C ../runtime checkout --detach e3b5a31839b6a66f085d5c63d9b40d5a13c9c52b
+  - 'test "$(git -C ../runtime rev-parse HEAD)" = e3b5a31839b6a66f085d5c63d9b40d5a13c9c52b'
   - git clone --no-checkout _tests/fixtures/addon-sources/provider-helm.bundle ../provider-helm
-  - git -C ../provider-helm checkout --detach 92c45f14f54dcb014a8c03d77f73abe462424f95
-  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = 92c45f14f54dcb014a8c03d77f73abe462424f95'
+  - git -C ../provider-helm checkout --detach bff1419a2ed79fbfeb3c873ee413c58c8d44ebd3
+  - 'test "$(git -C ../provider-helm rev-parse HEAD)" = bff1419a2ed79fbfeb3c873ee413c58c8d44ebd3'
   when:
     event:
     - push
