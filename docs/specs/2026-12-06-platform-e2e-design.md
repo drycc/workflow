@@ -161,7 +161,7 @@ removed; this suite replaces it inside the repository that owns integration.
     kernel denies NFS mounts outside the initial user namespace
     (`mount.nfs4: Operation not permitted`), so they cannot run on rootless
     kind. They need a rootful host.
-  - The platform's own `s3.csi.drycc.cc` driver: node-only, no provisioner;
+  - The platform's own `s3.csi.drycc.dev` driver: node-only, no provisioner;
     the Controller's `oss` volume type hand-builds a static PV/PVC, so it
     cannot serve the `csi` volume type's dynamic claim.
   - Longhorn: the production choice, but it is a distributed block store and
@@ -232,7 +232,7 @@ Mountpoint S3 CSI driver. On kind the suite makes these substitutions:
 | Envoy Gateway | installed identically | required for app routing |
 | cert-manager | installed identically in core and extended | every profile serves HTTPS; app creation reconciles an Issuer even with the self-signed issuer; the extended profile covers the ACME issuer |
 | Longhorn (RWX `csi` volumes) | `yandex-cloud/k8s-csi-s3` (GeeseFS) + the platform's RustFS, StorageClass `s3-rwx` | dynamic RWX CSI over FUSE; works on rootless kind |
-| Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.cc` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.cc`; Mountpoint is not referenced |
+| Mountpoint S3 CSI (`oss` volumes) | not installed; the `storage` chart's `s3.csi.drycc.dev` driver provides `oss` volumes | the Controller's `oss` PV template targets `s3.csi.drycc.dev`; Mountpoint is not referenced |
 
 The Controller creates a `Gateway/<app>` in the app namespace for each app.
 Because that Gateway uses the `eg` GatewayClass and the class references the
@@ -266,7 +266,7 @@ checkout, because CI clones only this repository:
 - Otherwise, if `../workflow-cli` exists and the host has Go, the binary is
   built from that working tree.
 - Otherwise the published CLI image
-  `registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64` is pulled and the
+  `registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64` is pulled and the
   binary is extracted from `/usr/local/bin/drycc` (the CI path).
 
 The CLI drives the journey. Direct `curl` is used only for assertions the CLI

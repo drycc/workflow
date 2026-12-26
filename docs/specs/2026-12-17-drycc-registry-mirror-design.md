@@ -3,25 +3,25 @@
 ## Intent
 
 Use Drycc-operated pull-through mirrors for installation and build-time image
-retrieval while preserving the distinct role of `registry.drycc.cc` as the
+retrieval while preserving the distinct role of `registry.drycc.dev` as the
 component publication registry. Remove dependencies on third-party mirror
 allowlists and make GHCR available through the same configuration.
 
 ## Registry Roles
 
-- `registry.drycc.cc` publishes Drycc component images. It is not the generic
+- `registry.drycc.dev` publishes Drycc component images. It is not the generic
   build acceleration endpoint.
-- `m.drycc.cc` accelerates pulls from Docker Hub, Quay, GCR, `registry.k8s.io`,
-  and GHCR through one path-style host: `https://m.drycc.cc/v2/<registry>/...`.
+- `m.drycc.dev` accelerates pulls from Docker Hub, Quay, GCR, `registry.k8s.io`,
+  and GHCR through one path-style host: `https://m.drycc.dev/v2/<registry>/...`.
   The upstream registry remains the final fallback.
 
 ## Goals
 
 - Prefer each Drycc mirror before its upstream registry in `configure_registry`.
 - Add `ghcr.io` to the containerd mirror configuration.
-- Use `oci://m.drycc.cc/docker.io/envoyproxy` for CN Envoy Gateway chart
+- Use `oci://m.drycc.dev/docker.io/envoyproxy` for CN Envoy Gateway chart
   installation while retaining `oci://docker.io/envoyproxy` outside CN mode.
-- Use `m.drycc.cc/docker.io` as the imagebuilder pack/Podman build mirror;
+- Use `m.drycc.dev/docker.io` as the imagebuilder pack/Podman build mirror;
   do not change component publication to another registry.
 - Replace the archived MinIO Client with the pinned `rclone/rclone:1.76.1`
   image for the JuiceFS bucket Job, configured entirely through environment
@@ -44,7 +44,7 @@ allowlists and make GHCR available through the same configuration.
 2. **Use upstream registries directly (rejected).** Measured direct GHCR and
    Docker Hub pulls are unreliable in the target environment.
 3. **Publish a dedicated internal rclone image (rejected).** The official
-   multi-architecture image already works through `m.drycc.cc`, so a
+   multi-architecture image already works through `m.drycc.dev`, so a
    new build and publication lifecycle would add unnecessary maintenance.
 
 ## Design
@@ -56,7 +56,7 @@ endpoints remain.
 The Envoy chart URL uses the Drycc Docker mirror in CN mode. The imagebuilder
 `[[registry.mirror]] location` also uses the Drycc Docker mirror because it is
 strictly a pack/Podman build acceleration setting; component publication stays
-on `registry.drycc.cc`.
+on `registry.drycc.dev`.
 
 The bucket Job uses `ghcr.io/rclone/rclone:1.76.1` and runs
 `rclone mkdir rustfs:<bucket>`. Its environment defines the S3 type, provider,
@@ -69,8 +69,8 @@ endpoint, credentials from `storage-creds`, and path-style addressing. No
   generated registry and Job manifests.
 - The full Workflow shell suite and shell syntax checks must pass.
 - Live evidence must show both Envoy charts render through
-  `m.drycc.cc/docker.io` and rclone pulls and repeated bucket creation work
-  through the `m.drycc.cc` GHCR path.
+  `m.drycc.dev/docker.io` and rclone pulls and repeated bucket creation work
+  through the `m.drycc.dev` GHCR path.
 - No live cluster reconfiguration is required for this change.
 
 ## Subsystem Registry

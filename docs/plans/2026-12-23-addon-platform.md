@@ -15,7 +15,7 @@
 - The Addons repositories are `api`, `runtime`, `provider-helm`, `provider-aws`, and `provider-aliyun`; each publishes exactly one chart named after the repository.
 - Controller REST fields stay snake_case and provider XR fields stay camelCase. Controller contains no cloud-specific branches.
 - All tracked text and commit messages are English. Tests are hermetic and real cloud services require separate authorization.
-- Addon XRs use `addons.drycc.cc/v1`, Namespaced scope, explicit plural, and complete parameter replacement.
+- Addon XRs use `addons.drycc.dev/v1`, Namespaced scope, explicit plural, and complete parameter replacement.
 - Workflow installs `runtime`, waits for Crossplane, functions, and all configured upstream Providers to become healthy, then installs `api`, followed by provider catalogs.
 - No per-service OCI artifacts, chart-specific tags, floating versions, build-time source edits, ignored lint failures, or default `cluster-admin`.
 - Kind runs only on `type: e2e` agents. Registry injection follows `../workflow/AGENTS.md`.
@@ -55,7 +55,7 @@
 - Create: `api/conformance/`, `api/tests/`, `api/Makefile`, `api/AGENTS.md`, and CI workflows.
 
 **Interfaces:**
-- Publishes chart `api` and the only `addonclasses.addons.drycc.cc` CRD.
+- Publishes chart `api` and the only `addonclasses.addons.drycc.dev` CRD.
 - Requires `targetResource.apiVersion`, `kind`, and `plural`; class name is `kind.lower()`.
 - Exposes a local conformance command that validates provider class files and rendered manifests without network access.
 

@@ -222,7 +222,7 @@ Read each project's own `AGENTS.md` before modifying it.
 | `../pack-images` | Builds and publishes the Cloud Native Buildpacks base images for buildpack app builds. |
 | `../stacks` | Compiles binary stack packages on demand; a `<stack>@<version>` git tag is a build request. |
 | `../samples` | Sample implementations of core components for learning and testing. |
-| `../status` | Uptime monitor and status page for drycc.cc, powered by Upptime. |
+| `../status` | Uptime monitor and status page for drycc.dev, powered by Upptime. |
 | `../website` | Documentation website (Hugo/Docsy); content is bilingual English and Chinese by design. |
 | `../resources` | Standalone Kubernetes Service Catalog (svcat) resource manager extracted from the Controller. |
 | `../containers` | Drycc Addons containerized application images. |
@@ -366,7 +366,7 @@ it. Keep these constraints when changing the suite or the wiring it covers:
   per-app Gateways.
 - Dynamic RWX volumes use `yandex-cloud/k8s-csi-s3` (GeeseFS) backed by the
   platform's RustFS (`s3-rwx` StorageClass). NFS cannot be mounted on rootless
-  kind (`FS_USERNS_MOUNT`), and the platform's own `s3.csi.drycc.cc` driver has
+  kind (`FS_USERNS_MOUNT`), and the platform's own `s3.csi.drycc.dev` driver has
   no provisioner, so neither can serve the Controller's `csi` volume type
   there. GeeseFS must run with `--no-systemd`.
 - The on-cluster app image is `127.0.0.1:5555/<app>/<app>:git-<sha>` by design:
@@ -395,13 +395,13 @@ it. Keep these constraints when changing the suite or the wiring it covers:
 ## Build and Release
 
 Pushing to GitHub triggers automatic builds via Woodpecker
-(https://woodpecker.drycc.cc). Every component repository builds and publishes
+(https://woodpecker.drycc.dev). Every component repository builds and publishes
 its own chart on push; tag builds publish versioned charts to
-`oci://registry.drycc.cc/drycc/charts/{name}` (non-tag builds use
+`oci://registry.drycc.dev/drycc/charts/{name}` (non-tag builds use
 `drycc/charts-testing`) and release assets to GitHub. Infrastructure charts
 (Cilium, MetalLB, cert-manager, Envoy Gateway) are not mirrored into the Drycc
 registry: the installer pulls them from their upstream OCI registries at a
-pinned version, using `oci://m.drycc.cc/quay.io/...` when
+pinned version, using `oci://m.drycc.dev/quay.io/...` when
 `INSTALL_DRYCC_MIRROR=cn`.
 
 The formal stable-release process — version matrix derivation, component
@@ -439,7 +439,7 @@ repository and every sibling component repository:
   another registry or codename.
 - Never constrain either variable to a fixed set of values; do not validate it
   against a list of codenames or registry hosts.
-- Never hardcode `registry.drycc.cc` or a codename such as `trixie` where the
+- Never hardcode `registry.drycc.dev` or a codename such as `trixie` where the
   injected variable should flow: production Dockerfile `FROM` lines, image
   builds, and e2e component image references use `${DEV_REGISTRY}` and
   `${CODENAME}` as appropriate. Development tooling references use

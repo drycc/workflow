@@ -52,8 +52,8 @@ plans, Compositions, and tests; they do not have separate OCI artifacts.
 
 ### 4.1 AddonClass
 
-`addonclasses.addons.drycc.cc` is a cluster-scoped
-`addons.drycc.cc/v1` resource owned exclusively by the `api` chart.
+`addonclasses.addons.drycc.dev` is a cluster-scoped
+`addons.drycc.dev/v1` resource owned exclusively by the `api` chart.
 
 Its `spec.targetResource` contains required `apiVersion`, `kind`, and `plural`
 fields. `metadata.name` equals `kind.lower()` for the current Controller class
@@ -74,7 +74,7 @@ then `1`.
 
 ### 4.2 Composite resources
 
-Addon XRs are namespaced `addons.drycc.cc/v1` resources created in the App
+Addon XRs are namespaced `addons.drycc.dev/v1` resources created in the App
 namespace. Their spec contains `defaults`, `parameters`, and `overrides`.
 Backends merge these maps in that order, from lowest to highest priority.
 

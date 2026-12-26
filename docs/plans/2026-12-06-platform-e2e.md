@@ -20,7 +20,7 @@
   Gateway and before the umbrella, matching `install.sh`. The suite discovered
   that app creation reconciles an Issuer even with the self-signed issuer.
   TLS enablement remains extended.
-- Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (chart 0.43.7, GeeseFS mounter) backed by the platform's RustFS, with a `s3-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. NFS (`csi-driver-nfs`, in-tree `nfs`) cannot mount on rootless kind; the platform's own `s3.csi.drycc.cc` has no provisioner. Do not use Longhorn on kind.
+- Longhorn is replaced by `yandex-cloud/k8s-csi-s3` (chart 0.43.7, GeeseFS mounter) backed by the platform's RustFS, with a `s3-rwx` StorageClass, because the Controller's `csi` volume type requests `ReadWriteMany`. NFS (`csi-driver-nfs`, in-tree `nfs`) cannot mount on rootless kind; the platform's own `s3.csi.drycc.dev` has no provisioner. Do not use Longhorn on kind.
 - Cilium and MetalLB are not installed; kindnet and port-forwarding provide the same platform behavior for this journey.
 - Envoy Gateway is installed outside the umbrella (standard CRDs + `GatewayNamespace` mode + `GatewayClass/eg` + `EnvoyProxy/eg` ClusterIP); no MetalLB.
 - The kind node's containerd treats `127.0.0.1:5555` as HTTP, and the harness adds a CoreDNS rewrite for `drycc-passport.<platformDomain>`.
@@ -68,7 +68,7 @@
 - Modify: `_tests/platform-e2e.sh` (register `install`)
 
 **Interfaces:**
-- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.cc/drycc/charts-testing` by default), remove only the fluentbit/grafana/victoriametrics dependency entries and their `.tgz` files from `charts/` for core, retain Quickwit, and run `helm dependency update`.
+- `generate_umbrella`: copy `charts/workflow` to `$E2E_TMP/umbrella`, replace `{{repository}}` with the Drycc charts OCI URL (`oci://registry.drycc.dev/drycc/charts-testing` by default), remove only the fluentbit/grafana/victoriametrics dependency entries and their `.tgz` files from `charts/` for core, retain Quickwit, and run `helm dependency update`.
 - `install_umbrella`: `helm upgrade --install drycc $E2E_TMP/umbrella -n drycc --values ... --wait --timeout 30m`.
 - `add_passport_dns`: rewrite `drycc-passport.<platformDomain>` to `drycc-passport.drycc.svc.cluster.local` in the CoreDNS Corefile and restart CoreDNS; assert the name resolves from a pod.
 - `install_rwx_storage`: after the umbrella is Ready, read `storage-creds`, install `csi-s3` 0.43.7 from `https://yandex-cloud.github.io/k8s-csi-s3/charts` with `_tests/csi-s3.yaml` (StorageClass `s3-rwx`, `mounter: geesefs`, options `--memory-limit 512 --dir-mode 0777 --file-mode 0666 --no-systemd`, endpoint `http://drycc-storage.drycc.svc:9000`, access/secret keys injected at runtime), preload its images, wait for the provisioner and node DaemonSet, then prove a ReadWriteMany claim binds and is cleaned up.
@@ -90,11 +90,11 @@
 - Modify: `_tests/platform-e2e.sh` (register `seed-cli`, `create-config`; install cert-manager before the umbrella)
 
 **Interfaces:**
-- `acquire_cli`: use `CLI_BIN`; else build `../workflow-cli` if it exists and Go is present; else pull `registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64` and extract `/usr/local/bin/drycc`. Record the resolved source and binary hash.
+- `acquire_cli`: use `CLI_BIN`; else build `../workflow-cli` if it exists and Go is present; else pull `registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64` and extract `/usr/local/bin/drycc`. Record the resolved source and binary hash.
 - `seed_admin_token`: `manage.py shell` in the Controller pod to get/create the admin user and Token.
 - `create_workspace`: `drycc workspaces create <workspace> --email ...`; export `DRYCC_WORKSPACE`.
 - `cli.sh`: runs `drycc` with `DRYCC_ENDPOINT`/`DRYCC_TOKEN`/`DRYCC_WORKSPACE`, `LANG=C`, and a profile file under `$E2E_TMP`.
-- `install_cert_manager`: install `oci://registry.drycc.cc/charts-testing/cert-manager` in namespace `cert-manager` with `--create-namespace`, `clusterResourceNamespace=drycc`, `config.gatewayAPI.enabled=true`, `crds.enabled=true`, and `--wait`; preload its rendered images before the umbrella.
+- `install_cert_manager`: install `oci://registry.drycc.dev/charts-testing/cert-manager` in namespace `cert-manager` with `--create-namespace`, `clusterResourceNamespace=drycc`, `config.gatewayAPI.enabled=true`, `crds.enabled=true`, and `--wait`; preload its rendered images before the umbrella.
 - `seed-cli`: `drycc whoami` succeeds.
 - `create-config`: `drycc create <app> --no-remote`; assert the app namespace; `drycc config set KEY=value`; `drycc config` shows it. `drycc volumes add data 1G` (default `csi` type on `s3-rwx`) creates a `ReadWriteMany` PVC that becomes Bound; `drycc volumes info data` records the csi volume without mounting it. The app is kept for the build scenario; `scale-destroy-rwx` destroys it. The suite discovered that `volumes mount` requires a build and its `web` ptype, so the mount moves to Task 4.
 

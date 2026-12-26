@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 VERSIONS_FILE="${ADDONS_VERSIONS_FILE:-$SCRIPT_DIR/addons/versions.env}"
-CHARTS_URL="${ADDONS_CHARTS_URL:-oci://registry.drycc.cc/drycc-addons/charts}"
+CHARTS_URL="${ADDONS_CHARTS_URL:-oci://registry.drycc.dev/drycc-addons/charts}"
 NAMESPACE="${ADDONS_NAMESPACE:-crossplane-system}"
 HELM_TIMEOUT="${ADDONS_HELM_TIMEOUT:-15m}"
 HEALTH_TIMEOUT="${ADDONS_HEALTH_TIMEOUT:-10m}"
@@ -170,7 +170,7 @@ helm upgrade --install drycc-addons-api "$CHARTS_URL/api" \
   --version "$API_VERSION" \
   --namespace "$NAMESPACE" --create-namespace \
   --wait --timeout "$HELM_TIMEOUT" "${PLAIN_HTTP_ARGS[@]}"
-kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.cc \
+kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.dev \
   --timeout "$HEALTH_TIMEOUT"
 
 for provider in "${PROVIDERS[@]}"; do

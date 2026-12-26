@@ -22,7 +22,7 @@ Design: `docs/specs/2026-12-06-platform-e2e-design.md`.
   `--force-update` (set `CSI_S3_REPO_URL` to a mirror).
 - cert-manager comes from the upstream OCI release
   `oci://quay.io/jetstack/charts/cert-manager` (CN installs use
-  `oci://m.drycc.cc/quay.io/jetstack/charts/cert-manager`) and is installed
+  `oci://m.drycc.dev/quay.io/jetstack/charts/cert-manager`) and is installed
   with the same settings and pinned version as `install.sh`; set
   `CERT_MANAGER_CHART_URL` to a mirror when needed.
 
@@ -320,7 +320,7 @@ client access rather than duplicating those scenarios.
 | `E2E_KEEP` | `1` keeps the kind cluster and the run directory after the run (useful with failures). |
 | `E2E_ONLY` | Comma-separated scenario names to run instead of the profile list. |
 | `E2E_PRELOAD` | `0` skips preloading the chart images into kind (the node then needs registry egress). |
-| `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.cc/drycc/charts-testing`). |
+| `DRYCC_CHARTS_URL` | OCI repository for the component charts (default `oci://registry.drycc.dev/drycc/charts-testing`). |
 | `PLATFORM_HOSTS_FILE` | Hosts file the CLI resolves `drycc.<platformDomain>` through (default `/etc/hosts`); the harness appends the mapping and removes it on cleanup. |
 | `PLATFORM_TLS_LOCAL_PORT` | Local port for the platform data-plane port-forward the CLI uses (default `18443`). |
 | `CERT_MANAGER_CHART_URL` | Complete cert-manager chart (default `oci://quay.io/jetstack/charts/cert-manager`). |

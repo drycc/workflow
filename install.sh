@@ -9,8 +9,8 @@ ENVOY_GATEWAY_VERSION="${ENVOY_GATEWAY_VERSION:-v1.10.0}"
 CLUSTER_CIDR=${CLUSTER_CIDR:-"10.42.0.0/16"}
 SERVICE_CIDR=${SERVICE_CIDR:-"10.43.0.0/16"}
 CERTIFICATE_ISSUER="${CERTIFICATE_ISSUER:-selfSigned}"
-DRYCC_REGISTRY="${DRYCC_REGISTRY:-registry.drycc.cc}"
-DRYCC_CHARTS_URL=oci://registry.drycc.cc/drycc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
+DRYCC_REGISTRY="${DRYCC_REGISTRY:-registry.drycc.dev}"
+DRYCC_CHARTS_URL=oci://registry.drycc.dev/drycc/$([ "$CHANNEL" == "stable" ] && echo charts || echo charts-testing)
 
 # Infrastructure charts come from their upstream OCI registries, pinned to an
 # exact version so installs are reproducible. Helm has no registry-mirror
@@ -20,7 +20,7 @@ CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"
 METALLB_VERSION="${METALLB_VERSION:-0.16.2}"
 CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"
 if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-  quay_charts_url=oci://m.drycc.cc/quay.io
+  quay_charts_url=oci://m.drycc.dev/quay.io
 else
   quay_charts_url=oci://quay.io
 fi
@@ -89,7 +89,7 @@ function get_latest_github_release {
   local -A seen_tag_sets=()
 
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]]; then
-    base_url="https://mirrors.drycc.cc/${repo}"
+    base_url="https://mirrors.drycc.dev/${repo}"
   else
     base_url="https://github.com/${repo}"
   fi
@@ -127,7 +127,7 @@ function install_helm {
   version=$(get_latest_github_release "helm/helm" "^v[0-9]+\.[0-9]+\.[0-9]+$")
   tar_name="helm-${version}-linux-${ARCH}.tar.gz"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    helm_download_url="https://mirrors.drycc.cc/helm/${tar_name}"
+    helm_download_url="https://mirrors.drycc.dev/helm/${tar_name}"
   else
     helm_download_url="https://get.helm.sh/${tar_name}"
   fi
@@ -344,7 +344,7 @@ EOF
 function install_crun_runtime {
   echo -e "\\033[32m---> Start install crun runtime\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    crun_base_url="https://mirrors.drycc.cc/containers"
+    crun_base_url="https://mirrors.drycc.dev/containers"
   else
     crun_base_url="https://github.com/containers"
   fi
@@ -362,7 +362,7 @@ function install_crun_runtime {
 function install_kata_runtime {
   echo -e "\\033[32m---> Start install kata runtime\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    kata_base_url="https://mirrors.drycc.cc/kata-containers"
+    kata_base_url="https://mirrors.drycc.dev/kata-containers"
   else
     kata_base_url="https://github.com/kata-containers"
   fi
@@ -440,8 +440,8 @@ EOF
 
 # configure_registry writes container registry mirror configuration for k3s/containerd.
 # Only applies when INSTALL_DRYCC_MIRROR is set to "cn".
-# One host, m.drycc.cc, serves every upstream through its registry path segment
-# (https://m.drycc.cc/v2/<registry>/...). K3s rewrites never apply to the implicit
+# One host, m.drycc.dev, serves every upstream through its registry path segment
+# (https://m.drycc.dev/v2/<registry>/...). K3s rewrites never apply to the implicit
 # default endpoint, so the upstream registry remains the untouched fallback.
 function configure_registry {
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]]; then
@@ -450,27 +450,27 @@ function configure_registry {
 mirrors:
   docker.io:
     endpoint:
-    - "https://m.drycc.cc"
+    - "https://m.drycc.dev"
     rewrite:
       "^(.*)$": "docker.io/$1"
   quay.io:
     endpoint:
-    - "https://m.drycc.cc"
+    - "https://m.drycc.dev"
     rewrite:
       "^(.*)$": "quay.io/$1"
   gcr.io:
     endpoint:
-    - "https://m.drycc.cc"
+    - "https://m.drycc.dev"
     rewrite:
       "^(.*)$": "gcr.io/$1"
   registry.k8s.io:
     endpoint:
-    - "https://m.drycc.cc"
+    - "https://m.drycc.dev"
     rewrite:
       "^(.*)$": "registry.k8s.io/$1"
   ghcr.io:
     endpoint:
-    - "https://m.drycc.cc"
+    - "https://m.drycc.dev"
     rewrite:
       "^(.*)$": "ghcr.io/$1"
 EOF
@@ -488,7 +488,7 @@ function configure_k3s_mirrors {
   echo -e "\\033[32m---> Start configuring k3s mirrors\\033[0m"
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
     INSTALL_K3S_MIRROR="${INSTALL_DRYCC_MIRROR}"
-    k3s_install_url="https://mirrors.drycc.cc/get-k3s/"
+    k3s_install_url="https://mirrors.drycc.dev/get-k3s/"
     export INSTALL_K3S_MIRROR
   else
     k3s_install_url="https://get.k3s.io"
@@ -589,7 +589,7 @@ function install_juicefs {
   kubectl create namespace juicefs-system >/dev/null 2>&1 || true
 
   # JuiceFS CSI driver: no chart-managed StorageClass, no dashboard
-  helm repo add juicefs https://mirrors.drycc.cc/juicefs-charts
+  helm repo add juicefs https://mirrors.drycc.dev/juicefs-charts
   helm repo update
   helm_upgrade juicefs-csi-driver juicefs/juicefs-csi-driver \
     --set dashboard.enabled=false \
@@ -598,8 +598,8 @@ function install_juicefs {
 
   # TiDB Operator v2 from the mirrored GitHub release assets
   version=$(get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$")
-  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
-  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.dev/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.dev/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
 
   if [[ -n "${JUICEFS_CONFIG_FILE}" ]] ; then
     kubectl apply --server-side -f "${JUICEFS_CONFIG_FILE}"
@@ -866,7 +866,7 @@ function install_gateway() {
   # Official EG charts; helm has no registry-mirror mechanism (registries.yaml
   # only affects containerd image pulls), so the China mirror is explicit.
   if [[ "${INSTALL_DRYCC_MIRROR}" == "cn" ]] ; then
-    eg_charts_url=oci://m.drycc.cc/docker.io/envoyproxy
+    eg_charts_url=oci://m.drycc.dev/docker.io/envoyproxy
   else
     eg_charts_url=oci://docker.io/envoyproxy
   fi
@@ -980,10 +980,10 @@ function check_drycc {
   if [[ -z "${PLATFORM_DOMAIN}" ]] ; then
     echo -e "\\033[33m---> Please set the PLATFORM_DOMAIN variable.\\033[0m"
     echo -e "\\033[33m---> For example:\\033[0m"
-    echo -e "\\033[33m---> export PLATFORM_DOMAIN=drycc.cc\\033[0m"
+    echo -e "\\033[33m---> export PLATFORM_DOMAIN=drycc.dev\\033[0m"
     echo -e "\\033[33m---> And confirm that wildcard domain name resolution has been set.\\033[0m"
     echo -e "\\033[33m---> For example, the current server IP is 8.8.8.8\\033[0m"
-    echo -e "\\033[33m---> Please point *.drycc.cc to 8.8.8.8\\033[0m"
+    echo -e "\\033[33m---> Please point *.drycc.dev to 8.8.8.8\\033[0m"
     exit 1
   fi
 
@@ -1136,7 +1136,7 @@ imagebuilder:
     location = "registry-1.docker.io"
     [[registry.mirror]]
     prefix = "docker.io"
-    location = "m.drycc.cc/docker.io"
+    location = "m.drycc.dev/docker.io"
 EOF
   else
     cat << EOF > "/tmp/drycc-mirror-values.yaml"

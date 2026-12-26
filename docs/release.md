@@ -102,18 +102,18 @@ Condition 1 — the Woodpecker tag pipeline succeeded:
 
 ```bash
 # Resolve the repository id (anonymous access works).
-curl -s https://woodpecker.drycc.cc/api/repos/lookup/drycc/{repo} | jq .id
+curl -s https://woodpecker.drycc.dev/api/repos/lookup/drycc/{repo} | jq .id
 
 # Find the tag pipeline; match on event=tag and ref, not branch
 # (Woodpecker 3.x records branch as "main" for tag events).
-curl -s "https://woodpecker.drycc.cc/api/repos/{id}/pipelines?per_page=50" \
+curl -s "https://woodpecker.drycc.dev/api/repos/{id}/pipelines?per_page=50" \
   | jq -r '.[] | select(.event == "tag") | "\(.number) \(.ref) \(.status)"'
 ```
 
 Condition 2 — the chart exists in the registry:
 
 ```bash
-helm show chart oci://registry.drycc.cc/drycc/charts/{name} --version X.Y.Z
+helm show chart oci://registry.drycc.dev/drycc/charts/{name} --version X.Y.Z
 ```
 
 Note the OCI path: Harbor project `drycc`, repository `charts` (or
@@ -137,8 +137,8 @@ Each Addons repository publishes exactly one chart named after the repository:
 
 | Build | OCI chart reference | Package version |
 | --- | --- | --- |
-| Non-tag | `oci://registry.drycc.cc/drycc-addons/charts-testing/{repository}` | `1.0.0` |
-| Tag | `oci://registry.drycc.cc/drycc-addons/charts/{repository}` | `CI_COMMIT_TAG` without the leading `v` |
+| Non-tag | `oci://registry.drycc.dev/drycc-addons/charts-testing/{repository}` | `1.0.0` |
+| Tag | `oci://registry.drycc.dev/drycc-addons/charts/{repository}` | `CI_COMMIT_TAG` without the leading `v` |
 
 Tag packages use the tag version without its leading `v`. Both channels package,
 authenticate, and push directly without an existence check, so reruns may
@@ -173,7 +173,7 @@ Versions must never be ranges, wildcards, or `latest`.
 Verify each selected artifact at its exact matrix version before installation:
 
 ```bash
-helm show chart oci://registry.drycc.cc/drycc-addons/charts/{repository} \
+helm show chart oci://registry.drycc.dev/drycc-addons/charts/{repository} \
   --version X.Y.Z
 ```
 
@@ -222,7 +222,7 @@ and `publish` pipelines to succeed, then verify all of:
    show chart` is useless here — pull the package and read the lock:
 
    ```bash
-   helm pull oci://registry.drycc.cc/drycc/charts/workflow --version X.Y.Z \
+   helm pull oci://registry.drycc.dev/drycc/charts/workflow --version X.Y.Z \
      --destination /tmp/opencode/umbrella
    tar xzf /tmp/opencode/umbrella/workflow-X.Y.Z.tgz -C /tmp/opencode/umbrella
    grep -E '^- name|^  version' /tmp/opencode/umbrella/workflow/Chart.lock
@@ -254,58 +254,21 @@ gh release edit vX.Y.Z --repo drycc/workflow \
   --notes-file /tmp/opencode/workflow-notes.md
 ```
 
-## 9. Website release notes
+## 9. Website publication
 
-Generate the release notes in both languages:
+The `drycc/website` repository owns release-note content, site build and
+GitHub Pages deployment. Do not publish site output to a separate artifact
+repository.
 
-- `../website/content/en/blog/releases/vX.Y.Z.md`
-- `../website/content/zh-cn/blog/releases/vX.Y.Z.md` (same structure; the
-  historical zh-cn pages mirror the English content)
+After the workflow GitHub release exists, provide the website owner with the
+release version, version matrix and release notes. The website's own deploy
+workflow downloads the workflow and workflow-cli release assets, rewrites the
+CLI download links through `mirrors.drycc.dev`, and publishes the site through
+GitHub Pages.
 
-Format:
-
-```markdown
----
-title: Drycc Workflow vX.Y.Z
-date: YYYY-MM-DD
-description: New Drycc Workflow Release vX.Y.Z
----
-
-## Workflow ## vPRE -> vX.Y.Z
-
-#### Releases
-
-- {item} {pre} -> {next}
-...
-
-#### Features
-
-- [`sha7`](https://github.com/drycc/{repo}/commit/{sha}) ({repo}) - {subject}
-```
-
-For releases with major platform changes, precede the `#### Releases` section
-with an `## !IMPORTANT` section listing them (see the v1.8.1 note for the
-format).
-
-Commit and release the website with the same version (the release API
-creates the tag, which triggers the website publish pipeline):
-
-```bash
-git add content/en/blog/releases/vX.Y.Z.md \
-        content/zh-cn/blog/releases/vX.Y.Z.md
-git commit -m "chore(blog): add vX.Y.Z release note"
-git push origin main
-gh release create vX.Y.Z --target main \
-  --repo drycc/website \
-  --title "Drycc Workflow Release vX.Y.Z" \
-  --notes-file /tmp/opencode/workflow-notes.md
-```
-
-The website release must be created **after** the workflow GitHub release
-exists: the website publish pipeline downloads the workflow and
-workflow-cli release assets and republishes them through the download
-mirror. The website pipeline then pushes the built site to the
-`www.drycc.cc` repository.
+Before announcing the release, verify that the website deploy workflow
+succeeds and that the website and its release assets are available through
+`www.drycc.dev` and `mirrors.drycc.dev`.
 
 ## 10. Announce on GitHub Discussions
 

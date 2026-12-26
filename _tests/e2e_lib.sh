@@ -383,8 +383,8 @@ PLATFORM_HOSTNAME_ADDED=
 
 # Component charts come from the publish pipeline's testing channel, exactly
 # as install.sh resolves them. DRYCC_CHARTS_URL points at a mirror when
-# registry.drycc.cc is unreachable.
-DRYCC_CHARTS_URL=${DRYCC_CHARTS_URL:-oci://registry.drycc.cc/drycc/charts-testing}
+# registry.drycc.dev is unreachable.
+DRYCC_CHARTS_URL=${DRYCC_CHARTS_URL:-oci://registry.drycc.dev/drycc/charts-testing}
 
 # Core drops only the optional observability charts from the generated umbrella.
 # Quickwit stays: the Controller release pipeline writes application logs to its
@@ -395,8 +395,8 @@ OBSERVABILITY_CHARTS="fluentbit grafana victoriametrics"
 # Images the harness installs outside the umbrella charts. The umbrella image
 # list also records the on-demand filer; busybox serves the DNS and RWX probes.
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-docker.io/library/busybox:1.37}
-FILER_IMAGE=${FILER_IMAGE:-registry.drycc.cc/drycc/filer:canary}
-IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.cc/drycc/imagebuilder:canary}
+FILER_IMAGE=${FILER_IMAGE:-registry.drycc.dev/drycc/filer:canary}
+IMAGEBUILDER_IMAGE=${IMAGEBUILDER_IMAGE:-registry.drycc.dev/drycc/imagebuilder:canary}
 # Optional local Controller image used by acceptance against a sibling source
 # checkout. generate_install_values translates it into a separate values file.
 CONTROLLER_IMAGE=${CONTROLLER_IMAGE:-}
@@ -571,7 +571,7 @@ PY
 
 # preload_umbrella_images: render the umbrella and load every image it
 # references into kind, so no pod depends on node registry egress. E2E_PRELOAD=0
-# skips the load (the node then needs registry.drycc.cc/docker.io egress).
+# skips the load (the node then needs registry.drycc.dev/docker.io egress).
 preload_umbrella_images() {
   helm template drycc "$E2E_TMP/umbrella" -n "$PLATFORM_NAMESPACE" \
     --values "$E2E_TMP/values.yaml" "${CONTROLLER_VALUE_ARGS[@]}" \
@@ -1286,7 +1286,7 @@ wait_platform_ready() {
 
 # --------------------------------------------------------------- CLI helpers
 
-CLI_IMAGE=${CLI_IMAGE:-registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64}
+CLI_IMAGE=${CLI_IMAGE:-registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64}
 E2E_CLI_USER=e2e
 E2E_CLI_EMAIL=e2e@example.test
 E2E_CLI_WORKSPACE=e2e01
@@ -2583,7 +2583,7 @@ sys.stdout.write("\n")
       > "$dir/addons-resources.txt" 2>&1
     kubectl get releases.helm.m.crossplane.io -A -o yaml \
       > "$dir/addons-releases.yaml" 2>&1
-    kubectl get generic.addons.drycc.cc -A -o yaml \
+    kubectl get generic.addons.drycc.dev -A -o yaml \
       > "$dir/addons-generic.yaml" 2>&1
     kubectl -n crossplane-system logs deployment/crossplane --tail=100 \
       > "$dir/addons-crossplane.log" 2>&1

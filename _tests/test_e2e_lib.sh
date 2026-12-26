@@ -525,16 +525,16 @@ EOF
     export CLUSTER=drycc-platform-e2e-dns
     log() { :; }
     # Node DNS works: no hosts pinning, no host lookup.
-    ensure_node_registry_dns registry.drycc.cc || exit 1
+    ensure_node_registry_dns registry.drycc.dev || exit 1
     if grep -q 'sh -c' "$PODMAN_LOG"; then exit 1; fi
     : > "$PODMAN_LOG"
     # Node DNS fails, the host resolves: pin the host IPv4 in the node hosts.
-    FAKE_NODE_DNS=fail ensure_node_registry_dns registry.drycc.cc || exit 1
-    grep -q 'sh -c.*47.242.187.224 registry.drycc.cc' "$PODMAN_LOG" || exit 1
+    FAKE_NODE_DNS=fail ensure_node_registry_dns registry.drycc.dev || exit 1
+    grep -q 'sh -c.*47.242.187.224 registry.drycc.dev' "$PODMAN_LOG" || exit 1
     : > "$PODMAN_LOG"
     # Neither resolves: warn and continue without pinning.
     if ! FAKE_NODE_DNS=fail FAKE_HOST_DNS=fail \
-      ensure_node_registry_dns registry.drycc.cc 2> "$dir/warn.log"; then
+      ensure_node_registry_dns registry.drycc.dev 2> "$dir/warn.log"; then
       exit 1
     fi
     grep -q 'cannot resolve' "$dir/warn.log" || exit 1
@@ -1304,16 +1304,16 @@ expected = {
 assert set(config["mirrors"]) == set(expected)
 for registry, rewrite in expected.items():
     mirror = config["mirrors"][registry]
-    assert mirror["endpoint"] == ["https://m.drycc.cc"]
+    assert mirror["endpoint"] == ["https://m.drycc.dev"]
     assert mirror["rewrite"] == {"^(.*)$": rewrite}
 for forbidden in (
     "daocloud",
     "hub-mirror.c.163.com",
-    "docker.m.drycc.cc",
-    "quay.m.drycc.cc",
-    "gcr.m.drycc.cc",
-    "k8s.m.drycc.cc",
-    "ghcr.m.drycc.cc",
+    "docker.m.drycc.dev",
+    "quay.m.drycc.dev",
+    "gcr.m.drycc.dev",
+    "k8s.m.drycc.dev",
+    "ghcr.m.drycc.dev",
 ):
     assert forbidden not in str(config)
 PY
@@ -1326,7 +1326,7 @@ production_gateway_uses_drycc_chart_mirror() {
     copying { print }
     copying && /^}$/ { exit }
   ' "$SCRIPT_DIR/../install.sh" > "$manifest"
-  grep -q 'eg_charts_url=oci://m.drycc.cc/docker.io/envoyproxy' "$manifest" || return 1
+  grep -q 'eg_charts_url=oci://m.drycc.dev/docker.io/envoyproxy' "$manifest" || return 1
   grep -q 'eg_charts_url=oci://docker.io/envoyproxy' "$manifest" || return 1
   ! grep -q 'daocloud' "$manifest"
   ! grep -q 'daocloud' "$SCRIPT_DIR/../docs/specs/2026-12-01-envoy-gateway-migration-design.md"
@@ -1340,7 +1340,7 @@ production_imagebuilder_uses_drycc_build_mirror() {
     copying && /^EOF$/ { exit }
   ' "$SCRIPT_DIR/../install.sh" > "$manifest"
   grep -q 'location = "registry-1.docker.io"' "$manifest" || return 1
-  grep -q 'location = "m.drycc.cc/docker.io"' "$manifest" || return 1
+  grep -q 'location = "m.drycc.dev/docker.io"' "$manifest" || return 1
   ! grep -Eq 'hub-mirror\.c\.163\.com|daocloud' "$manifest"
 }
 
@@ -1703,9 +1703,9 @@ YAML
 spec:
   containers:
   - name: platform
-    image: registry.drycc.cc/drycc/controller:canary
+    image: registry.drycc.dev/drycc/controller:canary
 ---
-      image: "registry.drycc.cc/drycc/builder:canary"
+      image: "registry.drycc.dev/drycc/builder:canary"
 YAML
         ;;
     esac
@@ -1741,7 +1741,7 @@ platform_values_match_library() {
   grep -qx '  certificateIssuer: selfSigned' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  certificateIssuer: selfSigned' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  appStorageClass: s3-rwx' "$SCRIPT_DIR/values-extended.yaml" || return 1
-  grep -qx '  filerImage: registry.drycc.cc/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
+  grep -qx '  filerImage: registry.drycc.dev/drycc/filer:canary' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
   grep -qx '  adminPassword: ""' "$SCRIPT_DIR/values-extended.yaml" || return 1
   grep -qx '  password: ""' "$SCRIPT_DIR/values-core.yaml" || return 1
@@ -1792,17 +1792,17 @@ umbrella_image_list_is_unique() {
 spec:
   containers:
   - name: a
-    image: registry.drycc.cc/drycc/builder:canary
+    image: registry.drycc.dev/drycc/builder:canary
   - name: b
-    image: "registry.drycc.cc/drycc/controller:canary"
+    image: "registry.drycc.dev/drycc/controller:canary"
 ---
-      image: registry.drycc.cc/drycc/builder:canary
+      image: registry.drycc.dev/drycc/builder:canary
 EOF
   local out
   out=$(umbrella_image_list "$file") || return 1
   [ "$out" = "$(printf '%s\n' \
-    registry.drycc.cc/drycc/builder:canary \
-    registry.drycc.cc/drycc/controller:canary)" ]
+    registry.drycc.dev/drycc/builder:canary \
+    registry.drycc.dev/drycc/controller:canary)" ]
 }
 
 generate_install_values_injects_runtime_password() {
@@ -1844,7 +1844,7 @@ generate_umbrella_core_keeps_only_core_charts() {
   ) > /dev/null 2>&1 || return 1
   local chart="$tmp/umbrella/Chart.yaml"
   [ -f "$chart" ] || return 1
-  grep -q 'repository: oci://registry.drycc.cc/drycc/charts-testing' "$chart" || return 1
+  grep -q 'repository: oci://registry.drycc.dev/drycc/charts-testing' "$chart" || return 1
   if grep -q '{{repository}}' "$chart"; then
     return 1
   fi
@@ -2117,12 +2117,12 @@ install_umbrella_preloads_then_installs() {
   [ "$template_line" -lt "$upgrade_line" ] || return 1
   grep -q "^helm upgrade --install drycc $tmp/umbrella -n drycc --create-namespace --values $tmp/values.yaml --wait --timeout 30m$" "$dir/helm.log" || return 1
   # Every rendered image plus the on-demand filer image loaded into kind.
-  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_controller_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_builder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_filer_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -q '^kind load image-archive .*registry.drycc.cc_drycc_imagebuilder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
-  grep -qx 'registry.drycc.cc/drycc/filer:canary' "$tmp/images.txt" || return 1
-  grep -qx 'registry.drycc.cc/drycc/imagebuilder:canary' "$tmp/images.txt" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.dev_drycc_controller_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.dev_drycc_builder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.dev_drycc_filer_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -q '^kind load image-archive .*registry.drycc.dev_drycc_imagebuilder_canary.* --name drycc-platform-e2e-test$' "$dir/kind.log" || return 1
+  grep -qx 'registry.drycc.dev/drycc/filer:canary' "$tmp/images.txt" || return 1
+  grep -qx 'registry.drycc.dev/drycc/imagebuilder:canary' "$tmp/images.txt" || return 1
   # The resolution and release records are kept for the report.
   [ -f "$tmp/dependency-list.txt" ] || return 1
   [ -f "$tmp/helm-list.txt" ]
@@ -2617,7 +2617,7 @@ acquire_cli_extracts_published_image() {
 printf 'podman %s\n' "$*" >> "$PODMAN_LOG"
 case "$1" in
   create)
-    [ "$2" = "registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64" ] || exit 64
+    [ "$2" = "registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64" ] || exit 64
     printf 'e2e-cli-container\n'
     ;;
   cp)
@@ -2638,10 +2638,10 @@ EOF
   ) || return 1
   [ -x "$tmp/bin/drycc" ] || return 1
   [ "$(cat "$tmp/bin/drycc")" = "fake-cli-from-published-image" ] || return 1
-  grep -qx 'podman create registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64' "$TEST_TMP/cli-image-podman.log" || return 1
+  grep -qx 'podman create registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64' "$TEST_TMP/cli-image-podman.log" || return 1
   grep -qx "podman cp e2e-cli-container:/usr/local/bin/drycc $tmp/bin/drycc" "$TEST_TMP/cli-image-podman.log" || return 1
   grep -qx 'podman rm e2e-cli-container' "$TEST_TMP/cli-image-podman.log" || return 1
-  grep -qx 'source=image:registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64' "$tmp/cli-report.txt" || return 1
+  grep -qx 'source=image:registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64' "$tmp/cli-report.txt" || return 1
   local expected
   expected=$(sha256sum "$tmp/bin/drycc" | awk '{print $1}')
   grep -qx "sha256=$expected" "$tmp/cli-report.txt"
@@ -5705,7 +5705,7 @@ EOF
   local artifacts="$dir/e2e/diagnostics"
   grep -q 'get providers,functions,addonclasses,compositions,xrds' "$dir/kubectl.log" || return 1
   grep -q 'get releases.helm.m.crossplane.io -A -o yaml' "$dir/kubectl.log" || return 1
-  grep -q 'get generic.addons.drycc.cc -A -o yaml' "$dir/kubectl.log" || return 1
+  grep -q 'get generic.addons.drycc.dev -A -o yaml' "$dir/kubectl.log" || return 1
   grep -q -- '-n crossplane-system logs deployment/crossplane --tail=100' "$dir/kubectl.log" || return 1
   grep -q -- '-n addons-e2e logs deployment/chart-registry --tail=100' "$dir/kubectl.log" || return 1
   grep -q 'addon diagnostic' "$artifacts/addons-resources.txt" || return 1
@@ -5749,7 +5749,7 @@ production_infrastructure_chart_sources() {
   grep -q 'CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"' "$install" || return 1
   grep -q 'METALLB_VERSION="${METALLB_VERSION:-0.16.2}"' "$install" || return 1
   grep -q 'CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"' "$install" || return 1
-  grep -q 'quay_charts_url=oci://m.drycc.cc/quay.io' "$install" || return 1
+  grep -q 'quay_charts_url=oci://m.drycc.dev/quay.io' "$install" || return 1
   grep -q 'quay_charts_url=oci://quay.io' "$install" || return 1
   grep -q 'helm_upgrade cilium "$CILIUM_CHARTS_URL/cilium" --version "$CILIUM_VERSION"' "$install" || return 1
   grep -q 'helm_upgrade metallb "$METALLB_CHARTS_URL/metallb" --version "$METALLB_VERSION"' "$install" || return 1
@@ -5764,7 +5764,7 @@ production_infrastructure_chart_sources() {
 # read from or pushed to the ownerless legacy charts/charts-testing project.
 production_charts_never_use_the_legacy_project() {
   local install="$SCRIPT_DIR/../install.sh"
-  grep -q 'DRYCC_CHARTS_URL=oci://registry.drycc.cc/drycc/' "$install" || return 1
+  grep -q 'DRYCC_CHARTS_URL=oci://registry.drycc.dev/drycc/' "$install" || return 1
   [ ! -f "$SCRIPT_DIR/../_scripts/generate_cache.sh" ] || return 1
   ! grep -q 'generate_cache.sh' "$SCRIPT_DIR/../.woodpecker/publish.yml"
 }

@@ -7,7 +7,7 @@
 **Goal:** Make every platform component endpoint serve HTTPS. ACME stays
 available for public domains; with the issuer flag set to `selfSigned`,
 cert-manager issues a self-signed certificate so private-IP domains
-(`*.ip.drycc.cc`, lab clusters) install with working TLS instead of breaking.
+(`*.ip.drycc.dev`, lab clusters) install with working TLS instead of breaking.
 Browsers see a click-through warning and the CLI uses `--ssl-verify=false` in
 self-signed mode; in-cluster components trust the certificate automatically
 through chart-injected CA bundles.
@@ -275,7 +275,7 @@ becomes `https://drycc-grafana.{{ platformDomain }}` unconditionally.
 **Files (repo `website`):** `content/en/docs/...installing-workflow`,
 `configuring-dns`, CLI login examples; mirror in `content/zh-cn`.
 
-- [ ] Replace `http://drycc.<ip>.ip.drycc.cc/...` examples with https; document
+- [ ] Replace `http://drycc.<ip>.ip.drycc.dev/...` examples with https; document
       the two issuer modes (`certificateIssuer: acme` public /
       `selfSigned` private), the `CERTIFICATE_ISSUER` installer variable, the
       browser click-through warning, and
@@ -285,7 +285,7 @@ becomes `https://drycc-grafana.{{ platformDomain }}` unconditionally.
 ## Task 7: Live verification on the private cluster
 
 With the user's explicit approval, on `server-7-8` (PLATFORM_DOMAIN
-`192.168.254.0.ip.drycc.cc`, `certificateIssuer: selfSigned`):
+`192.168.254.0.ip.drycc.dev`, `certificateIssuer: selfSigned`):
 
 - [ ] `Certificate/drycc-tls` Ready; `drycc-envoy` exposes 443.
 - [ ] `curl -kI https://drycc.../v2/` 200; `curl -I http://drycc.../v2/` 301.
@@ -293,7 +293,7 @@ With the user's explicit approval, on `server-7-8` (PLATFORM_DOMAIN
       `https://drycc-passport.../oauth/token/` with injected bundle).
 - [ ] Grafana OIDC login page loads; passport authorize round trip returns to
       the controller callback without a 400.
-- [ ] `drycc login https://drycc.192.168.254.0.ip.drycc.cc --ssl-verify=false`
+- [ ] `drycc login https://drycc.192.168.254.0.ip.drycc.dev --ssl-verify=false`
       completes the browser flow (user accepts the two host warnings) and the
       CLI token works.
 

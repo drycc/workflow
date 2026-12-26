@@ -246,10 +246,10 @@ class AddonJourney:
             "--for=jsonpath={.status.atProvider.state}=deployed",
             f"releases.helm.m.crossplane.io/{self.addon}", "--timeout=10m",
         )
-        self.wait_resource("generic.addons.drycc.cc", self.addon, self.app)
+        self.wait_resource("generic.addons.drycc.dev", self.addon, self.app)
         self.kubectl(
             "-n", self.app, "wait", "--for=condition=Ready",
-            f"generic.addons.drycc.cc/{self.addon}", "--timeout=10m",
+            f"generic.addons.drycc.dev/{self.addon}", "--timeout=10m",
         )
         self.wait_resource("statefulset", f"{self.addon}-generic", self.app)
         self.kubectl(
@@ -258,14 +258,14 @@ class AddonJourney:
         )
 
     def assert_xr(self, expected_parameters):
-        crd = self.kubectl_json("get", "crd", "generic.addons.drycc.cc")
+        crd = self.kubectl_json("get", "crd", "generic.addons.drycc.dev")
         assert crd["spec"]["scope"] == "Namespaced", crd["spec"]
         assert crd["spec"]["names"]["kind"] == "Generic", crd["spec"]
         assert crd["spec"]["names"]["plural"] == "generic", crd["spec"]
         xr = self.kubectl_json(
-            "-n", self.app, "get", "generic.addons.drycc.cc", self.addon,
+            "-n", self.app, "get", "generic.addons.drycc.dev", self.addon,
         )
-        assert xr["apiVersion"] == "addons.drycc.cc/v1", xr
+        assert xr["apiVersion"] == "addons.drycc.dev/v1", xr
         assert xr["kind"] == "Generic", xr
         assert xr["metadata"]["name"] == self.addon, xr
         assert xr["metadata"]["namespace"] == self.app, xr
@@ -517,7 +517,7 @@ class AddonJourney:
         assert self.resource_if_present("namespace", self.app), result.stdout
 
         self.cli("addons", "remove", self.addon, "-a", self.app)
-        self.wait_absent("generic.addons.drycc.cc", self.addon, self.app)
+        self.wait_absent("generic.addons.drycc.dev", self.addon, self.app)
         self.wait_absent(
             "releases.helm.m.crossplane.io", self.addon, self.app,
         )
@@ -555,7 +555,7 @@ class AddonJourney:
             else:
                 try:
                     self.wait_absent(
-                        "generic.addons.drycc.cc", self.addon, self.app,
+                        "generic.addons.drycc.dev", self.addon, self.app,
                     )
                     self.addon_attached = False
                 # Continue to App deletion after an Addon cleanup failure.

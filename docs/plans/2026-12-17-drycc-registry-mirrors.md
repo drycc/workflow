@@ -4,7 +4,7 @@
 
 **Goal:** Use Drycc-operated mirrors for installation and build acceleration, add GHCR coverage, and replace the JuiceFS bucket client with rclone.
 
-**Architecture:** One Drycc pull-through host, `m.drycc.cc`, serves every upstream before its registry as `https://m.drycc.cc/v2/<registry>/...`. `registry.drycc.cc` remains the component publication registry, while the `docker.io` path handles build-time acceleration and the GHCR path serves rclone.
+**Architecture:** One Drycc pull-through host, `m.drycc.dev`, serves every upstream before its registry as `https://m.drycc.dev/v2/<registry>/...`. `registry.drycc.dev` remains the component publication registry, while the `docker.io` path handles build-time acceleration and the GHCR path serves rclone.
 
 **Tech Stack:** Bash installer and shell tests, Helm OCI charts, containerd mirrors, rclone S3 environment configuration.
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Keep official upstream registries as final fallbacks; remove DaoCloud and 163 mirrors.
-- Do not change component publication away from `registry.drycc.cc`.
+- Do not change component publication away from `registry.drycc.dev`.
 - Pin rclone to `ghcr.io/rclone/rclone:1.76.1` and keep bucket creation idempotent.
 - Tests must be hermetic; no full installer run, k3s restart, or registry-mirror redeployment.
 - Baseline before changes: Workflow shell suite **121 passed, 0 failed**.
@@ -23,7 +23,7 @@
 - Every registry must prefer its Drycc mirror and retain its upstream fallback; pin this in Task 1.
 - `ghcr.io` must exist in the generated configuration and no DaoCloud/163 endpoint may remain; pin this in Task 1.
 - CN and non-CN Envoy chart selection must remain distinct; pin this in Task 1.
-- Build acceleration must use `m.drycc.cc/docker.io` without changing component publication; pin this in Task 1.
+- Build acceleration must use `m.drycc.dev/docker.io` without changing component publication; pin this in Task 1.
 - The bucket Job must use rclone with S3 environment configuration and no MinIO client image, hostPath, or `MC_HOST_*`; pin this in Task 1.
 
 ---
@@ -39,15 +39,15 @@
 - Modify: `docs/plans/2026-12-01-envoy-gateway-migration.md`
 
 **Interfaces:**
-- Consumes: the existing `m.drycc.cc` path-style mirror and `storage-creds` in namespace `drycc`.
+- Consumes: the existing `m.drycc.dev` path-style mirror and `storage-creds` in namespace `drycc`.
 - Produces: Drycc-first mirror YAML, CN Envoy OCI chart URL, imagebuilder mirror TOML, and an rclone bucket Job manifest.
 
 - [ ] **Step 1: Write failing tests**
 
 Add these tests to `_tests/test_e2e_lib.sh`:
 - `production_registry_mirrors_prefer_drycc_and_cover_ghcr`: execute `configure_registry` into a temporary file; assert all five path-style mirrors with rewrite rules, no old mirror hosts, and no DaoCloud/163 endpoint.
-- `production_gateway_uses_drycc_chart_mirror`: inspect `install_gateway`; assert CN uses `oci://m.drycc.cc/docker.io/envoyproxy`, non-CN uses `oci://docker.io/envoyproxy`, and no DaoCloud URL remains.
-- `production_imagebuilder_uses_drycc_build_mirror`: inspect the generated mirror values; assert `location = "m.drycc.cc/docker.io"`, `registry-1.docker.io` remains the origin, and `hub-mirror.c.163.com` is absent.
+- `production_gateway_uses_drycc_chart_mirror`: inspect `install_gateway`; assert CN uses `oci://m.drycc.dev/docker.io/envoyproxy`, non-CN uses `oci://docker.io/envoyproxy`, and no DaoCloud URL remains.
+- `production_imagebuilder_uses_drycc_build_mirror`: inspect the generated mirror values; assert `location = "m.drycc.dev/docker.io"`, `registry-1.docker.io` remains the origin, and `hub-mirror.c.163.com` is absent.
 - `production_bucket_job_uses_rclone`: inspect the Job manifest; assert image `ghcr.io/rclone/rclone:1.76.1`, `rclone mkdir rustfs:`, the S3 environment keys, and no `minio/mc`, `MC_HOST_`, `hostPath`, or runtime-download command.
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -58,9 +58,9 @@ Expected: the new checks fail while the 121 baseline checks retain their existin
 - [ ] **Step 3: Implement minimal changes**
 
 Update only the scoped installer blocks:
-- The path-style `m.drycc.cc` endpoint plus registry-path rewrites for Docker, Quay, GCR, `registry.k8s.io`, and GHCR.
-- CN Envoy chart URL `oci://m.drycc.cc/docker.io/envoyproxy`.
-- Imagebuilder mirror location `m.drycc.cc/docker.io`.
+- The path-style `m.drycc.dev` endpoint plus registry-path rewrites for Docker, Quay, GCR, `registry.k8s.io`, and GHCR.
+- CN Envoy chart URL `oci://m.drycc.dev/docker.io/envoyproxy`.
+- Imagebuilder mirror location `m.drycc.dev/docker.io`.
 - Rclone image and `rclone mkdir` with the S3 environment already validated against RustFS.
 
 - [ ] **Step 4: Run the complete unit suite**
@@ -97,7 +97,7 @@ Run `git diff --check origin/main...HEAD`, `git status --short`, and `git log -1
 
 - [ ] **Step 2: Recheck live mirror behavior**
 
-Confirm both Envoy charts render through `m.drycc.cc/docker.io` and rclone pulls plus repeated `rclone mkdir rustfs:juicefs` succeed through `m.drycc.cc`. Do not rerun the full installer or restart k3s.
+Confirm both Envoy charts render through `m.drycc.dev/docker.io` and rclone pulls plus repeated `rclone mkdir rustfs:juicefs` succeed through `m.drycc.dev`. Do not rerun the full installer or restart k3s.
 
 - [ ] **Step 3: Request whole-branch review and verify upstream**
 

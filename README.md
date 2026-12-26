@@ -1,11 +1,11 @@
 # Drycc workflow
-[![Build Status](https://woodpecker.drycc.cc/api/badges/drycc/workflow/status.svg)](https://woodpecker.drycc.cc/drycc/workflow)
+[![Build Status](https://woodpecker.drycc.dev/api/badges/drycc/workflow/status.svg)](https://woodpecker.drycc.dev/drycc/workflow)
 
 **Drycc Workflow** is an open source Container as a Service (CaaS) that adds a developer-friendly layer to any [Kubernetes](http://kubernetes.io) cluster, making it easy to deploy and manage applications.
 
-To **get started** with **Drycc Workflow** please read the [Quick Start Guide](https://www.drycc.cc/docs/quickstart/).
+To **get started** with **Drycc Workflow** please read the [Quick Start Guide](https://www.drycc.dev/docs/quickstart/).
 
-Visit [https://www.drycc.cc](https://www.drycc.cc) for more information on [why you should use Drycc Workflow](https://www.drycc.cc/docs/understanding-workflow/concepts/) or [learn about its features](https://www.drycc.cc/docs/understanding-workflow/architecture/).
+Visit [https://www.drycc.dev](https://www.drycc.dev) for more information on [why you should use Drycc Workflow](https://www.drycc.dev/docs/understanding-workflow/concepts/) or [learn about its features](https://www.drycc.dev/docs/understanding-workflow/architecture/).
 
 This repository contains the source code for Drycc Workflow documentation. If you're looking for individual components, they live in their own repositories.
 
@@ -37,7 +37,7 @@ reference Helm provider from a Workflow source checkout:
 `addons/values/production.example.yaml` is the production values baseline. The
 values file configures the runtime release; `addons/versions.env` pins every
 chart to an exact version. `ADDONS_CHARTS_URL` selects the OCI channel root and
-defaults to `oci://registry.drycc.cc/drycc-addons/charts`. Use
+defaults to `oci://registry.drycc.dev/drycc-addons/charts`. Use
 `ADDONS_VERSIONS_FILE` only to select another complete matrix of exact versions,
 such as the mutable `1.0.0` testing packages.
 

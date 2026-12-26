@@ -13,7 +13,7 @@ that selects how the platform certificate is issued:
   platform domain must be reachable for HTTP-01 validation.
 - `selfSigned` — cert-manager issues a self-signed certificate; used by
   clusters whose domain cannot complete a public ACME challenge, such as
-  private IP names under `ip.drycc.cc`.
+  private IP names under `ip.drycc.dev`.
 - `external` — the operator supplies a certificate from a traditional CA
   (for example GeoTrust or DigiCert) as Secret `drycc-tls`; the chart
   renders no Issuer or Certificate. `tls.crt` must contain the leaf

@@ -10,7 +10,7 @@
     to the specified directory.
 
     Supports one-liner installation via:
-        irm https://www.drycc.cc/install-cli.ps1 | iex
+        irm https://www.drycc.dev/install-cli.ps1 | iex
 
     Environment variables:
         INSTALL_DRYCC_PATH     - Override installation directory
@@ -30,7 +30,7 @@
     .\install-cli.ps1 -InstallPath "C:\Program Files\drycc"
 
 .EXAMPLE
-    $env:INSTALL_DRYCC_MIRROR="cn"; irm https://www.drycc.cc/install-cli.ps1 | iex
+    $env:INSTALL_DRYCC_MIRROR="cn"; irm https://www.drycc.dev/install-cli.ps1 | iex
 #>
 
 param(
@@ -50,7 +50,7 @@ if ($env:INSTALL_DRYCC_VERSION) {
 
 # Support mirror for China users
 if ($env:INSTALL_DRYCC_MIRROR -eq "cn") {
-    $script:DryccBinUrlBase = "https://mirrors.drycc.cc/drycc/workflow-cli/releases"
+    $script:DryccBinUrlBase = "https://mirrors.drycc.dev/drycc/workflow-cli/releases"
 } else {
     $script:DryccBinUrlBase = "https://github.com/drycc/workflow-cli/releases"
 }

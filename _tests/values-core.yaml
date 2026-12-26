@@ -24,7 +24,7 @@ imagebuilder:
   # install.sh's snake_case container_registries is silently ignored. Builds
   # pull the in-cluster Registry through the node hostPort 5555 over HTTP.
   containerRegistries: |
-    unqualified-search-registries = ["registry.drycc.cc"]
+    unqualified-search-registries = ["registry.drycc.dev"]
     short-name-mode = "permissive"
     [[registry]]
     location = "127.0.0.1:5555"
@@ -38,7 +38,7 @@ controller:
   imagePullPolicy: IfNotPresent
   # The filer image is not a rendered manifest field: the Controller starts a
   # filer Deployment on demand for app volumes.
-  filerImage: registry.drycc.cc/drycc/filer:canary
+  filerImage: registry.drycc.dev/drycc/filer:canary
   filerImagePullPolicy: IfNotPresent
   appGatewayClass: eg
   # The harness's GeeseFS/RustFS ReadWriteMany StorageClass (csi-s3).

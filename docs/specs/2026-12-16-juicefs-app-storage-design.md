@@ -100,9 +100,9 @@ dynamically provisioned `ReadWriteMany` StorageClass.
 ## Constraints
 
 - `install.sh` conventions: `helm_upgrade` helper, chart repositories
-  mirrored under `mirrors.drycc.cc/<name>-charts/`, GitHub
+  mirrored under `mirrors.drycc.dev/<name>-charts/`, GitHub
   release assets mirrored through path prefixes like
-  `mirrors.drycc.cc/<org>/`, colored English log messages,
+  `mirrors.drycc.dev/<org>/`, colored English log messages,
   `--reset-then-reuse-values` in `upgrade()`.
 - `install_juicefs` must run after `install_drycc`: the default data
   backend is the `storage` component's `drycc-storage` Service (S3 API
@@ -184,7 +184,7 @@ same position, after `install_drycc`.
 ### install_juicefs
 
 1. **CSI driver.** `helm repo add juicefs
-   https://mirrors.drycc.cc/juicefs-charts` (mirroring
+   https://mirrors.drycc.dev/juicefs-charts` (mirroring
    `https://juicedata.github.io/charts/`), then `helm_upgrade` the
    `juicefs-csi-driver` chart into `juicefs-system` with
    `storageClasses[0].enabled=false` — the Secret and StorageClass are
@@ -201,7 +201,7 @@ same position, after `install_drycc`.
    `kubectl apply --server-side` the release's CRD manifest
    (`tidb-operator.crds.yaml`) and operator manifest
    (`tidb-operator.yaml`) through the mirror's GitHub proxy
-   (`https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/<version>/...`),
+   (`https://mirrors.drycc.dev/pingcap/tidb-operator/releases/download/<version>/...`),
    deploying the operator into `tidb-admin`.
 3. **Metadata cluster.** Count Ready nodes:
    `kubectl get nodes --no-headers | awk '$2 ~ /^Ready/ {n++} END

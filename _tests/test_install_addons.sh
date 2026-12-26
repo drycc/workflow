@@ -13,7 +13,7 @@ INSTALLER="$REPO_ROOT/install-addons.sh"
 VERSIONS="$REPO_ROOT/addons/versions.env"
 QUICKSTART="$REPO_ROOT/addons/values/quickstart.yaml"
 PRODUCTION="$REPO_ROOT/addons/values/production.example.yaml"
-DEFAULT_CHARTS="oci://registry.drycc.cc/drycc-addons/charts"
+DEFAULT_CHARTS="oci://registry.drycc.dev/drycc-addons/charts"
 
 PASS=0
 FAILED=0
@@ -83,7 +83,7 @@ if [[ " $* " == *' get compositeresourcedefinitions '* ]]; then
     && " $* " == *"app.kubernetes.io/instance=drycc-addons-provider-${FAKE_XRD_EMPTY_PROVIDER}"* ]]; then
     exit 0
   fi
-  printf 'compositeresourcedefinition.apiextensions.crossplane.io/generic.addons.drycc.cc\n'
+  printf 'compositeresourcedefinition.apiextensions.crossplane.io/generic.addons.drycc.dev\n'
 fi
 EOF
   chmod +x "$FAKE_BIN/helm" "$FAKE_BIN/kubectl"
@@ -143,7 +143,7 @@ kubectl wait --for=condition=Healthy function/function-patch-and-transform --tim
 kubectl wait --for=condition=Healthy provider --selector app.kubernetes.io/instance=drycc-addons-runtime --timeout 10m
 kubectl wait --for=condition=Established crd/releases.helm.m.crossplane.io --timeout 10m
 helm upgrade --install drycc-addons-api $DEFAULT_CHARTS/api --version 0.1.0 --namespace crossplane-system --create-namespace --wait --timeout 15m
-kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.cc --timeout 10m
+kubectl wait --for=condition=Established crd/addonclasses.addons.drycc.dev --timeout 10m
 helm upgrade --install drycc-addons-provider-helm $DEFAULT_CHARTS/provider-helm --version 0.1.0 --namespace crossplane-system --create-namespace --set-string addon= --set repository=$DEFAULT_CHARTS --set plainHTTP=false --wait --timeout 15m
 kubectl get compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --output name
 kubectl wait --for=condition=Established compositeresourcedefinitions --selector app.kubernetes.io/instance=drycc-addons-provider-helm --timeout 10m
@@ -444,7 +444,7 @@ test_release_crd_health_failure_blocks_api_and_catalogs() {
   [ "$STATUS" -ne 0 ]
   expected_calls_through_release_crd_wait
   diff -u "$EXPECTED_LOG" "$CALL_LOG"
-  if grep -Eq 'drycc-addons-api|addonclasses\.addons\.drycc\.cc|drycc-addons-provider-' "$CALL_LOG"; then
+  if grep -Eq 'drycc-addons-api|addonclasses\.addons\.drycc\.dev|drycc-addons-provider-' "$CALL_LOG"; then
     printf 'Release CRD failure allowed API or catalog installation\n' >&2
     return 1
   fi
@@ -468,7 +468,7 @@ EOF
 
 test_api_crd_health_failure_blocks_catalog() {
   new_case
-  KUBECTL_FAIL_MATCH=crd/addonclasses.addons.drycc.cc
+  KUBECTL_FAIL_MATCH=crd/addonclasses.addons.drycc.dev
   run_installer --providers helm --values "$QUICKSTART"
   [ "$STATUS" -ne 0 ]
   grep -q 'drycc-addons-api' "$CALL_LOG"

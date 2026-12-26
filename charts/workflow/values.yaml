@@ -6,7 +6,7 @@
 
 global:
   # Admin email, used for each component to send email to administrator
-  email: "drycc@drycc.cc"
+  email: "drycc@drycc.dev"
   # The publicly resolvable hostname to build your cluster with.
   #
   # This will be the hostname that is used to build endpoints such as "drycc.$HOSTNAME"

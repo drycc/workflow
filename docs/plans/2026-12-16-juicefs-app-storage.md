@@ -15,7 +15,7 @@
 - All repository-tracked text (code, comments, commit messages, docs) is English only.
 - `install_juicefs` runs after `install_drycc` in the default flow and in `upgrade()`.
 - Kubernetes >= 1.30 is a documented prerequisite (TiDB Operator v2 hard requirement).
-- Chart repo URLs go through `mirrors.drycc.cc/<prefix>/`; GitHub release assets through the `/pingcap/` mirror prefix.
+- Chart repo URLs go through `mirrors.drycc.dev/<prefix>/`; GitHub release assets through the `/pingcap/` mirror prefix.
 - Operator release resolved by `get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$"` (today: v2.0.1).
 - PD/TiKV component version pinned: `v8.5.8` (latest PingCAP v8.5 LTS).
 - `trash-days=0` (immediate reclamation) in the generated JuiceFS Secret; `reclaimPolicy: Delete` on the StorageClass.
@@ -141,7 +141,7 @@ function install_juicefs {
   kubectl create namespace juicefs-system >/dev/null 2>&1 || true
 
   # JuiceFS CSI driver: no chart-managed StorageClass, no dashboard
-  helm repo add juicefs https://mirrors.drycc.cc/juicefs-charts
+  helm repo add juicefs https://mirrors.drycc.dev/juicefs-charts
   helm repo update
   helm_upgrade juicefs-csi-driver juicefs/juicefs-csi-driver \
     --set dashboard.enabled=false \
@@ -150,8 +150,8 @@ function install_juicefs {
 
   # TiDB Operator v2 from the mirrored GitHub release assets
   version=$(get_latest_github_release "pingcap/tidb-operator" "^v2\.[0-9]+\.[0-9]+$")
-  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
-  kubectl apply --server-side -f "https://mirrors.drycc.cc/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.dev/pingcap/tidb-operator/releases/download/${version}/tidb-operator.crds.yaml"
+  kubectl apply --server-side -f "https://mirrors.drycc.dev/pingcap/tidb-operator/releases/download/${version}/tidb-operator.yaml"
 
   if [[ -n "${JUICEFS_CONFIG_FILE}" ]] ; then
     kubectl apply --server-side -f "${JUICEFS_CONFIG_FILE}"
@@ -311,7 +311,7 @@ grep -n 'function install_juicefs' install.sh
 grep -n 'ready_nodes' install.sh
 grep -cn 'trash-days=0' install.sh   # exactly 1
 grep -n 'JUICEFS_CONFIG_FILE' install.sh
-helm repo add juicefs https://mirrors.drycc.cc/juicefs-charts 2>/dev/null || true
+helm repo add juicefs https://mirrors.drycc.dev/juicefs-charts 2>/dev/null || true
 helm repo update >/dev/null 2>&1 || true
 helm template juicefs-csi-driver juicefs/juicefs-csi-driver --set dashboard.enabled=false 2>/dev/null | { grep -ci 'kind: StorageClass' || true; }
 ```

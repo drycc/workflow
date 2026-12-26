@@ -17,10 +17,10 @@
 #   E2E_PRELOAD=0          skip preloading the umbrella images into kind
 #   CLI_BIN                existing workflow-cli binary (overrides build/image)
 #   CLI_IMAGE              published CLI image fallback
-#                          (default: registry.drycc.cc/drycc/workflow-cli:latest-linux-amd64)
+#                          (default: registry.drycc.dev/drycc/workflow-cli:latest-linux-amd64)
 #   CONTROLLER_IMAGE       optional local Controller image override
 #   DRYCC_CHARTS_URL       OCI registry for the component charts
-#                          (default: oci://registry.drycc.cc/drycc/charts-testing)
+#                          (default: oci://registry.drycc.dev/drycc/charts-testing)
 #   E2E_PASSPORT_ADMIN_PASSWORD
 #                          Passport admin password (default: generated per run)
 #   EG_CHARTS_URL          OCI registry for Envoy Gateway charts

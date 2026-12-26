@@ -18,7 +18,7 @@ builder:
 imagebuilder:
   imagePullPolicy: IfNotPresent
   containerRegistries: |
-    unqualified-search-registries = ["registry.drycc.cc"]
+    unqualified-search-registries = ["registry.drycc.dev"]
     short-name-mode = "permissive"
     [[registry]]
     location = "127.0.0.1:5555"
@@ -29,7 +29,7 @@ gateway:
 
 controller:
   imagePullPolicy: IfNotPresent
-  filerImage: registry.drycc.cc/drycc/filer:canary
+  filerImage: registry.drycc.dev/drycc/filer:canary
   filerImagePullPolicy: IfNotPresent
   appGatewayClass: eg
   appStorageClass: s3-rwx

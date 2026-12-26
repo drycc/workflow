@@ -50,7 +50,7 @@ dependencies:
 description: Drycc Workflow
 home: https://github.com/drycc/workflow
 maintainers:
-- email: team@drycc.cc
+- email: team@drycc.dev
   name: Team Drycc
 name: workflow
 version: v1.0.0

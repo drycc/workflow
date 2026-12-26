@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://drycc.cc/contracts/organization-billing/usage-event.schema.json",
+  "$id": "https://drycc.dev/contracts/organization-billing/usage-event.schema.json",
   "title": "Drycc Organization Billing Usage Event",
   "description": "The canonical producer-side contract for one Usage event delivered by a commercial Controller to the Dashboard usage ingestion endpoint. The delivering Cluster is resolved from the Controller service credential and the cluster-scoped route; the payload carries no Cluster, Organization, or Payment field. Workflow owns this open contract; the Dashboard receiver may be more tolerant, but producers must stay within it.",
   "type": "object",
